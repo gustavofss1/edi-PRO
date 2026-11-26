@@ -245,8 +245,12 @@ class RifeFrameInterpolator(
             onProgress(0.08f, "Carregando ${variant.shortLabel}...")
             val ortEnv = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(2)
+                setInterOpNumThreads(1)
+                setCPUArenaAllocator(false)
+                setMemoryPatternOptimization(false)
+                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             }
 
             // Small LRU cache of decoded source frames & tensors to keep mobile RAM low
@@ -402,7 +406,15 @@ class RifeFrameInterpolator(
             }
 
             return session.run(tensors).use { res ->
-                flattenFloatOutput(res[0].value, 3 * padH * padW)
+                val outTensor = res[0] as? OnnxTensor
+                val buf = outTensor?.floatBuffer
+                val expected = 3 * padH * padW
+                if (buf != null) {
+                    val len = min(expected, buf.remaining())
+                    FloatArray(expected).also { buf.get(it, 0, len) }
+                } else {
+                    flattenFloatOutput(res[0].value, expected)
+                }
             }
         } finally {
             tensors.values.forEach { runCatching { it.close() } }

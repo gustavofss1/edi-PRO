@@ -246,6 +246,26 @@ class PreviewPlaybackController(private val context: Context) {
         previewComparePlayer.stop()
     }
 
+    fun trimMemoryForHeavyAi() {
+        mainVideoPlayer.playWhenReady = false
+        mainVideoPlayer.stop()
+        mainVideoPlayer.clearMediaItems()
+        loadedMainClipId = null
+        loadedMainUri = null
+
+        enhancedAudioPlayer.playWhenReady = false
+        enhancedAudioPlayer.stop()
+        enhancedAudioPlayer.clearMediaItems()
+        loadedEnhancedPath = null
+
+        previewComparePlayer.playWhenReady = false
+        previewComparePlayer.stop()
+        previewComparePlayer.clearMediaItems()
+
+        audioTrackPlayers.values.forEach { it.release() }
+        audioTrackPlayers.clear()
+    }
+
     fun release() {
         mainVideoPlayer.release()
         enhancedAudioPlayer.release()

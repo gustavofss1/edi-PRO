@@ -84,26 +84,58 @@ enum class ScNetModelVariant(
     val fileName: String,
     val downloadUrl: String,
     val expectedSizeMb: Float,
-    val minValidBytes: Long
+    val minValidBytes: Long,
+    val chunkSamples: Int,
+    val paddedSegmentSamples: Int,
+    val stftFrames: Int,
+    val isInterleavedReImOutput: Boolean,
+    val estimatedPeakRamMb: Int
 ) {
+    SCNET_MOBILE_2_75S(
+        label = "SCNet Celular 2.75s — starrytong (Recomendado)",
+        shortLabel = "SCNet Celular (45 MB)",
+        repo = "t4t2k1m/yt-precount-scnet-tran-onnx",
+        fileName = "scnet_tran_2_75s.onnx",
+        downloadUrl = "https://huggingface.co/t4t2k1m/yt-precount-scnet-tran-onnx/resolve/main/scnet-tran-core-2.75s-v1.onnx?download=true",
+        expectedSizeMb = 45.0f,
+        minValidBytes = 38L * 1024L * 1024L,
+        chunkSamples = 121_275, // 2.75s @ 44.1 kHz
+        paddedSegmentSamples = 121_856, // 119 * 1024 -> 120 centered frames
+        stftFrames = 120,
+        isInterleavedReImOutput = true, // [8, 2049, 120, 2]
+        estimatedPeakRamMb = 560
+    ),
     SCNET(
-        label = "SCNet — starrytong (Rápido)",
-        shortLabel = "SCNet (13 MB)",
+        label = "SCNet 11s — starrytong (Padrão)",
+        shortLabel = "SCNet 11s (13 MB)",
         repo = "audiojs/scnet",
         fileName = "scnet.int8.onnx",
         downloadUrl = "https://huggingface.co/audiojs/scnet/resolve/main/scnet.int8.onnx?download=true",
         expectedSizeMb = 12.9f,
-        minValidBytes = 10L * 1024L * 1024L
+        minValidBytes = 10L * 1024L * 1024L,
+        chunkSamples = 485_100, // 11.0s @ 44.1 kHz
+        paddedSegmentSamples = 486_400, // 475 * 1024 -> 476 centered frames
+        stftFrames = 476,
+        isInterleavedReImOutput = false, // [1, 16, 2049, 476]
+        estimatedPeakRamMb = 1210
     ),
     SCNET_LARGE(
-        label = "SCNet-Large — starrytong (Máx. Qualidade)",
+        label = "SCNet-Large 11s — starrytong (12GB+ RAM)",
         shortLabel = "SCNet-Large (45 MB)",
         repo = "audiojs/scnet-large",
         fileName = "scnet-large.int8.onnx",
         downloadUrl = "https://huggingface.co/audiojs/scnet-large/resolve/main/scnet-large.int8.onnx?download=true",
         expectedSizeMb = 45.1f,
-        minValidBytes = 35L * 1024L * 1024L
-    )
+        minValidBytes = 35L * 1024L * 1024L,
+        chunkSamples = 485_100,
+        paddedSegmentSamples = 486_400,
+        stftFrames = 476,
+        isInterleavedReImOutput = false,
+        estimatedPeakRamMb = 3300
+    );
+
+    val stepSamples: Int
+        get() = chunkSamples / 2
 }
 
 enum class StemKind(val label: String) {
@@ -482,20 +514,25 @@ data class VoiceFxUiState(
 )
 
 data class StemSeparationUiState(
-    val selectedVariant: ScNetModelVariant = ScNetModelVariant.SCNET_LARGE,
+    val selectedVariant: ScNetModelVariant = ScNetModelVariant.SCNET_MOBILE_2_75S,
+    val scnetMobileStatus: AiModelStatus = AiModelStatus.NotDownloaded,
     val scnetStatus: AiModelStatus = AiModelStatus.NotDownloaded,
     val scnetLargeStatus: AiModelStatus = AiModelStatus.NotDownloaded,
     val keepOriginalOption: Boolean = false,
+    val gentleMobileMode: Boolean = true,
     val selectedStemForKeyframes: StemKind = StemKind.VOCALS,
     val isSeparating: Boolean = false,
     val separationProgress: Float = 0f,
     val separationStage: String = "",
     val lastError: String? = null
 ) {
-    fun currentModelStatus(): AiModelStatus = when (selectedVariant) {
+    fun statusFor(variant: ScNetModelVariant): AiModelStatus = when (variant) {
+        ScNetModelVariant.SCNET_MOBILE_2_75S -> scnetMobileStatus
         ScNetModelVariant.SCNET -> scnetStatus
         ScNetModelVariant.SCNET_LARGE -> scnetLargeStatus
     }
+
+    fun currentModelStatus(): AiModelStatus = statusFor(selectedVariant)
 }
 
 data class BgRemovalUiState(

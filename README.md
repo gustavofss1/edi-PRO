@@ -20,8 +20,9 @@ Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer +
   - Inclui front-end DSP completo (Kaldi 60-mel fbank + deltas + STFT/ISTFT 1920 pontos), controle de intensidade Dry/Wet, realce de fala e comparação instantânea **Original vs Com IA**.
 - **Efeitos de Voz (`Voz FX`):**
   - **Esquilo (fininho)** e **Gigante (grosso)** com mudança de pitch via WSOLA preservando a duração exata do vídeo (zero dessincronização), além de **Robô** (modulação em anel + ressonador metálico) e **Eco** (multi-tap hall), com controle de intensidade e prévia.
-- **Separação em 4 Faixas com IA SCNet & SCNet-Large (`starrytong` — `4 Faixas`):**
-  - Escolha entre **SCNet** (`audiojs/scnet`, 12.9 MB, rápido) ou **SCNet-Large** (`audiojs/scnet-large`, 45.1 MB, máxima qualidade), ambos MIT no Hugging Face rodando offline via ONNX Runtime.
+- **Separação em 4 Faixas com IA SCNet (`starrytong` — `4 Faixas`):**
+  - Escolha entre **SCNet Celular 2.75s** (`t4t2k1m/yt-precount-scnet-tran-onnx`, 45 MB, ~560 MB de RAM — **recomendado para celulares como Galaxy S23**), **SCNet 11s** (`audiojs/scnet`, 12.9 MB, ~1.2 GB RAM) ou **SCNet-Large 11s** (`audiojs/scnet-large`, 45.1 MB, ~3.3 GB RAM, 12 GB+ RAM), todos rodando offline via ONNX Runtime.
+  - Pipeline de **streaming direto em disco + leitura zero-copy de tensores + Modo Seguro Celular** (1 núcleo em baixa prioridade + pausas curtas entre blocos + botão Cancelar) para processar com segurança sem travar nem fechar o aplicativo.
   - Separa o arquivo selecionado em **Vocal, Bateria, Baixo e Outros**, permitindo escolher entre **substituir o áudio do arquivo pelas 4 faixas** ou **manter o áudio original + as 4 faixas**.
   - Mixer individual com volume (`0%–200%`), Mute/Solo e o **mesmo sistema de chaves (keyframes)** para automatizar o volume de cada uma das 4 faixas ao longo do vídeo (no preview e na exportação MP4).
 - **Recorte Automático de Fundo com IA (`Fundo IA` — Pessoa + Objetos Segurados):**

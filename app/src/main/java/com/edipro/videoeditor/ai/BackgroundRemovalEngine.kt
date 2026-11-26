@@ -494,8 +494,12 @@ class BackgroundRemovalEngine(
 
     private fun createSessionOptions(): OrtSession.SessionOptions {
         return OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(2)
+            setInterOpNumThreads(1)
+            setCPUArenaAllocator(false)
+            setMemoryPatternOptimization(false)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
         }
     }
 
@@ -524,7 +528,14 @@ class BackgroundRemovalEngine(
 
         val rawMask = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(nchw), shape).use { tensor ->
             session.run(mapOf(inputName to tensor)).use { results ->
-                flattenMaskOutput(results[0].value, sz * sz)
+                val outTensor = results[0] as? OnnxTensor
+                val buf = outTensor?.floatBuffer
+                if (buf != null) {
+                    val len = min(sz * sz, buf.remaining())
+                    FloatArray(sz * sz).also { buf.get(it, 0, len) }
+                } else {
+                    flattenMaskOutput(results[0].value, sz * sz)
+                }
             }
         }
 

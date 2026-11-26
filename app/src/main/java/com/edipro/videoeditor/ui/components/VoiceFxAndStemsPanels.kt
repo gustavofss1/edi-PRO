@@ -43,6 +43,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -233,8 +235,10 @@ fun ScNetStemsToolPanel(
     playheadProjectMs: Long,
     onSelectVariant: (ScNetModelVariant) -> Unit,
     onToggleKeepOriginal: (Boolean) -> Unit,
+    onToggleGentleMobileMode: (Boolean) -> Unit,
     onDownloadModel: (ScNetModelVariant) -> Unit,
     onRunSeparation: () -> Unit,
+    onCancelSeparation: () -> Unit,
     onRemoveSeparation: () -> Unit,
     onSelectStemForKeyframes: (StemKind) -> Unit,
     onStemVolumeChange: (StemKind, Float) -> Unit,
@@ -259,7 +263,7 @@ fun ScNetStemsToolPanel(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (activeStems != null) 280.dp else 210.dp)
+                .height(if (activeStems != null) 288.dp else 256.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -285,16 +289,26 @@ fun ScNetStemsToolPanel(
             }
 
             if (activeStems == null || stemsState.isSeparating) {
-                // Model Picker: SCNet (13 MB) vs SCNet-Large (45 MB)
+                // Model Picker: SCNet Celular 2.75s (~560 MB RAM), SCNet 11s (~1.2 GB), SCNet-Large (~3.3 GB)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     ScNetModelVariant.entries.forEach { variant ->
                         val selected = stemsState.selectedVariant == variant
-                        val status = if (variant == ScNetModelVariant.SCNET) stemsState.scnetStatus else stemsState.scnetLargeStatus
+                        val status = stemsState.statusFor(variant)
                         val readyBadge = if (status is AiModelStatus.Ready) " ✓" else ""
-                        Box(
+                        val cardTitle = when (variant) {
+                            ScNetModelVariant.SCNET_MOBILE_2_75S -> "SCNet Celular"
+                            ScNetModelVariant.SCNET -> "SCNet 11s"
+                            ScNetModelVariant.SCNET_LARGE -> "SCNet-Large"
+                        }
+                        val ramTag = when (variant) {
+                            ScNetModelVariant.SCNET_MOBILE_2_75S -> "~560 MB • Ideal"
+                            ScNetModelVariant.SCNET -> "~1.2 GB RAM"
+                            ScNetModelVariant.SCNET_LARGE -> "~3.3 GB • 12GB+"
+                        }
+                        Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(8.dp))
@@ -304,25 +318,78 @@ fun ScNetStemsToolPanel(
                                     color = if (selected) EdiColors.AccentCyan else EdiColors.BorderSubtle,
                                     shape = RoundedCornerShape(8.dp)
                                 )
-                                .clickable { onSelectVariant(variant) }
-                                .padding(horizontal = 8.dp, vertical = 7.dp),
-                            contentAlignment = Alignment.Center
+                                .clickable(enabled = !stemsState.isSeparating) { onSelectVariant(variant) }
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = "${variant.shortLabel}$readyBadge",
+                                text = "$cardTitle$readyBadge",
                                 color = if (selected) EdiColors.AccentCyan else EdiColors.TextPrimary,
-                                fontSize = 11.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = ramTag,
+                                color = if (variant == ScNetModelVariant.SCNET_MOBILE_2_75S) EdiColors.AccentTeal else EdiColors.TextSecondary,
+                                fontSize = 8.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
+                }
+
+                // Gentle mobile mode switch (slower, 1 thread + cool-down pauses so phone never freezes/crashes)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(EdiColors.BgCard)
+                        .border(0.7.dp, EdiColors.BorderSubtle, RoundedCornerShape(9.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Modo Seguro Celular (mais devagar)",
+                            color = EdiColors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Usa 1 núcleo + pausas curtas para não travar nem fechar o app",
+                            color = EdiColors.TextSecondary,
+                            fontSize = 9.sp
+                        )
+                    }
+                    Switch(
+                        checked = stemsState.gentleMobileMode,
+                        onCheckedChange = onToggleGentleMobileMode,
+                        enabled = !stemsState.isSeparating,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.Black,
+                            checkedTrackColor = EdiColors.AccentCyan,
+                            uncheckedThumbColor = EdiColors.TextSecondary,
+                            uncheckedTrackColor = EdiColors.BgPanel
+                        )
+                    )
                 }
 
                 // Model download or Run separation
                 when (val modelStatus = stemsState.currentModelStatus()) {
                     is AiModelStatus.NotDownloaded, is AiModelStatus.Error -> {
                         val variant = stemsState.selectedVariant
+                        val variantHint = when (variant) {
+                            ScNetModelVariant.SCNET_MOBILE_2_75S ->
+                                "Versão otimizada para celular (blocos de 2.75s, ~560 MB de RAM). Roda estável no Galaxy S23 sem fechar o app. Baixa uma única vez do Hugging Face."
+                            ScNetModelVariant.SCNET ->
+                                "Versão de blocos longos de 11s (~1.2 GB de RAM). Recomendada com o Modo Seguro ativado."
+                            ScNetModelVariant.SCNET_LARGE ->
+                                "Versão pesada de 11s (~3.3 GB de RAM livres exigidos). Indicada apenas para aparelhos com 12 GB+ de RAM; em 8 GB prefira SCNet Celular."
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -338,7 +405,7 @@ fun ScNetStemsToolPanel(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Separa o arquivo selecionado em Vocal, Bateria, Baixo e Outros com ajuste individual de volume por chaves. Baixa uma única vez do Hugging Face e roda offline.",
+                                text = variantHint,
                                 color = EdiColors.TextSecondary,
                                 fontSize = 10.sp
                             )
@@ -389,13 +456,33 @@ fun ScNetStemsToolPanel(
 
                     AiModelStatus.Ready -> {
                         if (stemsState.isSeparating) {
-                            LinearProgressIndicator(
-                                progress = { stemsState.separationProgress },
-                                color = EdiColors.AccentCyan,
-                                trackColor = EdiColors.BorderSubtle,
-                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
-                            )
-                            Text(stemsState.separationStage, color = EdiColors.AccentCyan, fontSize = 11.sp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(EdiColors.BgCard)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                LinearProgressIndicator(
+                                    progress = { stemsState.separationProgress },
+                                    color = EdiColors.AccentCyan,
+                                    trackColor = EdiColors.BorderSubtle,
+                                    modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
+                                )
+                                Text(
+                                    text = "${(stemsState.separationProgress * 100).roundToInt()}% • ${stemsState.separationStage}",
+                                    color = EdiColors.AccentCyan,
+                                    fontSize = 11.sp
+                                )
+                                OutlinedButton(
+                                    onClick = onCancelSeparation,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth().height(34.dp)
+                                ) {
+                                    Text("Cancelar Separação", color = EdiColors.AccentRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         } else {
                             Button(
                                 onClick = onRunSeparation,

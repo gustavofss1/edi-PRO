@@ -62,8 +62,12 @@ class MossFormer2VoiceEnhancer(
             onProgress(0.20f, "Carregando MossFormer2-SE-48K...")
             val ortEnv = OrtEnvironment.getEnvironment()
             val sessionOptions = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(2)
+                setInterOpNumThreads(1)
+                setCPUArenaAllocator(false)
+                setMemoryPatternOptimization(false)
+                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             }
 
             val enhanced48k = ortEnv.createSession(modelManager.modelFile.absolutePath, sessionOptions).use { session ->
@@ -99,8 +103,8 @@ class MossFormer2VoiceEnhancer(
 
             onProgress(1.0f, "Voz aprimorada com sucesso!")
             Result.success(outFile)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(t.message ?: "Erro de memória/processamento na IA de Voz."))
         }
     }
 
@@ -142,14 +146,21 @@ class MossFormer2VoiceEnhancer(
             // 2. Compute 1920-pt STFT
             val (stftRe, stftIm) = AudioDsp.stft1920(chunkBuf, AudioDsp.CHUNK_FRAMES)
 
-            // 3. Run ONNX inference
+            // 3. Run ONNX inference (zero-copy native FloatBuffer)
             val maskFlat = OnnxTensor.createTensor(
                 ortEnv,
                 FloatBuffer.wrap(features),
                 inputShape
             ).use { inputTensor ->
                 session.run(mapOf(inputName to inputTensor)).use { results ->
-                    extractMaskFlat(results[0].value)
+                    val outTensor = results[0] as? OnnxTensor
+                    val buf = outTensor?.floatBuffer
+                    if (buf != null) {
+                        val expected = AudioDsp.CHUNK_FRAMES * AudioDsp.NUM_BINS_1920
+                        FloatArray(expected).also { buf.get(it, 0, min(expected, buf.remaining())) }
+                    } else {
+                        extractMaskFlat(results[0].value)
+                    }
                 }
             }
 

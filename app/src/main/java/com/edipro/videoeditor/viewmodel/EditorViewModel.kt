@@ -36,7 +36,9 @@ import com.edipro.videoeditor.model.VoiceEffectType
 import com.edipro.videoeditor.model.VoiceFxUiState
 import com.edipro.videoeditor.model.VolumeAutomation
 import com.edipro.videoeditor.model.VolumeScope
+import coil.Coil
 import com.edipro.videoeditor.player.PreviewPlaybackController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -127,6 +129,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _stemsState = MutableStateFlow(
         StemSeparationUiState(
+            scnetMobileStatus = if (scNetModelManager.isModelReady(ScNetModelVariant.SCNET_MOBILE_2_75S)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
             scnetStatus = if (scNetModelManager.isModelReady(ScNetModelVariant.SCNET)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
             scnetLargeStatus = if (scNetModelManager.isModelReady(ScNetModelVariant.SCNET_LARGE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
         )
@@ -165,6 +168,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
 
     private var playbackJob: Job? = null
+    private var scNetJob: Job? = null
 
     fun consumeToast() {
         _toastMessage.value = null
@@ -1403,11 +1407,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
-    // SCNet & SCNet-Large (starrytong) 4-Stem Separation + Per-Stem Keyframes
+    // SCNet Celular / SCNet / SCNet-Large (starrytong) 4-Stem Separation + Keyframes
     // -------------------------------------------------------------------------
 
     fun selectScNetVariant(variant: ScNetModelVariant) {
         _stemsState.update { it.copy(selectedVariant = variant, lastError = null) }
+    }
+
+    fun setGentleMobileMode(enabled: Boolean) {
+        _stemsState.update { it.copy(gentleMobileMode = enabled) }
     }
 
     fun selectStemForKeyframes(kind: StemKind) {
@@ -1424,10 +1432,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun downloadScNetModel(variant: ScNetModelVariant = _stemsState.value.selectedVariant) {
-        val currentStatus = when (variant) {
-            ScNetModelVariant.SCNET -> _stemsState.value.scnetStatus
-            ScNetModelVariant.SCNET_LARGE -> _stemsState.value.scnetLargeStatus
-        }
+        val currentStatus = _stemsState.value.statusFor(variant)
         if (currentStatus is AiModelStatus.Downloading) return
 
         viewModelScope.launch {
@@ -1451,6 +1456,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private fun updateScNetModelStatus(variant: ScNetModelVariant, status: AiModelStatus) {
         _stemsState.update { s ->
             when (variant) {
+                ScNetModelVariant.SCNET_MOBILE_2_75S -> s.copy(scnetMobileStatus = status)
                 ScNetModelVariant.SCNET -> s.copy(scnetStatus = status)
                 ScNetModelVariant.SCNET_LARGE -> s.copy(scnetLargeStatus = status)
             }
@@ -1458,6 +1464,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun separateSelectedClipWithScNet() {
+        if (_stemsState.value.isSeparating) return
         val state = _projectState.value
         val target = resolveAiTarget(state)
         if (target == null) {
@@ -1472,48 +1479,79 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val (targetId, sourceUri) = target
         val keepOriginal = _stemsState.value.keepOriginalOption
-        pausePlayback()
+        val gentleMode = _stemsState.value.gentleMobileMode
 
-        viewModelScope.launch {
+        // Free ExoPlayer buffers and Coil bitmap cache before heavy ONNX inference
+        pausePlayback()
+        playbackController.trimMemoryForHeavyAi()
+        runCatching { Coil.imageLoader(appContext).memoryCache?.clear() }
+        System.gc()
+
+        scNetJob?.cancel()
+        scNetJob = viewModelScope.launch {
             _stemsState.update {
                 it.copy(
                     isSeparating = true,
                     separationProgress = 0.02f,
-                    separationStage = "Iniciando ${variant.shortLabel}...",
+                    separationStage = "Liberando memória e iniciando ${variant.shortLabel}...",
                     lastError = null
                 )
             }
-            val result = scNetSeparator.separateClipTo4Stems(
-                clipId = targetId,
-                sourceUri = sourceUri,
-                variant = variant,
-                keepOriginalAudio = keepOriginal,
-                onProgress = { p, stage ->
-                    _stemsState.update { it.copy(separationProgress = p, separationStage = stage) }
-                }
-            )
+            try {
+                val result = scNetSeparator.separateClipTo4Stems(
+                    clipId = targetId,
+                    sourceUri = sourceUri,
+                    variant = variant,
+                    keepOriginalAudio = keepOriginal,
+                    gentleMobileMode = gentleMode,
+                    onProgress = { p, stage ->
+                        _stemsState.update { it.copy(separationProgress = p, separationStage = stage) }
+                    }
+                )
 
-            result.fold(
-                onSuccess = { stemData ->
-                    setTargetStems(targetId, stemData)
-                    _stemsState.update {
-                        it.copy(
-                            isSeparating = false,
-                            separationProgress = 1f,
-                            separationStage = "4 faixas prontas: Vocal, Bateria, Baixo e Outros!"
-                        )
+                result.fold(
+                    onSuccess = { stemData ->
+                        setTargetStems(targetId, stemData)
+                        _stemsState.update {
+                            it.copy(
+                                isSeparating = false,
+                                separationProgress = 1f,
+                                separationStage = "4 faixas prontas: Vocal, Bateria, Baixo e Outros!"
+                            )
+                        }
+                        showToast("Áudio separado em 4 faixas com ${variant.shortLabel}!")
+                    },
+                    onFailure = { err ->
+                        _stemsState.update {
+                            it.copy(
+                                isSeparating = false,
+                                lastError = err.message ?: "Erro ao separar faixas com SCNet."
+                            )
+                        }
                     }
-                    showToast("Áudio separado em 4 faixas com ${variant.shortLabel}!")
-                },
-                onFailure = { err ->
-                    _stemsState.update {
-                        it.copy(
-                            isSeparating = false,
-                            lastError = err.message ?: "Erro ao separar faixas com SCNet."
-                        )
-                    }
+                )
+            } catch (_: CancellationException) {
+                _stemsState.update {
+                    it.copy(
+                        isSeparating = false,
+                        separationProgress = 0f,
+                        separationStage = "Separação cancelada."
+                    )
                 }
-            )
+            } finally {
+                scNetJob = null
+                playbackController.syncState(_projectState.value, forceSeek = true)
+            }
+        }
+    }
+
+    fun cancelScNetSeparation() {
+        val job = scNetJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Separação cancelada.")
+        } else {
+            _stemsState.update { it.copy(isSeparating = false) }
         }
     }
 
@@ -2302,6 +2340,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         playbackJob?.cancel()
+        scNetJob?.cancel()
         playbackController.release()
     }
 }

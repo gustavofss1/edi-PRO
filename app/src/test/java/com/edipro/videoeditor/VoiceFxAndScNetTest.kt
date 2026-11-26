@@ -132,4 +132,90 @@ class VoiceFxAndScNetTest {
         assertEquals(0.8f, secondHalf.drums.volumeAutomation.evaluateGain(0L), 1e-4f)
         assertEquals(1.6f, secondHalf.drums.volumeAutomation.evaluateGain(1000L), 1e-4f)
     }
+
+    @Test
+    fun scNetMobile275sInterleavedFloatBufferRoundtripReconstructsStereo() {
+        val variant = ScNetModelVariant.SCNET_MOBILE_2_75S
+        val segLen = variant.chunkSamples
+        val frames = variant.stftFrames
+        val paddedLen = variant.paddedSegmentSamples
+        val chStride = ScNetStemSeparator.FREQ_BINS * frames
+
+        val left = FloatArray(segLen) { i ->
+            (0.45 * sin(2.0 * PI * 261.63 * i / ScNetStemSeparator.SAMPLE_RATE)).toFloat()
+        }
+        val right = FloatArray(segLen) { i ->
+            (0.35 * sin(2.0 * PI * 440.0 * i / ScNetStemSeparator.SAMPLE_RATE)).toFloat()
+        }
+
+        val planarMix = ScNetStemSeparator.computeStereoStft4096(
+            leftSeg = left,
+            rightSeg = right,
+            paddedSegmentSamples = paddedLen,
+            frames = frames
+        )
+        assertEquals(4 * chStride, planarMix.size)
+
+        // Pack the mix spectrogram into the [8, 2049, 120, 2] interleaved output layout at stem 3 (vocals)
+        val interleaved = FloatArray(8 * chStride * 2)
+        val stemIndex = ScNetStemSeparator.IDX_VOCALS
+        val planeL = (stemIndex * 2 + 0) * chStride * 2
+        val planeR = (stemIndex * 2 + 1) * chStride * 2
+        for (i in 0 until chStride) {
+            interleaved[planeL + i * 2] = planarMix[i]
+            interleaved[planeL + i * 2 + 1] = planarMix[chStride + i]
+            interleaved[planeR + i * 2] = planarMix[2 * chStride + i]
+            interleaved[planeR + i * 2 + 1] = planarMix[3 * chStride + i]
+        }
+        val buf = java.nio.FloatBuffer.wrap(interleaved)
+
+        val recL = ScNetStemSeparator.computeChannelIstft4096FromBuffer(
+            specBuffer = buf,
+            stemIndex = stemIndex,
+            channelIndex = 0,
+            frames = frames,
+            paddedSegmentSamples = paddedLen,
+            isInterleavedReIm = true,
+            outputLength = segLen
+        )
+        val recR = ScNetStemSeparator.computeChannelIstft4096FromBuffer(
+            specBuffer = buf,
+            stemIndex = stemIndex,
+            channelIndex = 1,
+            frames = frames,
+            paddedSegmentSamples = paddedLen,
+            isInterleavedReIm = true,
+            outputLength = segLen
+        )
+
+        var maxErrL = 0f
+        var maxErrR = 0f
+        for (i in 4096 until segLen - 4096) {
+            maxErrL = maxOf(maxErrL, abs(recL[i] - left[i]))
+            maxErrR = maxOf(maxErrR, abs(recR[i] - right[i]))
+        }
+        assertTrue("SCNet 2.75s Left interleaved iSTFT max error $maxErrL too high", maxErrL < 2e-3f)
+        assertTrue("SCNet 2.75s Right interleaved iSTFT max error $maxErrR too high", maxErrR < 2e-3f)
+    }
+
+    @Test
+    fun scNetOverlapCrossfadePreservesConstantGainAcrossChunkBoundary() {
+        val overlap = 1024
+        val prevTail = FloatArray(overlap) { 0.75f }
+        val nextChunk = FloatArray(2048) { 0.75f }
+
+        ScNetStemSeparator.blendOverlapHeadInPlace(prevTail, nextChunk, overlap)
+
+        for (i in 0 until overlap) {
+            assertEquals(0.75f, nextChunk[i], 1e-5f)
+        }
+
+        // Also check linear ramp from 1.0 -> 0.0
+        val ones = FloatArray(overlap) { 1.0f }
+        val zeros = FloatArray(overlap) { 0.0f }
+        ScNetStemSeparator.blendOverlapHeadInPlace(ones, zeros, overlap)
+        assertEquals(1.0f, zeros[0], 1e-5f)
+        assertEquals(0.5f, zeros[overlap / 2], 2e-3f)
+        assertEquals(0.0f, zeros[overlap - 1], 1e-5f)
+    }
 }

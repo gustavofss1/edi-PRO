@@ -12,6 +12,7 @@ import com.edipro.videoeditor.model.RifeInterpolationData
 import com.edipro.videoeditor.model.RifeModelVariant
 import com.edipro.videoeditor.model.SpeedAutomation
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -219,6 +220,7 @@ class RifeFrameInterpolator(
         projectSpeedMultiplier: Float,
         variant: RifeModelVariant,
         outputFps: Int,
+        isFpsBoostMode: Boolean = false,
         onProgress: (Float, String) -> Unit
     ): Result<RifeInterpolationData> = withContext(Dispatchers.Default) {
         if (!modelManager.isModelReady(variant)) {
@@ -231,13 +233,18 @@ class RifeFrameInterpolator(
             retriever.setDataSource(context, sourceUri)
 
             val rawDurMs = (trimEndMs - trimStartMs).coerceAtLeast(300L)
-            val safeOutFps = outputFps.coerceIn(20, 60)
+            val safeOutFps = outputFps.coerceIn(20, 120)
             val outputDurMs = speedAutomation.computeOutputDurationMs(rawDurMs, projectSpeedMultiplier)
-            val totalOutFrames = max(2, ((outputDurMs * safeOutFps) / 1000L).toInt()).coerceAtMost(900)
+            val totalOutFrames = max(2, ((outputDurMs * safeOutFps) / 1000L).toInt()).coerceAtMost(2400)
 
-            // Sample source video frames cleanly at ~24 fps across [trimStartMs..trimEndMs]
-            val srcFps = 24
-            val srcCount = max(2, ((rawDurMs * srcFps) / 1000L).toInt()).coerceAtMost(480)
+            // Detect real source video FPS (fall back to 30 fps for FPS Boost or 24 fps for slow-mo)
+            val detectedSrcFps = detectSourceFps(retriever, defaultFps = if (isFpsBoostMode) 30 else 24)
+            val srcFps = if (isFpsBoostMode) {
+                detectedSrcFps.coerceIn(15, min(60, safeOutFps))
+            } else {
+                detectedSrcFps.coerceIn(15, 30)
+            }
+            val srcCount = max(2, ((rawDurMs * srcFps) / 1000L).toInt()).coerceAtMost(900)
             val srcFrameStepMs = rawDurMs.toDouble() / (srcCount - 1).coerceAtLeast(1).toDouble()
 
             val seqDir = File(cacheRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
@@ -287,10 +294,17 @@ class RifeFrameInterpolator(
                 return entry
             }
 
+            val stagePrefix = if (isFpsBoostMode) {
+                "Subindo para ${safeOutFps}fps com ${variant.shortLabel}"
+            } else {
+                "Gerando quadros suaves com ${variant.shortLabel}"
+            }
+
             ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
                 for (outIdx in 0 until totalOutFrames) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     val frac = 0.10f + 0.88f * (outIdx.toFloat() / totalOutFrames.toFloat())
-                    onProgress(frac, "Gerando quadros suaves com ${variant.shortLabel} (${outIdx + 1}/$totalOutFrames)...")
+                    onProgress(frac, "$stagePrefix (${outIdx + 1}/$totalOutFrames)...")
 
                     val outMs = (outIdx * 1000L) / safeOutFps
                     val srcLocalMs = speedAutomation.mapOutputToSourceMs(outMs, rawDurMs, projectSpeedMultiplier)
@@ -334,7 +348,12 @@ class RifeFrameInterpolator(
                 }
             }
 
-            onProgress(1.0f, "Câmera lenta suave pronta ($totalOutFrames quadros a ${safeOutFps}fps)!")
+            val doneMsg = if (isFpsBoostMode) {
+                "Vídeo elevado para ${safeOutFps}fps ($totalOutFrames quadros)!"
+            } else {
+                "Câmera lenta suave pronta ($totalOutFrames quadros a ${safeOutFps}fps)!"
+            }
+            onProgress(1.0f, doneMsg)
             Result.success(
                 RifeInterpolationData(
                     modelVariant = variant,
@@ -344,11 +363,30 @@ class RifeFrameInterpolator(
                     outputDurationMs = outputDurMs
                 )
             )
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(t.message ?: "Erro ao gerar quadros com RIFE."))
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun detectSourceFps(retriever: MediaMetadataRetriever, defaultFps: Int): Int {
+        val captureRate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+            ?.toFloatOrNull()
+        if (captureRate != null && captureRate in 10f..120f) {
+            return captureRate.roundToInt()
+        }
+        val frameCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull()
+        } else null
+        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        if (frameCount != null && frameCount > 1L && durationMs != null && durationMs > 200L) {
+            val computed = (frameCount * 1000.0 / durationMs.toDouble()).roundToInt()
+            if (computed in 10..120) return computed
+        }
+        return defaultFps
     }
 
     private fun synthesizeWithRife(

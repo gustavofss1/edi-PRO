@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SlowMotionVideo
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Title
@@ -489,6 +490,7 @@ fun BottomEditorToolbar(
     val tools = listOf(
         Triple(ActiveToolTab.TRIM, "Recortar", Icons.Default.ContentCut),
         Triple(ActiveToolTab.SPEED, "Velocidade", Icons.Default.Speed),
+        Triple(ActiveToolTab.FPS_BOOST, "FPS IA", Icons.Default.SlowMotionVideo),
         Triple(ActiveToolTab.AUDIO, "Áudio", Icons.Default.MusicNote),
         Triple(ActiveToolTab.TEXT, "Texto", Icons.Default.Title),
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
@@ -514,6 +516,7 @@ fun BottomEditorToolbar(
             val tint = when {
                 isSelected -> EdiColors.AccentCyan
                 tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
+                tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan
                 tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
                 tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
                 tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple

@@ -455,3 +455,240 @@ fun SpeedToolPanel(
         }
     }
 }
+
+/**
+ * Independent AI FPS Boost panel (30, 60, or 120 fps) powered by Practical-RIFE ONNX.
+ * Works on any video clip WITHOUT needing slow motion — raises frame rate smoothly on-device.
+ */
+@Composable
+fun FpsBoostToolPanel(
+    speedState: SpeedUiState,
+    speedContext: ActiveSpeedContext,
+    onSelectRifeVariant: (RifeModelVariant) -> Unit,
+    onSelectFpsBoostTarget: (Int) -> Unit,
+    onDownloadRifeModel: (RifeModelVariant) -> Unit,
+    onRunFpsBoost: () -> Unit,
+    onCancelFpsBoost: () -> Unit,
+    onRemoveFpsBoost: () -> Unit,
+    onClose: () -> Unit
+) {
+    PanelContainer(
+        title = "Aumentar FPS com IA (30 / 60 / 120)",
+        subtitle = "Alvo: ${speedContext.title} • Gera quadros sem precisar de câmera lenta",
+        onClose = onClose
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(225.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (!speedContext.available || speedContext.targetId == null) {
+                Text(
+                    text = "Adicione ou selecione um vídeo na timeline (faixa principal ou camada) para subir o FPS com IA.",
+                    color = EdiColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+                return@Column
+            }
+
+            // 1. Target FPS Selector: 30, 60, 120 fps
+            Text("FPS desejado:", color = EdiColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    30 to "Padrão",
+                    60 to "Fluido",
+                    120 to "Ultra Suave"
+                ).forEach { (fps, tag) ->
+                    val active = speedState.fpsBoostTargetFps == fps
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (active) EdiColors.AccentCyan.copy(alpha = 0.22f) else EdiColors.BgCard)
+                            .border(
+                                width = if (active) 1.5.dp else 0.7.dp,
+                                color = if (active) EdiColors.AccentCyan else EdiColors.BorderSubtle,
+                                shape = RoundedCornerShape(9.dp)
+                            )
+                            .clickable(enabled = !speedState.isInterpolating) { onSelectFpsBoostTarget(fps) }
+                            .padding(vertical = 7.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "$fps fps",
+                            color = if (active) EdiColors.AccentCyan else EdiColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = tag,
+                            color = EdiColors.TextSecondary,
+                            fontSize = 9.sp
+                        )
+                    }
+                }
+            }
+
+            // 2. RIFE AI Model Selector (shared with Slow-Mo — download once, use in both!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                RifeModelVariant.entries.forEach { variant ->
+                    val selected = speedState.selectedRifeVariant == variant
+                    val st = if (variant == RifeModelVariant.RIFE_V417_LITE) speedState.rifeLiteStatus else speedState.rifeFullStatus
+                    val check = if (st is AiModelStatus.Ready) " ✓" else ""
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (selected) EdiColors.AccentTeal.copy(alpha = 0.22f) else EdiColors.BgCard)
+                            .border(
+                                width = if (selected) 1.3.dp else 0.6.dp,
+                                color = if (selected) EdiColors.AccentTeal else EdiColors.BorderSubtle,
+                                shape = RoundedCornerShape(7.dp)
+                            )
+                            .clickable(enabled = !speedState.isInterpolating) { onSelectRifeVariant(variant) }
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${variant.shortLabel}$check",
+                            color = if (selected) EdiColors.AccentTeal else EdiColors.TextPrimary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // 3. Download / Run / Progress + Cancel
+            when (val mStatus = speedState.currentModelStatus()) {
+                is AiModelStatus.NotDownloaded, is AiModelStatus.Error -> {
+                    val v = speedState.selectedRifeVariant
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(EdiColors.BgCard)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "IA RIFE (fluxo óptico offline): cria quadros novos entre os quadros do vídeo para elevar a taxa para 30, 60 ou 120 fps em velocidade normal.",
+                            color = EdiColors.TextSecondary,
+                            fontSize = 10.sp
+                        )
+                        if (mStatus is AiModelStatus.Error) {
+                            Text(mStatus.message, color = EdiColors.AccentRed, fontSize = 10.sp)
+                        }
+                        Button(
+                            onClick = { onDownloadRifeModel(v) },
+                            colors = ButtonDefaults.buttonColors(containerColor = EdiColors.AccentCyan),
+                            shape = RoundedCornerShape(9.dp),
+                            modifier = Modifier.fillMaxWidth().height(38.dp)
+                        ) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Baixar ${v.shortLabel}", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                is AiModelStatus.Downloading -> {
+                    LinearProgressIndicator(
+                        progress = { mStatus.progress },
+                        color = EdiColors.AccentCyan,
+                        trackColor = EdiColors.BorderSubtle,
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+                    )
+                    Text(
+                        text = String.format("Baixando RIFE: %.1f / %.1f MB (%d%%)", mStatus.downloadedMb, mStatus.totalMb, (mStatus.progress * 100).roundToInt()),
+                        color = EdiColors.AccentCyan,
+                        fontSize = 10.sp
+                    )
+                }
+
+                AiModelStatus.Ready -> {
+                    if (speedState.isInterpolating) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(EdiColors.BgCard)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            LinearProgressIndicator(
+                                progress = { speedState.progress },
+                                color = EdiColors.AccentCyan,
+                                trackColor = EdiColors.BorderSubtle,
+                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                            Text(
+                                text = "${(speedState.progress * 100).roundToInt()}% • ${speedState.stageText}",
+                                color = EdiColors.AccentCyan,
+                                fontSize = 11.sp
+                            )
+                            OutlinedButton(
+                                onClick = onCancelFpsBoost,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().height(34.dp)
+                            ) {
+                                Text("Cancelar", color = EdiColors.AccentRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    } else {
+                        if (speedContext.rifeFrames != null) {
+                            Text(
+                                text = "✓ Ativo neste vídeo: ${speedContext.rifeFrames.outputFps} fps (${speedContext.rifeFrames.frameCount} quadros gerados)",
+                                color = EdiColors.AccentTeal,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = onRunFpsBoost,
+                                colors = ButtonDefaults.buttonColors(containerColor = EdiColors.AccentCyan),
+                                shape = RoundedCornerShape(9.dp),
+                                modifier = Modifier.weight(1f).height(38.dp)
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Subir para ${speedState.fpsBoostTargetFps} fps",
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            if (speedContext.rifeFrames != null) {
+                                OutlinedButton(
+                                    onClick = onRemoveFpsBoost,
+                                    shape = RoundedCornerShape(9.dp),
+                                    modifier = Modifier.height(38.dp)
+                                ) {
+                                    Text("Remover", color = EdiColors.AccentRed, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            speedState.lastError?.let { err ->
+                Text(err, color = EdiColors.AccentRed, fontSize = 10.sp)
+            }
+        }
+    }
+}

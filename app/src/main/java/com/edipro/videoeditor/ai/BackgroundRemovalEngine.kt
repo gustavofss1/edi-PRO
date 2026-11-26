@@ -13,6 +13,7 @@ import com.edipro.videoeditor.model.BackgroundCutoutData
 import com.edipro.videoeditor.model.BgRemovalModelVariant
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -360,20 +361,13 @@ class BackgroundRemovalEngine(
                 segmentBitmapWithSession(ortEnv, session, rawBmp, variant, edgeSoftness)
             }
 
-            onProgress(0.84f, "Gerando recorte transparente e fundo desfocado...")
+            onProgress(0.84f, "Salvando recorte transparente (chroma/cenário)...")
             val stamp = System.currentTimeMillis()
             val cutoutFile = File(cutoutsRoot, "${clipId}_${stamp}_cutout.png")
             FileOutputStream(cutoutFile).use { fos ->
                 cutoutBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
 
-            val blurFile = File(cutoutsRoot, "${clipId}_${stamp}_blur.jpg")
-            val blurred = createBlurredBitmap(rawBmp, maxDim = 540, radius = 14)
-            FileOutputStream(blurFile).use { fos ->
-                blurred.compress(Bitmap.CompressFormat.JPEG, 85, fos)
-            }
-
-            blurred.recycle()
             cutoutBmp.recycle()
             rawBmp.recycle()
 
@@ -383,13 +377,15 @@ class BackgroundRemovalEngine(
                     modelVariant = variant,
                     isVideoSequence = false,
                     cutoutImagePath = cutoutFile.absolutePath,
-                    blurredImagePath = blurFile.absolutePath,
+                    blurredImagePath = null,
                     bgMode = defaultBgMode,
                     edgeSoftness = edgeSoftness
                 )
             )
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(t.message ?: "Erro ao recortar fundo da foto."))
         }
     }
 
@@ -413,8 +409,8 @@ class BackgroundRemovalEngine(
             onProgress(0.04f, "Preparando vídeo para recorte IA...")
             retriever.setDataSource(context, sourceUri)
             val durationMs = (trimEndMs - trimStartMs).coerceAtLeast(300L)
-            val safeFps = fps.coerceIn(8, 24)
-            val totalFrames = max(1, ((durationMs * safeFps) / 1000L).toInt()).coerceAtMost(720)
+            val safeFps = fps.coerceIn(8, 30)
+            val totalFrames = max(1, ((durationMs * safeFps) / 1000L).toInt()).coerceAtMost(1200)
 
             val seqDir = File(cutoutsRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
 
@@ -424,8 +420,9 @@ class BackgroundRemovalEngine(
 
             ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
                 for (i in 0 until totalFrames) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     val p = 0.12f + 0.85f * (i.toFloat() / totalFrames.toFloat())
-                    onProgress(p, "Recortando fundo com IA (quadro ${i + 1}/$totalFrames)...")
+                    onProgress(p, "Recortando fundo a ${safeFps}fps (quadro ${i + 1}/$totalFrames)...")
 
                     val timeUs = (trimStartMs + (i * 1000L) / safeFps) * 1000L
                     val rawFrame = runCatching {
@@ -459,20 +456,12 @@ class BackgroundRemovalEngine(
                         cutoutFrame.compress(fmt, 92, fos)
                     }
 
-                    // Also save compact blurred background frame for instant portrait bokeh switching
-                    val blurredFrame = createBlurredBitmap(argbFrame, maxDim = 360, radius = 11)
-                    val outBlur = File(seqDir, "blur_${String.format("%05d", i)}.jpg")
-                    FileOutputStream(outBlur).use { fos ->
-                        blurredFrame.compress(Bitmap.CompressFormat.JPEG, 80, fos)
-                    }
-
-                    blurredFrame.recycle()
                     cutoutFrame.recycle()
                     argbFrame.recycle()
                 }
             }
 
-            onProgress(1.0f, "Recorte de fundo concluído ($totalFrames quadros)!")
+            onProgress(1.0f, "Fundo removido ($totalFrames quadros a ${safeFps}fps)!")
             Result.success(
                 BackgroundCutoutData(
                     modelVariant = variant,
@@ -485,8 +474,10 @@ class BackgroundRemovalEngine(
                     edgeSoftness = edgeSoftness
                 )
             )
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(t.message ?: "Erro ao recortar fundo do vídeo."))
         } finally {
             runCatching { retriever.release() }
         }

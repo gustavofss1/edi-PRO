@@ -58,23 +58,25 @@ fun BgRemovalToolPanel(
     onEdgeSoftnessChange: (Float) -> Unit,
     onDownloadModel: (BgRemovalModelVariant) -> Unit,
     onRunRemoval: () -> Unit,
+    onCancelRemoval: () -> Unit,
     onSelectBgMode: (CutoutBackgroundMode) -> Unit,
     onSelectBgColor: (Long) -> Unit,
     onPickCustomBgImage: () -> Unit,
+    onMoveMainCutoutToLayer: () -> Unit,
     onRemoveCutout: () -> Unit,
     onClose: () -> Unit
 ) {
     val activeCutout = bgContext.cutout
 
     PanelContainer(
-        title = "Recorte de Fundo IA (Pessoa + Objeto)",
-        subtitle = "Alvo: ${bgContext.targetName} • Mantém pessoa e o que ela segura",
+        title = "Recortar Fundo IA (Chroma / Cenário)",
+        subtitle = "Alvo: ${bgContext.targetName} • Remove o fundo mantendo pessoa e objetos",
         onClose = onClose
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (activeCutout != null && !bgContext.isOverlayLayer) 250.dp else 215.dp)
+                .height(if (activeCutout != null && !bgContext.isOverlayLayer) 275.dp else 225.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -97,7 +99,7 @@ fun BgRemovalToolPanel(
                                 color = if (selected) EdiColors.AccentCyan else EdiColors.BorderSubtle,
                                 shape = RoundedCornerShape(8.dp)
                             )
-                            .clickable { onSelectVariant(variant) }
+                            .clickable(enabled = !bgState.isProcessing) { onSelectVariant(variant) }
                             .padding(horizontal = 8.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -112,28 +114,30 @@ fun BgRemovalToolPanel(
                 }
             }
 
-            // Video FPS & Edge Softness controls
+            // Video Cutout FPS selector (up to 30 fps!)
             if (bgContext.isVideo) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Qualidade vídeo:", color = EdiColors.TextSecondary, fontSize = 11.sp)
-                    listOf(12 to "12 fps (Rápido)", 20 to "20 fps (Suave)").forEach { (fps, label) ->
+                    Text("FPS do recorte:", color = EdiColors.TextSecondary, fontSize = 11.sp)
+                    listOf(12, 20, 24, 30).forEach { fps ->
                         val active = bgState.videoFps == fps
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(7.dp))
-                                .background(if (active) EdiColors.AccentPurple else EdiColors.BgCard)
-                                .clickable { onSelectVideoFps(fps) }
+                                .background(if (active) EdiColors.AccentCyan else EdiColors.BgCard)
+                                .clickable(enabled = !bgState.isProcessing) { onSelectVideoFps(fps) }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
                             Text(
-                                text = label,
+                                text = "$fps fps",
                                 color = if (active) Color.Black else EdiColors.TextPrimary,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
@@ -166,7 +170,7 @@ fun BgRemovalToolPanel(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "IA de segmentação de primeiro plano do Hugging Face: recorta o fundo mantendo a pessoa inteira, cabelos e qualquer objeto que ela esteja segurando. Baixa uma vez e roda 100% offline.",
+                            text = "Remove completamente o fundo (estilo Chroma Key) mantendo a pessoa e objetos segurados, pronto para colocar em qualquer cenário de foto ou vídeo. Roda 100% offline.",
                             color = EdiColors.TextSecondary,
                             fontSize = 10.sp
                         )
@@ -217,13 +221,33 @@ fun BgRemovalToolPanel(
 
                 AiModelStatus.Ready -> {
                     if (bgState.isProcessing) {
-                        LinearProgressIndicator(
-                            progress = { bgState.progress },
-                            color = EdiColors.AccentCyan,
-                            trackColor = EdiColors.BorderSubtle,
-                            modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
-                        )
-                        Text(bgState.stageText, color = EdiColors.AccentCyan, fontSize = 11.sp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(EdiColors.BgCard)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            LinearProgressIndicator(
+                                progress = { bgState.progress },
+                                color = EdiColors.AccentCyan,
+                                trackColor = EdiColors.BorderSubtle,
+                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                            Text(
+                                text = "${(bgState.progress * 100).roundToInt()}% • ${bgState.stageText}",
+                                color = EdiColors.AccentCyan,
+                                fontSize = 11.sp
+                            )
+                            OutlinedButton(
+                                onClick = onCancelRemoval,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().height(34.dp)
+                            ) {
+                                Text("Cancelar Recorte", color = EdiColors.AccentRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     } else {
                         Button(
                             onClick = onRunRemoval,
@@ -235,7 +259,7 @@ fun BgRemovalToolPanel(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = if (activeCutout != null) "Recortar Novamente (${bgState.selectedVariant.shortLabel})"
-                                else "Recortar Fundo Automático",
+                                else "Remover Fundo (Chroma IA)",
                                 color = Color.Black,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp
@@ -245,21 +269,26 @@ fun BgRemovalToolPanel(
                 }
             }
 
-            // Replacement Background Controls once cutout is active!
+            // Replacement Scenario / Chroma Key Controls once cutout is active!
             if (activeCutout != null && !bgState.isProcessing) {
                 if (bgContext.isOverlayLayer) {
                     Text(
-                        text = "✓ Recorte transparente ativo! A pessoa e os objetos que ela segura agora flutuam por cima do vídeo principal.",
+                        text = "✓ Fundo removido! A pessoa e os objetos estão recortados sobre o cenário da faixa principal.",
                         color = EdiColors.AccentTeal,
                         fontSize = 11.sp
                     )
                 } else {
-                    Text("Fundo atrás da pessoa:", color = EdiColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Cenário / Fundo atrás da pessoa:", color = EdiColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    val availableModes = listOf(
+                        CutoutBackgroundMode.TRANSPARENT,
+                        CutoutBackgroundMode.CUSTOM_IMAGE,
+                        CutoutBackgroundMode.SOLID_COLOR
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        CutoutBackgroundMode.entries.forEach { mode ->
+                        availableModes.forEach { mode ->
                             val selected = activeCutout.bgMode == mode
                             Box(
                                 modifier = Modifier
@@ -273,7 +302,7 @@ fun BgRemovalToolPanel(
                                             onSelectBgMode(mode)
                                         }
                                     }
-                                    .padding(vertical = 6.dp),
+                                    .padding(vertical = 7.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -291,6 +320,7 @@ fun BgRemovalToolPanel(
                         val swatches = remember {
                             listOf(
                                 0xFF00D148L, // Chroma Green
+                                0xFF0047BBL, // Chroma Blue
                                 0xFF000000L, // Studio Black
                                 0xFFFFFFFFL, // White
                                 0xFF0B1E3AL, // Deep Navy
@@ -332,8 +362,16 @@ fun BgRemovalToolPanel(
                         ) {
                             Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text("Escolher Outra Foto de Fundo", fontSize = 11.sp)
+                            Text("Escolher Outro Cenário (Foto)", fontSize = 11.sp)
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = onMoveMainCutoutToLayer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().height(34.dp)
+                    ) {
+                        Text("Enviar para Camada (para colocar sobre outro vídeo)", color = EdiColors.AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 

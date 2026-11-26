@@ -24,13 +24,13 @@ Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer +
   - Pipeline de **streaming direto em disco + leitura zero-copy de tensores + Modo Seguro Celular** (1 núcleo em baixa prioridade + pausas curtas entre blocos + botão Cancelar) para processar com segurança sem travar nem fechar o aplicativo.
   - Separa o arquivo selecionado em **Vocal, Bateria, Baixo e Outros**, permitindo escolher entre **substituir o áudio do arquivo pelas 4 faixas** ou **manter o áudio original + as 4 faixas**.
   - Mixer individual com volume (`0%–200%`), Mute/Solo e o **mesmo sistema de chaves (keyframes)** para automatizar o volume de cada uma das 4 faixas ao longo do vídeo (no preview e na exportação MP4).
-- **Recorte Automático de Fundo com IA (`Fundo IA` — Pessoa + Objetos Segurados):**
-  - Escolha entre **BRIA RMBG-1.4** (`briaai/RMBG-1.4`, 42.3 MB, rápido em 1024px) ou **BiRefNet-Lite** (`shozebDev/birefnet-lite-512-onnx`, 93.9 MB, MIT, altíssimo detalhe em cabelos e bordas), ambos no Hugging Face rodando 100% offline via ONNX Runtime.
-  - Por serem modelos de segmentação de primeiro plano saliente, preservam **tanto a pessoa inteira quanto objetos que ela esteja segurando nas mãos**.
-  - Funciona em **Fotos e Vídeos** (na Faixa Principal ou em Camadas com transparência sobre outro vídeo), com substituição instantânea de fundo: **Transparente**, **Desfocar Fundo (Bokeh)**, **Cor Sólida (inclui Verde Chroma)** ou **Foto de Fundo Personalizada**, refletido no preview e na exportação MP4.
-- **Controle de Velocidade (`Velocidade` — Geral, Clipe & Chaves + IA RIFE):**
-  - Ajuste de `0.1x` (super câmera lenta) até `4.0x` (acelerado), tanto na **Velocidade Geral (Projeto)** quanto no **Clipe Selecionado**, com presets rápidos e **curva de chaves (Speed Ramp)** para variar a velocidade suavemente ao longo do vídeo.
-  - **IA de Geração de Quadros para Câmera Lenta (`RIFE v4.17 Lite` 11 MB / `RIFE v4.26 Full` 23 MB — Hugging Face ONNX, MIT):** ao reduzir a velocidade abaixo de `1x`, gera quadros intermediários por fluxo óptico (24 / 30 / 60 fps) 100% offline no celular para deixar a câmera lenta fluida sem travamentos.
+- **Recorte Automático de Fundo com IA (`Fundo IA` — Chroma Key / Cenários até 30 fps):**
+  - Escolha entre **BRIA RMBG-1.4** (`briaai/RMBG-1.4`, 42.3 MB) ou **BiRefNet-Lite** (`shozebDev/birefnet-lite-512-onnx`, 93.9 MB, MIT), rodando 100% offline via ONNX Runtime.
+  - **Remove totalmente o plano de fundo** (estilo Chroma Key, sem fundo desfocado), mantendo a pessoa inteira e objetos segurados nas mãos, com suporte a vídeo em **12, 20, 24 ou 30 fps**.
+  - Coloque a pessoa em outros cenários escolhendo **Transparente**, **Cenário (Foto)**, **Chroma / Cor** (Verde Chroma, Azul Chroma, etc.) ou toque em **Enviar para Camada** para posicionar a pessoa recortada por cima de qualquer outro vídeo de cenário na Faixa Principal.
+- **Controle de Velocidade (`Velocidade`) & Aumentar FPS com IA (`FPS IA` — 30 / 60 / 120 fps):**
+  - Ajuste de `0.1x` até `4.0x` (Geral ou Clipe) com curvas usando o botão universal de chaves `◆`, mais câmera lenta suave via **RIFE ONNX**.
+  - **Botão dedicado `FPS IA` (sem precisar de câmera lenta):** eleva qualquer vídeo em velocidade normal para **30 fps**, **60 fps** ou **120 fps** gerando quadros intermediários por fluxo óptico (`RIFE v4.17 Lite` 11 MB / `RIFE v4.26 Full` 23 MB), com exportação real em 30 / 60 / 120 fps no MP4.
 - **Exportação Real em MP4:** renderização acelerada por hardware via AndroidX Media3 Transformer em `720p`, `1080p` ou `4K` (`9:16`, `16:9`, `1:1`), salvando em `Movies/EdiPRO/`.
 
 ## Como compilar o APK

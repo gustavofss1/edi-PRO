@@ -195,6 +195,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private var playbackJob: Job? = null
     private var scNetJob: Job? = null
+    private var bgRemovalJob: Job? = null
+    private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
 
     init {
@@ -2132,7 +2134,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setBgRemovalVideoFps(fps: Int) {
-        _bgRemovalState.update { it.copy(videoFps = fps.coerceIn(8, 24)) }
+        _bgRemovalState.update { it.copy(videoFps = fps.coerceIn(8, 30)) }
     }
 
     fun setBgRemovalEdgeSoftness(softness: Float) {
@@ -2236,6 +2238,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun runBgRemovalOnSelected() {
+        if (_bgRemovalState.value.isProcessing) return
         val ctx = resolveActiveBgRemovalContext(_projectState.value)
         if (ctx.targetId == null || ctx.sourceUri == null) {
             showToast("Selecione um vídeo ou foto (na faixa principal ou camada) para recortar o fundo.")
@@ -2249,14 +2252,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val fps = _bgRemovalState.value.videoFps
         val softness = _bgRemovalState.value.edgeSoftness
+        // Always remove the background cleanly (transparent/chroma cutout — NEVER blur!)
+        val existingMode = ctx.cutout?.bgMode?.takeIf { it != com.edipro.videoeditor.model.CutoutBackgroundMode.BLUR }
         val defaultBgMode = if (ctx.isOverlayLayer) {
             com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT
         } else {
-            ctx.cutout?.bgMode ?: com.edipro.videoeditor.model.CutoutBackgroundMode.BLUR
+            existingMode ?: com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT
         }
 
         pausePlayback()
-        viewModelScope.launch {
+        playbackController.trimMemoryForHeavyAi()
+        runCatching { Coil.imageLoader(appContext).memoryCache?.clear() }
+        System.gc()
+
+        bgRemovalJob?.cancel()
+        bgRemovalJob = viewModelScope.launch {
             _bgRemovalState.update {
                 it.copy(
                     isProcessing = true,
@@ -2266,55 +2276,122 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-            val result = if (ctx.isVideo) {
-                bgRemovalEngine.removeBackgroundFromVideo(
-                    clipId = ctx.targetId,
-                    sourceUri = ctx.sourceUri,
-                    trimStartMs = ctx.trimStartMs,
-                    trimEndMs = ctx.trimEndMs,
-                    variant = variant,
-                    fps = fps,
-                    edgeSoftness = softness,
-                    defaultBgMode = defaultBgMode,
-                    onProgress = { p, stage ->
-                        _bgRemovalState.update { it.copy(progress = p, stageText = stage) }
-                    }
-                )
-            } else {
-                bgRemovalEngine.removeBackgroundFromPhoto(
-                    clipId = ctx.targetId,
-                    sourceUri = ctx.sourceUri,
-                    variant = variant,
-                    edgeSoftness = softness,
-                    defaultBgMode = defaultBgMode,
-                    onProgress = { p, stage ->
-                        _bgRemovalState.update { it.copy(progress = p, stageText = stage) }
-                    }
-                )
-            }
-
-            result.fold(
-                onSuccess = { cutoutData ->
-                    setTargetCutout(ctx.targetId, cutoutData)
-                    _bgRemovalState.update {
-                        it.copy(
-                            isProcessing = false,
-                            progress = 1f,
-                            stageText = "Recorte concluído (pessoa + objeto preservados)!"
-                        )
-                    }
-                    showToast("Plano de fundo removido com ${variant.shortLabel}!")
-                },
-                onFailure = { err ->
-                    _bgRemovalState.update {
-                        it.copy(
-                            isProcessing = false,
-                            lastError = err.message ?: "Erro ao recortar fundo."
-                        )
-                    }
+            try {
+                val result = if (ctx.isVideo) {
+                    bgRemovalEngine.removeBackgroundFromVideo(
+                        clipId = ctx.targetId,
+                        sourceUri = ctx.sourceUri,
+                        trimStartMs = ctx.trimStartMs,
+                        trimEndMs = ctx.trimEndMs,
+                        variant = variant,
+                        fps = fps,
+                        edgeSoftness = softness,
+                        defaultBgMode = defaultBgMode,
+                        onProgress = { p, stage ->
+                            _bgRemovalState.update { it.copy(progress = p, stageText = stage) }
+                        }
+                    )
+                } else {
+                    bgRemovalEngine.removeBackgroundFromPhoto(
+                        clipId = ctx.targetId,
+                        sourceUri = ctx.sourceUri,
+                        variant = variant,
+                        edgeSoftness = softness,
+                        defaultBgMode = defaultBgMode,
+                        onProgress = { p, stage ->
+                            _bgRemovalState.update { it.copy(progress = p, stageText = stage) }
+                        }
+                    )
                 }
+
+                result.fold(
+                    onSuccess = { cutoutData ->
+                        setTargetCutout(ctx.targetId, cutoutData)
+                        _bgRemovalState.update {
+                            it.copy(
+                                isProcessing = false,
+                                progress = 1f,
+                                stageText = "Fundo removido (pessoa + objeto preservados)!"
+                            )
+                        }
+                        showToast("Fundo removido com ${variant.shortLabel}!")
+                    },
+                    onFailure = { err ->
+                        _bgRemovalState.update {
+                            it.copy(
+                                isProcessing = false,
+                                lastError = err.message ?: "Erro ao recortar fundo."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _bgRemovalState.update {
+                    it.copy(
+                        isProcessing = false,
+                        progress = 0f,
+                        stageText = "Recorte cancelado."
+                    )
+                }
+            } finally {
+                bgRemovalJob = null
+                playbackController.syncState(_projectState.value, forceSeek = true)
+            }
+        }
+    }
+
+    fun cancelBgRemoval() {
+        val job = bgRemovalJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Recorte de fundo cancelado.")
+        } else {
+            _bgRemovalState.update { it.copy(isProcessing = false) }
+        }
+    }
+
+    fun moveSelectedCutoutMainClipToLayer() {
+        val state = _projectState.value
+        val ctx = resolveActiveBgRemovalContext(state)
+        if (ctx.isOverlayLayer || ctx.targetId == null) return
+        val clip = state.mainClips.firstOrNull { it.id == ctx.targetId } ?: return
+        val startMs = state.mainClipStartMs(clip.id)
+        val transparentCutout = clip.cutout?.copy(bgMode = com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT)
+
+        commitMutation { s ->
+            var tracks = s.overlayTracks
+            val targetTrack = tracks.firstOrNull() ?: OverlayTrack(name = "Camada 1").also { tracks = listOf(it) }
+            val overlayItem = OverlayItem(
+                type = if (clip.kind == MediaKind.VIDEO) OverlayType.VIDEO else OverlayType.IMAGE,
+                uriString = clip.uriString,
+                displayName = clip.displayName,
+                startMs = startMs,
+                sourceDurationMs = clip.sourceDurationMs,
+                trimStartMs = clip.trimStartMs,
+                trimEndMs = clip.trimEndMs,
+                scale = 1.0f,
+                volumeAutomation = clip.volumeAutomation,
+                speedAutomation = clip.speedAutomation,
+                rifeFrames = clip.rifeFrames,
+                enhancedAudioPath = clip.enhancedAudioPath,
+                aiMixAmount = clip.aiMixAmount,
+                aiSpeechBoost = clip.aiSpeechBoost,
+                voiceEffect = clip.voiceEffect,
+                voiceEffectIntensity = clip.voiceEffectIntensity,
+                voiceEffectAudioPath = clip.voiceEffectAudioPath,
+                stems = clip.stems,
+                cutout = transparentCutout
+            )
+            val updatedTracks = tracks.map { t ->
+                if (t.id == targetTrack.id) t.copy(items = t.items + overlayItem) else t
+            }
+            s.copy(
+                mainClips = s.mainClips.filterNot { it.id == clip.id },
+                overlayTracks = updatedTracks,
+                selection = SelectionTarget.OverlayItemTarget(targetTrack.id, overlayItem.id)
             )
         }
+        showToast("Movido para a camada! Agora adicione um vídeo ou foto de cenário na Faixa Principal.")
     }
 
     fun updateSelectedCutoutBgMode(mode: com.edipro.videoeditor.model.CutoutBackgroundMode) {
@@ -2337,7 +2414,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 bgImageUriString = uri.toString()
             )
         }
-        showToast("Foto de fundo aplicada atrás da pessoa!")
+        showToast("Cenário aplicado atrás da pessoa!")
     }
 
     fun removeBgCutoutFromSelected() {
@@ -2388,7 +2465,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setRifeTargetFps(fps: Int) {
-        _speedState.update { it.copy(targetFps = fps.coerceIn(24, 60)) }
+        _speedState.update { it.copy(targetFps = fps.coerceIn(24, 120)) }
+    }
+
+    fun setFpsBoostTargetFps(fps: Int) {
+        _speedState.update { it.copy(fpsBoostTargetFps = fps.coerceIn(30, 120)) }
     }
 
     fun resolveActiveSpeedContext(state: ProjectState = _projectState.value): ActiveSpeedContext {
@@ -2616,6 +2697,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun runRifeFrameInterpolationOnSelected() {
+        runRifeInternal(
+            targetFps = _speedState.value.targetFps,
+            isFpsBoostMode = false
+        )
+    }
+
+    fun runFpsBoostOnSelected() {
+        runRifeInternal(
+            targetFps = _speedState.value.fpsBoostTargetFps,
+            isFpsBoostMode = true
+        )
+    }
+
+    private fun runRifeInternal(targetFps: Int, isFpsBoostMode: Boolean) {
+        if (_speedState.value.isInterpolating) return
         val state = _projectState.value
         val ctx = resolveActiveSpeedContext(state)
         val targetId = ctx.targetId
@@ -2630,58 +2726,91 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        val targetFps = _speedState.value.targetFps
         val clipSpeed = state.mainClips.firstOrNull { it.id == targetId }?.speedAutomation
             ?: state.overlayTracks.flatMap { it.items }.firstOrNull { it.id == targetId }?.speedAutomation
             ?: com.edipro.videoeditor.model.SpeedAutomation()
         val projectMult = state.projectSpeed.evaluateSpeedAtSource(ctx.clipStartMs)
 
         pausePlayback()
-        viewModelScope.launch {
+        playbackController.trimMemoryForHeavyAi()
+        runCatching { Coil.imageLoader(appContext).memoryCache?.clear() }
+        System.gc()
+
+        rifeJob?.cancel()
+        rifeJob = viewModelScope.launch {
             _speedState.update {
                 it.copy(
                     isInterpolating = true,
                     progress = 0.02f,
-                    stageText = "Iniciando ${variant.shortLabel}...",
+                    stageText = if (isFpsBoostMode) "Iniciando subida para ${targetFps}fps..." else "Iniciando ${variant.shortLabel}...",
                     lastError = null
                 )
             }
 
-            val result = rifeInterpolator.interpolateSlowMotionClip(
-                clipId = targetId,
-                sourceUri = sourceUri,
-                trimStartMs = ctx.trimStartMs,
-                trimEndMs = ctx.trimEndMs,
-                speedAutomation = clipSpeed,
-                projectSpeedMultiplier = projectMult,
-                variant = variant,
-                outputFps = targetFps,
-                onProgress = { p, stage ->
-                    _speedState.update { it.copy(progress = p, stageText = stage) }
-                }
-            )
+            try {
+                val result = rifeInterpolator.interpolateSlowMotionClip(
+                    clipId = targetId,
+                    sourceUri = sourceUri,
+                    trimStartMs = ctx.trimStartMs,
+                    trimEndMs = ctx.trimEndMs,
+                    speedAutomation = clipSpeed,
+                    projectSpeedMultiplier = projectMult,
+                    variant = variant,
+                    outputFps = targetFps,
+                    isFpsBoostMode = isFpsBoostMode,
+                    onProgress = { p, stage ->
+                        _speedState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
 
-            result.fold(
-                onSuccess = { rifeData ->
-                    setTargetRifeFrames(targetId, rifeData)
-                    _speedState.update {
-                        it.copy(
-                            isInterpolating = false,
-                            progress = 1f,
-                            stageText = "Quadros gerados com ${variant.shortLabel} (${rifeData.outputFps} fps)!"
-                        )
+                result.fold(
+                    onSuccess = { rifeData ->
+                        setTargetRifeFrames(targetId, rifeData)
+                        _speedState.update {
+                            it.copy(
+                                isInterpolating = false,
+                                progress = 1f,
+                                stageText = "Pronto com ${variant.shortLabel} (${rifeData.outputFps} fps)!"
+                            )
+                        }
+                        val toast = if (isFpsBoostMode) {
+                            "Vídeo elevado para ${rifeData.outputFps} fps com IA RIFE!"
+                        } else {
+                            "Câmera lenta suave gerada com IA RIFE!"
+                        }
+                        showToast(toast)
+                    },
+                    onFailure = { err ->
+                        _speedState.update {
+                            it.copy(
+                                isInterpolating = false,
+                                lastError = err.message ?: "Erro ao gerar quadros com RIFE."
+                            )
+                        }
                     }
-                    showToast("Câmera lenta suave gerada com IA RIFE!")
-                },
-                onFailure = { err ->
-                    _speedState.update {
-                        it.copy(
-                            isInterpolating = false,
-                            lastError = err.message ?: "Erro ao gerar quadros com RIFE."
-                        )
-                    }
+                )
+            } catch (_: CancellationException) {
+                _speedState.update {
+                    it.copy(
+                        isInterpolating = false,
+                        progress = 0f,
+                        stageText = "Geração de quadros cancelada."
+                    )
                 }
-            )
+            } finally {
+                rifeJob = null
+                playbackController.syncState(_projectState.value, forceSeek = true)
+            }
+        }
+    }
+
+    fun cancelRifeInterpolation() {
+        val job = rifeJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Geração de FPS cancelada.")
+        } else {
+            _speedState.update { it.copy(isInterpolating = false) }
         }
     }
 
@@ -2749,6 +2878,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         playbackJob?.cancel()
         scNetJob?.cancel()
+        bgRemovalJob?.cancel()
+        rifeJob?.cancel()
         playbackController.release()
     }
 }

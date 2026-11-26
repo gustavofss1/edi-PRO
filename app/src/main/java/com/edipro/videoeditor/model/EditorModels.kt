@@ -238,9 +238,9 @@ enum class BgRemovalModelVariant(
 
 enum class CutoutBackgroundMode(val label: String) {
     TRANSPARENT("Transparente"),
-    BLUR("Desfocar"),
-    SOLID_COLOR("Cor Sólida"),
-    CUSTOM_IMAGE("Foto Fundo")
+    CUSTOM_IMAGE("Cenário (Foto)"),
+    SOLID_COLOR("Chroma / Cor"),
+    BLUR("Desfocar")
 }
 
 /**
@@ -475,6 +475,7 @@ enum class ActiveToolTab(val label: String) {
     NONE(""),
     TRIM("Recortar"),
     SPEED("Velocidade"),
+    FPS_BOOST("FPS IA"),
     AUDIO("Áudio"),
     TEXT("Texto"),
     LAYER("Camada"),
@@ -539,7 +540,7 @@ data class BgRemovalUiState(
     val selectedVariant: BgRemovalModelVariant = BgRemovalModelVariant.RMBG_1_4,
     val rmbgStatus: AiModelStatus = AiModelStatus.NotDownloaded,
     val birefnetStatus: AiModelStatus = AiModelStatus.NotDownloaded,
-    val videoFps: Int = 12,
+    val videoFps: Int = 24,
     val edgeSoftness: Float = 0.25f,
     val isProcessing: Boolean = false,
     val progress: Float = 0f,
@@ -557,6 +558,7 @@ data class SpeedUiState(
     val rifeLiteStatus: AiModelStatus = AiModelStatus.NotDownloaded,
     val rifeFullStatus: AiModelStatus = AiModelStatus.NotDownloaded,
     val targetFps: Int = 30,
+    val fpsBoostTargetFps: Int = 60,
     val isInterpolating: Boolean = false,
     val progress: Float = 0f,
     val stageText: String = "",

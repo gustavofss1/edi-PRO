@@ -154,19 +154,8 @@ class VideoExportEngine(private val context: Context) {
                 val replaceOriginalWithStems = clip.stems != null && !clip.stems.keepOriginalAudio
                 val useInlineMainAudio = clip.kind == MediaKind.VIDEO && customAudioPath == null && !replaceOriginalWithStems
 
-                val mediaItemBuilder = MediaItem.Builder()
-                    .setUri(clip.uriString.toUri())
-
-                if (clip.kind == MediaKind.VIDEO) {
-                    mediaItemBuilder.setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(clip.trimStartMs)
-                            .setEndPositionMs(clip.trimEndMs)
-                            .build()
-                    )
-                } else {
-                    mediaItemBuilder.setImageDurationMs(clip.durationMs)
-                }
+                val firstRifeFile = clip.rifeFrames?.resolveFramePath(0L)?.let { File(it) }?.takeIf { it.exists() }
+                val useHighFpsRifeDriver = clip.kind == MediaKind.VIDEO && clip.rifeFrames != null && firstRifeFile != null
 
                 val videoEffects = mutableListOf<Effect>(
                     Presentation.createForWidthAndHeight(
@@ -177,22 +166,10 @@ class VideoExportEngine(private val context: Context) {
                     OverlayEffect(listOf<TextureOverlay>(compositedOverlay))
                 )
 
-                val audioProcessors = mutableListOf<androidx.media3.common.audio.AudioProcessor>()
-                if (useInlineMainAudio) {
-                    audioProcessors.add(
-                        KeyframeVolumeAudioProcessor(
-                            masterVolume = state.masterVolume,
-                            trackVolume = state.mainTrackVolume,
-                            clipVolume = clip.volumeAutomation,
-                            clipProjectStartMs = mainCursorMs
-                        )
-                    )
-                }
-
-                // Apply constant speed or keyframe speed ramp via Media3 SpeedProvider
+                // Speed provider helper (used both for video speed and detached audio speed when RIFE drives FPS)
                 val needsSpeedEffect = clip.kind == MediaKind.VIDEO &&
                     (!clip.speedAutomation.isIdentity() || !state.projectSpeed.isIdentity())
-                if (needsSpeedEffect) {
+                val speedPair = if (needsSpeedEffect) {
                     val clipSpeedEnv = clip.speedAutomation
                     val projSpeedEnv = state.projectSpeed
                     val clipStartSnapshot = mainCursorMs
@@ -205,7 +182,6 @@ class VideoExportEngine(private val context: Context) {
                         }
 
                         override fun getNextSpeedChangeTimeUs(timeUs: Long): Long {
-                            // Sample speed ramp smoothly every 50 ms when keyframes exist
                             return if (clipSpeedEnv.keyframes.isEmpty() && projSpeedEnv.keyframes.isEmpty()) {
                                 androidx.media3.common.C.TIME_UNSET
                             } else {
@@ -213,19 +189,92 @@ class VideoExportEngine(private val context: Context) {
                             }
                         }
                     }
-                    val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
-                    if (useInlineMainAudio) audioProcessors.add(speedPair.first)
-                    videoEffects.add(0, speedPair.second)
+                    Effects.createExperimentalSpeedChangingEffect(speedProvider)
+                } else null
+
+                if (useHighFpsRifeDriver) {
+                    // Drive Media3 Transformer at true 30 / 60 / 120 fps so every RIFE frame is encoded!
+                    val targetFps = clip.rifeFrames!!.outputFps.coerceIn(24, 120)
+                    val rifeMediaItem = MediaItem.Builder()
+                        .setUri(Uri.fromFile(firstRifeFile))
+                        .setImageDurationMs(clip.durationMs)
+                        .build()
+                    val editedItem = EditedMediaItem.Builder(rifeMediaItem)
+                        .setRemoveAudio(true)
+                        .setDurationUs(clip.durationMs * 1000L)
+                        .setFrameRate(targetFps)
+                        .setEffects(Effects(emptyList(), videoEffects))
+                        .build()
+                    mainEditedItems.add(editedItem)
+
+                    // Keep original video's audio cleanly synchronized (with volume keyframes + speed)
+                    if (useInlineMainAudio) {
+                        val audioOnlyMedia = MediaItem.Builder()
+                            .setUri(clip.uriString.toUri())
+                            .setClippingConfiguration(
+                                MediaItem.ClippingConfiguration.Builder()
+                                    .setStartPositionMs(clip.trimStartMs)
+                                    .setEndPositionMs(clip.trimEndMs)
+                                    .build()
+                            )
+                            .build()
+                        val detachedAudioProcs = mutableListOf<androidx.media3.common.audio.AudioProcessor>(
+                            KeyframeVolumeAudioProcessor(
+                                masterVolume = state.masterVolume,
+                                trackVolume = state.mainTrackVolume,
+                                clipVolume = clip.volumeAutomation,
+                                clipProjectStartMs = mainCursorMs
+                            )
+                        )
+                        if (speedPair != null) detachedAudioProcs.add(speedPair.first)
+                        val detachedAudio = EditedMediaItem.Builder(audioOnlyMedia)
+                            .setRemoveVideo(true)
+                            .setEffects(Effects(detachedAudioProcs, emptyList()))
+                            .build()
+                        extraAudioItems.add(mainCursorMs to detachedAudio)
+                    }
+                } else {
+                    val mediaItemBuilder = MediaItem.Builder()
+                        .setUri(clip.uriString.toUri())
+
+                    if (clip.kind == MediaKind.VIDEO) {
+                        mediaItemBuilder.setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(clip.trimStartMs)
+                                .setEndPositionMs(clip.trimEndMs)
+                                .build()
+                        )
+                    } else {
+                        mediaItemBuilder.setImageDurationMs(clip.durationMs)
+                    }
+
+                    val audioProcessors = mutableListOf<androidx.media3.common.audio.AudioProcessor>()
+                    if (useInlineMainAudio) {
+                        audioProcessors.add(
+                            KeyframeVolumeAudioProcessor(
+                                masterVolume = state.masterVolume,
+                                trackVolume = state.mainTrackVolume,
+                                clipVolume = clip.volumeAutomation,
+                                clipProjectStartMs = mainCursorMs
+                            )
+                        )
+                    }
+
+                    if (speedPair != null) {
+                        if (useInlineMainAudio) audioProcessors.add(speedPair.first)
+                        videoEffects.add(0, speedPair.second)
+                    }
+
+                    val clipFps = (clip.cutout?.frameFps ?: 30).coerceIn(24, 30)
+                    val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
+                        .setRemoveAudio(!useInlineMainAudio)
+                        .setDurationUs(clip.durationMs * 1000L)
+                        .setFrameRate(clipFps)
+                        .setEffects(Effects(audioProcessors, videoEffects))
+                        .build()
+
+                    mainEditedItems.add(editedItem)
                 }
-
-                val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(!useInlineMainAudio)
-                    .setDurationUs(clip.durationMs * 1000L)
-                    .setFrameRate(30)
-                    .setEffects(Effects(audioProcessors, videoEffects))
-                    .build()
-
-                mainEditedItems.add(editedItem)
 
                 // If voice FX or AI-enhanced WAV exists and original audio is kept, schedule it synced
                 if (customAudioPath != null && !replaceOriginalWithStems) {

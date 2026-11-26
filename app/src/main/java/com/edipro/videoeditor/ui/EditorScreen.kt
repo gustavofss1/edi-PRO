@@ -76,6 +76,7 @@ import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
 import com.edipro.videoeditor.ui.components.ExportProgressDialog
+import com.edipro.videoeditor.ui.components.FpsBoostToolPanel
 import com.edipro.videoeditor.ui.components.LayerAddItemDialog
 import com.edipro.videoeditor.ui.components.LayerToolPanel
 import com.edipro.videoeditor.ui.components.MultiTrackTimeline
@@ -283,6 +284,21 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     )
                 }
 
+                ActiveToolTab.FPS_BOOST -> {
+                    val speedCtx = viewModel.resolveActiveSpeedContext(state)
+                    FpsBoostToolPanel(
+                        speedState = speedState,
+                        speedContext = speedCtx,
+                        onSelectRifeVariant = viewModel::selectRifeVariant,
+                        onSelectFpsBoostTarget = viewModel::setFpsBoostTargetFps,
+                        onDownloadRifeModel = viewModel::downloadRifeModel,
+                        onRunFpsBoost = viewModel::runFpsBoostOnSelected,
+                        onCancelFpsBoost = viewModel::cancelRifeInterpolation,
+                        onRemoveFpsBoost = viewModel::removeRifeFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
                 ActiveToolTab.TEXT -> TextToolPanel(
                     state = state,
                     onAddText = { viewModel.addTextOverlay() },
@@ -311,9 +327,11 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onEdgeSoftnessChange = viewModel::setBgRemovalEdgeSoftness,
                         onDownloadModel = viewModel::downloadBgRemovalModel,
                         onRunRemoval = viewModel::runBgRemovalOnSelected,
+                        onCancelRemoval = viewModel::cancelBgRemoval,
                         onSelectBgMode = viewModel::updateSelectedCutoutBgMode,
                         onSelectBgColor = viewModel::updateSelectedCutoutBgColor,
                         onPickCustomBgImage = { customBgImagePicker.launch(arrayOf("image/*")) },
+                        onMoveMainCutoutToLayer = viewModel::moveSelectedCutoutMainClipToLayer,
                         onRemoveCutout = viewModel::removeBgCutoutFromSelected,
                         onClose = viewModel::closeActiveTool
                     )

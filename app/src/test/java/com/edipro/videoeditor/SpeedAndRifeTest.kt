@@ -74,4 +74,30 @@ class SpeedAndRifeTest {
             assertEquals("Pixel mismatch at $i", pixels[i], restored[i])
         }
     }
+
+    @Test
+    fun rifeFpsBoost120FpsAndCutout30FpsResolveExactFrames() {
+        val rife120 = com.edipro.videoeditor.model.RifeInterpolationData(
+            modelVariant = com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE,
+            frameDir = "/tmp/rife120",
+            outputFps = 120,
+            frameCount = 240, // 2 seconds at 120fps
+            outputDurationMs = 2000L
+        )
+        assertEquals("/tmp/rife120/rife_00000.jpg", rife120.resolveFramePath(0L))
+        assertEquals("/tmp/rife120/rife_00120.jpg", rife120.resolveFramePath(1000L))
+        assertEquals("/tmp/rife120/rife_00239.jpg", rife120.resolveFramePath(2000L))
+
+        val cutout30 = com.edipro.videoeditor.model.BackgroundCutoutData(
+            modelVariant = com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4,
+            isVideoSequence = true,
+            frameDir = "/tmp/cut30",
+            frameFps = 30,
+            frameCount = 90, // 3 seconds at 30fps
+            bgMode = com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT
+        )
+        assertEquals("/tmp/cut30/cutout_00000.webp", cutout30.resolveCutoutFramePath(0L))
+        assertEquals("/tmp/cut30/cutout_00030.webp", cutout30.resolveCutoutFramePath(1000L))
+        assertEquals("/tmp/cut30/cutout_00089.webp", cutout30.resolveCutoutFramePath(3000L))
+    }
 }

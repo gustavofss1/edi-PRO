@@ -1,9 +1,12 @@
 package com.edipro.videoeditor.ui.components
 
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.util.LruCache
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,13 +31,20 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -62,6 +72,54 @@ import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
 import com.edipro.videoeditor.ui.theme.EdiColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private val previewFrameCache = object : LruCache<String, ImageBitmap>(20) {}
+
+/**
+ * Flicker-free frame-sequence renderer for RIFE (30/60/120fps) and AI video cutouts.
+ * Unlike Coil's AsyncImage (which clears to empty/black on every model path change),
+ * this composable keeps the last decoded [ImageBitmap] visible on screen until the
+ * next frame finishes decoding off the main thread, then swaps atomically.
+ */
+@Composable
+private fun SmoothFrameSequenceImage(
+    framePath: String,
+    contentDescription: String?,
+    contentScale: ContentScale,
+    modifier: Modifier = Modifier
+) {
+    var displayed by remember { mutableStateOf<ImageBitmap?>(previewFrameCache.get(framePath)) }
+
+    LaunchedEffect(framePath) {
+        val cached = previewFrameCache.get(framePath)
+        if (cached != null) {
+            displayed = cached
+            return@LaunchedEffect
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val bmp = BitmapFactory.decodeFile(framePath)
+                bmp?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (decoded != null) {
+            previewFrameCache.put(framePath, decoded)
+            displayed = decoded
+        }
+    }
+
+    val img = displayed
+    if (img != null) {
+        Image(
+            bitmap = img,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            modifier = modifier
+        )
+    }
+}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -118,14 +176,14 @@ fun PreviewViewport(
                         }
                         com.edipro.videoeditor.model.CutoutBackgroundMode.BLUR -> {
                             if (!blurPath.isNullOrBlank()) {
-                                AsyncImage(
-                                    model = java.io.File(blurPath),
+                                SmoothFrameSequenceImage(
+                                    framePath = blurPath,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
-                                Box(modifier = Modifier.fillMaxSize().background(Color(0xFF14161D)))
+                                CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
                             }
                         }
                         com.edipro.videoeditor.model.CutoutBackgroundMode.CUSTOM_IMAGE -> {
@@ -142,10 +200,10 @@ fun PreviewViewport(
                         }
                     }
 
-                    // Cutout foreground (person + held object)
+                    // Cutout foreground (person + held object) — flicker-free!
                     if (!cutoutPath.isNullOrBlank()) {
-                        AsyncImage(
-                            model = java.io.File(cutoutPath),
+                        SmoothFrameSequenceImage(
+                            framePath = cutoutPath,
                             contentDescription = activeMain.displayName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
@@ -155,8 +213,8 @@ fun PreviewViewport(
                 activeMain.rifeFrames != null -> {
                     val rifePath = activeMain.rifeFrames.resolveFramePath(activeMainLocalMs)
                     if (!rifePath.isNullOrBlank()) {
-                        AsyncImage(
-                            model = java.io.File(rifePath),
+                        SmoothFrameSequenceImage(
+                            framePath = rifePath,
                             contentDescription = activeMain.displayName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
@@ -339,13 +397,23 @@ private fun OverlayCanvasItem(
                 )
             }
             OverlayType.VIDEO -> {
+                val rifePath = item.rifeFrames?.resolveFramePath(itemLocalMs)
                 if (!cutoutPath.isNullOrBlank()) {
-                    // Transparent AI cutout floating cleanly over the main video!
-                    AsyncImage(
-                        model = java.io.File(cutoutPath),
+                    // Transparent AI cutout floating cleanly over the main video — flicker-free!
+                    SmoothFrameSequenceImage(
+                        framePath = cutoutPath,
                         contentDescription = item.displayName,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.size(width = 148.dp, height = 180.dp)
+                    )
+                } else if (!rifePath.isNullOrBlank()) {
+                    SmoothFrameSequenceImage(
+                        framePath = rifePath,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 128.dp, height = 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
                     )
                 } else {
                     Box(

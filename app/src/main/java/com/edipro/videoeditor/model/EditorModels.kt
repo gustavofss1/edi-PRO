@@ -330,9 +330,12 @@ data class RifeInterpolationData(
 ) {
     fun resolveFramePath(localOutputTimeMs: Long): String? {
         if (frameCount <= 0) return null
-        val idx = ((localOutputTimeMs.coerceAtLeast(0L) * outputFps) / 1000L)
-            .toInt()
-            .coerceIn(0, frameCount - 1)
+        val t = localOutputTimeMs.coerceAtLeast(0L)
+        val idx = if (outputDurationMs > 0L) {
+            ((t * frameCount) / outputDurationMs).toInt().coerceIn(0, frameCount - 1)
+        } else {
+            ((t * outputFps) / 1000L).toInt().coerceIn(0, frameCount - 1)
+        }
         return "$frameDir/rife_${String.format("%05d", idx)}.jpg"
     }
 }

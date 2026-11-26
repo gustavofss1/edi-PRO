@@ -418,6 +418,12 @@ class BackgroundRemovalEngine(
             val ortEnv = OrtEnvironment.getEnvironment()
             val opts = createSessionOptions()
 
+            val bitmapParams = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                MediaMetadataRetriever.BitmapParams().apply {
+                    preferredConfig = Bitmap.Config.ARGB_8888
+                }
+            } else null
+
             ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
                 for (i in 0 until totalFrames) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -426,23 +432,23 @@ class BackgroundRemovalEngine(
 
                     val timeUs = (trimStartMs + (i * 1000L) / safeFps) * 1000L
                     val rawFrame = runCatching {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                            retriever.getScaledFrameAtTime(
-                                timeUs,
-                                MediaMetadataRetriever.OPTION_CLOSEST,
-                                960,
-                                960
-                            )
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && bitmapParams != null) {
+                            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, 960, 960, bitmapParams)
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, 960, 960)
                         } else {
                             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                         }
                     }.getOrNull() ?: runCatching {
-                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && bitmapParams != null) {
+                            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, bitmapParams)
+                        } else {
+                            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        }
                     }.getOrNull() ?: continue
 
-                    val argbFrame = if (rawFrame.config != Bitmap.Config.ARGB_8888) {
-                        rawFrame.copy(Bitmap.Config.ARGB_8888, false).also { rawFrame.recycle() }
-                    } else rawFrame
+                    val argbFrame = normalizeToSrgbArgb8888(rawFrame)
+                    rawFrame.recycle()
 
                     val cutoutFrame = segmentBitmapWithSession(ortEnv, session, argbFrame, variant, edgeSoftness)
                     val outCutout = File(seqDir, "cutout_${String.format("%05d", i)}.webp")
@@ -562,6 +568,29 @@ class BackgroundRemovalEngine(
         if (small !== src) small.recycle()
         val blurredPx = AlphaMatteProcessor.fastBoxBlur(px, w, h, radius)
         return Bitmap.createBitmap(blurredPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun normalizeToSrgbArgb8888(rawBmp: Bitmap): Bitmap {
+        val softSrc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rawBmp.config == Bitmap.Config.HARDWARE) {
+            rawBmp.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            rawBmp
+        }
+        val out = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Bitmap.createBitmap(
+                softSrc.width,
+                softSrc.height,
+                Bitmap.Config.ARGB_8888,
+                true,
+                android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+            )
+        } else {
+            Bitmap.createBitmap(softSrc.width, softSrc.height, Bitmap.Config.ARGB_8888)
+        }
+        val canvas = android.graphics.Canvas(out)
+        canvas.drawBitmap(softSrc, 0f, 0f, null)
+        if (softSrc !== rawBmp) softSrc.recycle()
+        return out
     }
 
     private fun decodeScaledBitmap(uri: Uri, maxDim: Int): Bitmap? {

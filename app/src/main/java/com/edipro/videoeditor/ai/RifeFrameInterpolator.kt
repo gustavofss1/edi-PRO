@@ -198,10 +198,90 @@ object RifeTensorCodec {
         }
         return out
     }
+
+    /**
+     * Fast sampled Mean Absolute Difference (0f..1f) between two ARGB frames to detect hard scene cuts.
+     */
+    fun meanAbsDiff(pxA: IntArray, pxB: IntArray): Float {
+        val len = min(pxA.size, pxB.size)
+        if (len == 0) return 0f
+        val stride = max(1, len / 4096)
+        var sum = 0.0
+        var count = 0
+        var i = 0
+        while (i < len) {
+            val a = pxA[i]
+            val b = pxB[i]
+            val dr = abs(((a ushr 16) and 0xFF) - ((b ushr 16) and 0xFF))
+            val dg = abs(((a ushr 8) and 0xFF) - ((b ushr 8) and 0xFF))
+            val db = abs((a and 0xFF) - (b and 0xFF))
+            sum += (dr + dg + db) / (3.0 * 255.0)
+            count++
+            i += stride
+        }
+        return if (count > 0) (sum / count).toFloat() else 0f
+    }
+
+    /**
+     * Verifies that a RIFE-synthesized frame's average R, G, and B channels stay inside a sane
+     * envelope around its two source frames [pxA] and [pxB]. Blocks any black-frame collapse or
+     * wild color shift from ever being written to disk.
+     */
+    fun isColorConsistent(
+        candidate: IntArray,
+        pxA: IntArray,
+        pxB: IntArray,
+        maxChannelDrift: Float = 0.14f
+    ): Boolean {
+        if (candidate.isEmpty() || candidate.size != pxA.size || candidate.size != pxB.size) return false
+        val stride = max(1, candidate.size / 4096)
+        var rA = 0.0; var gA = 0.0; var bA = 0.0
+        var rB = 0.0; var gB = 0.0; var bB = 0.0
+        var rC = 0.0; var gC = 0.0; var bC = 0.0
+        var count = 0
+        var i = 0
+        while (i < candidate.size) {
+            val a = pxA[i]; val b = pxB[i]; val c = candidate[i]
+            rA += (a ushr 16) and 0xFF; gA += (a ushr 8) and 0xFF; bA += a and 0xFF
+            rB += (b ushr 16) and 0xFF; gB += (b ushr 8) and 0xFF; bB += b and 0xFF
+            rC += (c ushr 16) and 0xFF; gC += (c ushr 8) and 0xFF; bC += c and 0xFF
+            count++
+            i += stride
+        }
+        if (count == 0) return false
+        val norm = count * 255.0
+        val mRA = rA / norm; val mGA = gA / norm; val mBA = bA / norm
+        val mRB = rB / norm; val mGB = gB / norm; val mBB = bB / norm
+        val mRC = rC / norm; val mGC = gC / norm; val mBC = bC / norm
+
+        val rOk = mRC >= min(mRA, mRB) - maxChannelDrift && mRC <= max(mRA, mRB) + maxChannelDrift
+        val gOk = mGC >= min(mGA, mGB) - maxChannelDrift && mGC <= max(mGA, mGB) + maxChannelDrift
+        val bOk = mBC >= min(mBA, mBB) - maxChannelDrift && mBC <= max(mBA, mBB) + maxChannelDrift
+        return rOk && gOk && bOk
+    }
+
+    /**
+     * Clean per-pixel linear blend fallback between [pxA] and [pxB] at [alpha] in [0f..1f].
+     */
+    fun blendPixels(pxA: IntArray, pxB: IntArray, alpha: Float): IntArray {
+        val t = alpha.coerceIn(0f, 1f)
+        val invT = 1f - t
+        val len = min(pxA.size, pxB.size)
+        val out = IntArray(len)
+        for (i in 0 until len) {
+            val a = pxA[i]
+            val b = pxB[i]
+            val r = (((a ushr 16) and 0xFF) * invT + ((b ushr 16) and 0xFF) * t).roundToInt().coerceIn(0, 255)
+            val g = (((a ushr 8) and 0xFF) * invT + ((b ushr 8) and 0xFF) * t).roundToInt().coerceIn(0, 255)
+            val bl = ((a and 0xFF) * invT + (b and 0xFF) * t).roundToInt().coerceIn(0, 255)
+            out[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+        }
+        return out
+    }
 }
 
 /**
- * Generates smooth intermediate slow-motion and speed-ramp frames on-device
+ * Generates smooth intermediate slow-motion, speed-ramp, and high-FPS (30/60/120fps) frames on-device
  * using Hugging Face RIFE ONNX optical-flow interpolation.
  */
 class RifeFrameInterpolator(
@@ -232,10 +312,16 @@ class RifeFrameInterpolator(
             onProgress(0.03f, "Lendo quadros originais do vídeo...")
             retriever.setDataSource(context, sourceUri)
 
+            val totalVideoDurMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.coerceAtLeast(300L) ?: trimEndMs.coerceAtLeast(300L)
             val rawDurMs = (trimEndMs - trimStartMs).coerceAtLeast(300L)
             val safeOutFps = outputFps.coerceIn(20, 120)
             val outputDurMs = speedAutomation.computeOutputDurationMs(rawDurMs, projectSpeedMultiplier)
             val totalOutFrames = max(2, ((outputDurMs * safeOutFps) / 1000L).toInt()).coerceAtMost(2400)
+
+            val totalStreamFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull() ?: 0L
+            } else 0L
 
             // Detect real source video FPS (fall back to 30 fps for FPS Boost or 24 fps for slow-mo)
             val detectedSrcFps = detectSourceFps(retriever, defaultFps = if (isFpsBoostMode) 30 else 24)
@@ -246,6 +332,24 @@ class RifeFrameInterpolator(
             }
             val srcCount = max(2, ((rawDurMs * srcFps) / 1000L).toInt()).coerceAtMost(900)
             val srcFrameStepMs = rawDurMs.toDouble() / (srcCount - 1).coerceAtLeast(1).toDouble()
+
+            val bitmapParams = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                MediaMetadataRetriever.BitmapParams().apply {
+                    preferredConfig = Bitmap.Config.ARGB_8888
+                }
+            } else null
+
+            // Determine locked target sRGB dimensions from the first valid frame (max side 720, even dims)
+            val probeBmp = decodeSingleRawFrame(retriever, trimStartMs * 1000L, 720, bitmapParams)
+                ?: return@withContext Result.failure(IllegalStateException("Não foi possível ler quadros deste vídeo."))
+            val (targetW, targetH) = computeSafeDimensions(probeBmp.width, probeBmp.height, maxSide = 720)
+            val firstPixels = normalizeBitmapToSrgbPixels(probeBmp, targetW, targetH)
+            probeBmp.recycle()
+
+            // Can we use sequential getFramesAtIndex (API 28+) to completely avoid random B-frame seek glitches?
+            val useSequentialIndexDecode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                totalStreamFrames >= 4L &&
+                totalVideoDurMs > 0L
 
             val seqDir = File(cacheRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
 
@@ -260,38 +364,63 @@ class RifeFrameInterpolator(
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             }
 
-            // Small LRU cache of decoded source frames & tensors to keep mobile RAM low
-            val cachedSrcPixels = object : LinkedHashMap<Int, Pair<IntArray, Pair<Int, Int>>>(6, 0.75f, true) {
-                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Pair<IntArray, Pair<Int, Int>>>?): Boolean = size > 5
+            // Small LRU cache of normalized sRGB pixel frames (all guaranteed exact targetW x targetH)
+            val cachedSrcPixels = object : LinkedHashMap<Int, IntArray>(12, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, IntArray>?): Boolean = size > 10
+            }
+            cachedSrcPixels[0] = firstPixels
+
+            // Sequential batch cache for stream-index decoding (avoids Qualcomm random seek color corruption!)
+            val streamBatchCache = object : LinkedHashMap<Int, IntArray>(10, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, IntArray>?): Boolean = size > 8
             }
 
-            fun loadSourceFrame(srcIdx: Int): Pair<IntArray, Pair<Int, Int>>? {
+            fun loadStreamFrameByIndex(streamIdx: Int): IntArray? {
+                val clampedIdx = streamIdx.coerceIn(0, (totalStreamFrames - 1L).toInt().coerceAtLeast(0))
+                streamBatchCache[clampedIdx]?.let { return it }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || bitmapParams == null) return null
+
+                val batchSize = min(4, (totalStreamFrames - clampedIdx).toInt().coerceAtLeast(1))
+                val decodedBatch = runCatching {
+                    retriever.getFramesAtIndex(clampedIdx, batchSize, bitmapParams)
+                }.getOrNull()
+                if (decodedBatch.isNullOrEmpty()) return null
+
+                decodedBatch.forEachIndexed { offset, raw ->
+                    val px = normalizeBitmapToSrgbPixels(raw, targetW, targetH)
+                    raw.recycle()
+                    streamBatchCache[clampedIdx + offset] = px
+                }
+                return streamBatchCache[clampedIdx]
+            }
+
+            var lastValidPixels = firstPixels
+
+            fun loadSourceFrame(srcIdx: Int): IntArray {
                 val clamped = srcIdx.coerceIn(0, srcCount - 1)
                 cachedSrcPixels[clamped]?.let { return it }
-                val timeUs = (trimStartMs + (clamped * srcFrameStepMs).toLong()) * 1000L
-                val rawBmp = runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, 720, 720)
-                    } else {
-                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                    }
-                }.getOrNull() ?: runCatching {
-                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                }.getOrNull() ?: return null
 
-                val argb = if (rawBmp.config != Bitmap.Config.ARGB_8888) {
-                    rawBmp.copy(Bitmap.Config.ARGB_8888, false).also { rawBmp.recycle() }
-                } else rawBmp
+                val timeMs = trimStartMs + (clamped * srcFrameStepMs).toLong()
+                val decodedPx: IntArray? = if (useSequentialIndexDecode) {
+                    val estStreamIdx = ((timeMs.toDouble() / totalVideoDurMs.toDouble()) * (totalStreamFrames - 1L))
+                        .roundToInt()
+                        .coerceIn(0, (totalStreamFrames - 1L).toInt())
+                    loadStreamFrameByIndex(estStreamIdx)
+                } else {
+                    null
+                } ?: run {
+                    val rawBmp = decodeSingleRawFrame(retriever, timeMs * 1000L, max(targetW, targetH), bitmapParams)
+                    if (rawBmp != null) {
+                        val px = normalizeBitmapToSrgbPixels(rawBmp, targetW, targetH)
+                        rawBmp.recycle()
+                        px
+                    } else null
+                }
 
-                val w = argb.width
-                val h = argb.height
-                val px = IntArray(w * h)
-                argb.getPixels(px, 0, w, 0, 0, w, h)
-                argb.recycle()
-
-                val entry = px to (w to h)
-                cachedSrcPixels[clamped] = entry
-                return entry
+                val safePx = decodedPx ?: lastValidPixels
+                lastValidPixels = safePx
+                cachedSrcPixels[clamped] = safePx
+                return safePx
             }
 
             val stagePrefix = if (isFpsBoostMode) {
@@ -300,52 +429,67 @@ class RifeFrameInterpolator(
                 "Gerando quadros suaves com ${variant.shortLabel}"
             }
 
-            ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
-                for (outIdx in 0 until totalOutFrames) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    val frac = 0.10f + 0.88f * (outIdx.toFloat() / totalOutFrames.toFloat())
-                    onProgress(frac, "$stagePrefix (${outIdx + 1}/$totalOutFrames)...")
+            val outBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            try {
+                ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
+                    for (outIdx in 0 until totalOutFrames) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val frac = 0.10f + 0.88f * (outIdx.toFloat() / totalOutFrames.toFloat())
+                        onProgress(frac, "$stagePrefix (${outIdx + 1}/$totalOutFrames)...")
 
-                    val outMs = (outIdx * 1000L) / safeOutFps
-                    val srcLocalMs = speedAutomation.mapOutputToSourceMs(outMs, rawDurMs, projectSpeedMultiplier)
-                    val exactSrcIdx = srcLocalMs.toDouble() / srcFrameStepMs.coerceAtLeast(1.0)
-                    val idxA = exactSrcIdx.toInt().coerceIn(0, srcCount - 1)
-                    val idxB = min(idxA + 1, srcCount - 1)
-                    val alpha = (exactSrcIdx - idxA).toFloat().coerceIn(0f, 1f)
+                        // Map output frame index proportionally across the full outputDurMs so resolveFramePath matches 1:1
+                        val outMs = ((outIdx.toDouble() * outputDurMs.toDouble()) / totalOutFrames.toDouble()).toLong()
+                        val srcLocalMs = speedAutomation.mapOutputToSourceMs(outMs, rawDurMs, projectSpeedMultiplier)
+                        val exactSrcIdx = srcLocalMs.toDouble() / srcFrameStepMs.coerceAtLeast(1.0)
+                        val idxA = exactSrcIdx.toInt().coerceIn(0, srcCount - 1)
+                        val idxB = min(idxA + 1, srcCount - 1)
+                        val alpha = (exactSrcIdx - idxA).toFloat().coerceIn(0f, 1f)
 
-                    val frameA = loadSourceFrame(idxA) ?: continue
-                    val (pxA, dimsA) = frameA
-                    val (w, h) = dimsA
-
-                    val finalPixels = if (idxA == idxB || alpha < 0.05f) {
-                        pxA
-                    } else if (alpha > 0.95f) {
-                        loadSourceFrame(idxB)?.first ?: pxA
-                    } else {
-                        val frameB = loadSourceFrame(idxB)
-                        if (frameB == null || frameB.second != dimsA) {
+                        val pxA = loadSourceFrame(idxA)
+                        val finalPixels = if (idxA == idxB || alpha < 0.05f) {
                             pxA
+                        } else if (alpha > 0.95f) {
+                            loadSourceFrame(idxB)
                         } else {
-                            synthesizeWithRife(
-                                ortEnv = ortEnv,
-                                session = session,
-                                variant = variant,
-                                pxA = pxA,
-                                pxB = frameB.first,
-                                origW = w,
-                                origH = h,
-                                timestep = alpha
-                            )
+                            val pxB = loadSourceFrame(idxB)
+                            // Scene-cut protection (like official Practical-RIFE): never warp across a hard cut!
+                            val diff = RifeTensorCodec.meanAbsDiff(pxA, pxB)
+                            if (diff > 0.28f) {
+                                if (alpha < 0.5f) pxA else pxB
+                            } else if (diff < 0.002f) {
+                                pxA
+                            } else {
+                                val synth = runCatching {
+                                    synthesizeWithRife(
+                                        ortEnv = ortEnv,
+                                        session = session,
+                                        variant = variant,
+                                        pxA = pxA,
+                                        pxB = pxB,
+                                        origW = targetW,
+                                        origH = targetH,
+                                        timestep = alpha
+                                    )
+                                }.getOrNull()
+
+                                // Color-consistency & black-collapse guard
+                                if (synth != null && RifeTensorCodec.isColorConsistent(synth, pxA, pxB)) {
+                                    synth
+                                } else {
+                                    RifeTensorCodec.blendPixels(pxA, pxB, alpha)
+                                }
+                            }
+                        }
+
+                        outBmp.setPixels(finalPixels, 0, targetW, 0, 0, targetW, targetH)
+                        val outFile = File(seqDir, "rife_${String.format("%05d", outIdx)}.jpg")
+                        FileOutputStream(outFile).use { fos ->
+                            outBmp.compress(Bitmap.CompressFormat.JPEG, 90, fos)
                         }
                     }
-
-                    val outBmp = Bitmap.createBitmap(finalPixels, w, h, Bitmap.Config.ARGB_8888)
-                    val outFile = File(seqDir, "rife_${String.format("%05d", outIdx)}.jpg")
-                    FileOutputStream(outFile).use { fos ->
-                        outBmp.compress(Bitmap.CompressFormat.JPEG, 90, fos)
-                    }
-                    outBmp.recycle()
                 }
+            } finally {
+                outBmp.recycle()
             }
 
             val doneMsg = if (isFpsBoostMode) {
@@ -370,6 +514,74 @@ class RifeFrameInterpolator(
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun decodeSingleRawFrame(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        maxSide: Int,
+        bitmapParams: MediaMetadataRetriever.BitmapParams?
+    ): Bitmap? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && bitmapParams != null) {
+                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, maxSide, maxSide, bitmapParams)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, maxSide, maxSide)
+            } else {
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            }
+        }.getOrNull() ?: runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && bitmapParams != null) {
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, bitmapParams)
+            } else {
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        }.getOrNull()
+    }
+
+    private fun computeSafeDimensions(srcW: Int, srcH: Int, maxSide: Int): Pair<Int, Int> {
+        val w = srcW.coerceAtLeast(32)
+        val h = srcH.coerceAtLeast(32)
+        val scale = min(1f, maxSide.toFloat() / max(w, h).toFloat())
+        val outW = ((w * scale).roundToInt() / 2 * 2).coerceAtLeast(32)
+        val outH = ((h * scale).roundToInt() / 2 * 2).coerceAtLeast(32)
+        return outW to outH
+    }
+
+    /**
+     * Draws any source Bitmap (including HDR10+, HLG, BT.2020, RGB_565, or HARDWARE bitmaps on S23)
+     * onto a standard sRGB ARGB_8888 Canvas of exact (targetW x targetH) so colors are ALWAYS faithful.
+     */
+    private fun normalizeBitmapToSrgbPixels(rawBmp: Bitmap, targetW: Int, targetH: Int): IntArray {
+        val softSrc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rawBmp.config == Bitmap.Config.HARDWARE) {
+            rawBmp.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            rawBmp
+        }
+        val srgbBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Bitmap.createBitmap(
+                targetW,
+                targetH,
+                Bitmap.Config.ARGB_8888,
+                true,
+                android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+            )
+        } else {
+            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        }
+        val canvas = android.graphics.Canvas(srgbBmp)
+        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(
+            softSrc,
+            null,
+            android.graphics.Rect(0, 0, targetW, targetH),
+            paint
+        )
+        if (softSrc !== rawBmp) softSrc.recycle()
+        val px = IntArray(targetW * targetH)
+        srgbBmp.getPixels(px, 0, targetW, 0, 0, targetW, targetH)
+        srgbBmp.recycle()
+        return px
     }
 
     private fun detectSourceFps(retriever: MediaMetadataRetriever, defaultFps: Int): Int {

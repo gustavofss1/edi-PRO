@@ -100,4 +100,23 @@ class SpeedAndRifeTest {
         assertEquals("/tmp/cut30/cutout_00030.webp", cutout30.resolveCutoutFramePath(1000L))
         assertEquals("/tmp/cut30/cutout_00089.webp", cutout30.resolveCutoutFramePath(3000L))
     }
+
+    @Test
+    fun rifeSceneCutAndColorConsistencyGuardRejectBlackAndColorSwappedFrames() {
+        val warmScene = IntArray(64 * 64) { (0xFF shl 24) or (220 shl 16) or (110 shl 8) or 40 }
+        val warmNext = IntArray(64 * 64) { (0xFF shl 24) or (215 shl 16) or (115 shl 8) or 45 }
+        val coolScene = IntArray(64 * 64) { (0xFF shl 24) or (20 shl 16) or (80 shl 8) or 230 }
+        val blackCollapse = IntArray(64 * 64) { (0xFF shl 24) }
+        val colorInverted = IntArray(64 * 64) { (0xFF shl 24) or (40 shl 16) or (110 shl 8) or 220 }
+
+        // Similar frames -> low MAD; scene cut -> high MAD
+        assertTrue(RifeTensorCodec.meanAbsDiff(warmScene, warmNext) < 0.05f)
+        assertTrue(RifeTensorCodec.meanAbsDiff(warmScene, coolScene) > 0.35f)
+
+        // Valid midpoint passes color consistency; black collapse and R/B color swap are rejected!
+        val validMid = RifeTensorCodec.blendPixels(warmScene, warmNext, 0.5f)
+        assertTrue(RifeTensorCodec.isColorConsistent(validMid, warmScene, warmNext))
+        assertFalse(RifeTensorCodec.isColorConsistent(blackCollapse, warmScene, warmNext))
+        assertFalse(RifeTensorCodec.isColorConsistent(colorInverted, warmScene, warmNext))
+    }
 }

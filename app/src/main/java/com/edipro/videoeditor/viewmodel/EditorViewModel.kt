@@ -67,6 +67,17 @@ data class ActiveStemsContext(
     val durationMs: Long
 )
 
+data class ActiveBgRemovalContext(
+    val targetId: String?,
+    val targetName: String,
+    val isVideo: Boolean,
+    val isOverlayLayer: Boolean,
+    val sourceUri: Uri?,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
+    val cutout: com.edipro.videoeditor.model.BackgroundCutoutData?
+)
+
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -76,6 +87,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val voiceEffectsProcessor = VoiceEffectsProcessor(appContext)
     private val scNetModelManager = ScNetModelManager(appContext)
     private val scNetSeparator = ScNetStemSeparator(appContext, scNetModelManager)
+    private val bgRemovalModelManager = com.edipro.videoeditor.ai.BgRemovalModelManager(appContext)
+    private val bgRemovalEngine = com.edipro.videoeditor.ai.BackgroundRemovalEngine(appContext, bgRemovalModelManager)
     private val exportEngine = VideoExportEngine(appContext)
 
     private val _projectState = MutableStateFlow(ProjectState())
@@ -98,6 +111,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
     )
     val stemsState: StateFlow<StemSeparationUiState> = _stemsState.asStateFlow()
+
+    private val _bgRemovalState = MutableStateFlow(
+        com.edipro.videoeditor.model.BgRemovalUiState(
+            rmbgStatus = if (bgRemovalModelManager.isModelReady(com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+            birefnetStatus = if (bgRemovalModelManager.isModelReady(com.edipro.videoeditor.model.BgRemovalModelVariant.BIREFNET_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val bgRemovalState: StateFlow<com.edipro.videoeditor.model.BgRemovalUiState> = _bgRemovalState.asStateFlow()
 
     private val _exportState = MutableStateFlow(ExportUiState())
     val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
@@ -1621,6 +1642,258 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 overlayTracks = state.overlayTracks.map { t ->
                     t.copy(items = t.items.map { item ->
                         if (item.id == id && item.stems != null) item.copy(stems = transform(item.stems)) else item
+                    })
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // AI Background Removal (BRIA RMBG-1.4 & BiRefNet-Lite — Person + Objects)
+    // -------------------------------------------------------------------------
+
+    fun selectBgRemovalVariant(variant: com.edipro.videoeditor.model.BgRemovalModelVariant) {
+        _bgRemovalState.update { it.copy(selectedVariant = variant, lastError = null) }
+    }
+
+    fun setBgRemovalVideoFps(fps: Int) {
+        _bgRemovalState.update { it.copy(videoFps = fps.coerceIn(8, 24)) }
+    }
+
+    fun setBgRemovalEdgeSoftness(softness: Float) {
+        _bgRemovalState.update { it.copy(edgeSoftness = softness.coerceIn(0.05f, 1.0f)) }
+    }
+
+    fun resolveActiveBgRemovalContext(state: ProjectState = _projectState.value): ActiveBgRemovalContext {
+        return when (val sel = state.selection) {
+            is SelectionTarget.OverlayItemTarget -> {
+                val item = state.selectedOverlayItem()?.second
+                if (item != null && item.type != OverlayType.TEXT && item.uriString != null) {
+                    ActiveBgRemovalContext(
+                        targetId = item.id,
+                        targetName = item.displayName,
+                        isVideo = item.type == OverlayType.VIDEO,
+                        isOverlayLayer = true,
+                        sourceUri = item.uriString.toUri(),
+                        trimStartMs = item.trimStartMs,
+                        trimEndMs = item.trimEndMs,
+                        cutout = item.cutout
+                    )
+                } else {
+                    resolveMainClipBgContext(state)
+                }
+            }
+            is SelectionTarget.MainClipTarget -> {
+                val clip = state.mainClips.firstOrNull { it.id == sel.clipId }
+                if (clip != null) {
+                    ActiveBgRemovalContext(
+                        targetId = clip.id,
+                        targetName = clip.displayName,
+                        isVideo = clip.kind == MediaKind.VIDEO,
+                        isOverlayLayer = false,
+                        sourceUri = clip.uriString.toUri(),
+                        trimStartMs = clip.trimStartMs,
+                        trimEndMs = clip.trimEndMs,
+                        cutout = clip.cutout
+                    )
+                } else {
+                    resolveMainClipBgContext(state)
+                }
+            }
+            else -> resolveMainClipBgContext(state)
+        }
+    }
+
+    private fun resolveMainClipBgContext(state: ProjectState): ActiveBgRemovalContext {
+        val clip = state.activeMainClipAt(state.playheadMs)?.first ?: state.mainClips.firstOrNull()
+        return if (clip != null) {
+            ActiveBgRemovalContext(
+                targetId = clip.id,
+                targetName = clip.displayName,
+                isVideo = clip.kind == MediaKind.VIDEO,
+                isOverlayLayer = false,
+                sourceUri = clip.uriString.toUri(),
+                trimStartMs = clip.trimStartMs,
+                trimEndMs = clip.trimEndMs,
+                cutout = clip.cutout
+            )
+        } else {
+            ActiveBgRemovalContext(null, "Nenhum vídeo ou foto", false, false, null, 0L, 0L, null)
+        }
+    }
+
+    fun downloadBgRemovalModel(variant: com.edipro.videoeditor.model.BgRemovalModelVariant = _bgRemovalState.value.selectedVariant) {
+        val cur = if (variant == com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4) {
+            _bgRemovalState.value.rmbgStatus
+        } else {
+            _bgRemovalState.value.birefnetStatus
+        }
+        if (cur is AiModelStatus.Downloading) return
+
+        viewModelScope.launch {
+            updateBgModelStatus(variant, AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb))
+            val res = bgRemovalModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                updateBgModelStatus(variant, AiModelStatus.Downloading(progress, dlMb, totalMb))
+            }
+            res.fold(
+                onSuccess = {
+                    updateBgModelStatus(variant, AiModelStatus.Ready)
+                    showToast("${variant.shortLabel} pronto para recortar fundo offline!")
+                },
+                onFailure = { err ->
+                    updateBgModelStatus(variant, AiModelStatus.Error(err.message ?: "Erro ao baixar modelo"))
+                    _bgRemovalState.update { it.copy(lastError = err.message) }
+                }
+            )
+        }
+    }
+
+    private fun updateBgModelStatus(
+        variant: com.edipro.videoeditor.model.BgRemovalModelVariant,
+        status: AiModelStatus
+    ) {
+        _bgRemovalState.update { s ->
+            when (variant) {
+                com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4 -> s.copy(rmbgStatus = status)
+                com.edipro.videoeditor.model.BgRemovalModelVariant.BIREFNET_LITE -> s.copy(birefnetStatus = status)
+            }
+        }
+    }
+
+    fun runBgRemovalOnSelected() {
+        val ctx = resolveActiveBgRemovalContext(_projectState.value)
+        if (ctx.targetId == null || ctx.sourceUri == null) {
+            showToast("Selecione um vídeo ou foto (na faixa principal ou camada) para recortar o fundo.")
+            return
+        }
+        val variant = _bgRemovalState.value.selectedVariant
+        if (!bgRemovalModelManager.isModelReady(variant)) {
+            downloadBgRemovalModel(variant)
+            return
+        }
+
+        val fps = _bgRemovalState.value.videoFps
+        val softness = _bgRemovalState.value.edgeSoftness
+        val defaultBgMode = if (ctx.isOverlayLayer) {
+            com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT
+        } else {
+            ctx.cutout?.bgMode ?: com.edipro.videoeditor.model.CutoutBackgroundMode.BLUR
+        }
+
+        pausePlayback()
+        viewModelScope.launch {
+            _bgRemovalState.update {
+                it.copy(
+                    isProcessing = true,
+                    progress = 0.02f,
+                    stageText = "Iniciando ${variant.shortLabel}...",
+                    lastError = null
+                )
+            }
+
+            val result = if (ctx.isVideo) {
+                bgRemovalEngine.removeBackgroundFromVideo(
+                    clipId = ctx.targetId,
+                    sourceUri = ctx.sourceUri,
+                    trimStartMs = ctx.trimStartMs,
+                    trimEndMs = ctx.trimEndMs,
+                    variant = variant,
+                    fps = fps,
+                    edgeSoftness = softness,
+                    defaultBgMode = defaultBgMode,
+                    onProgress = { p, stage ->
+                        _bgRemovalState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
+            } else {
+                bgRemovalEngine.removeBackgroundFromPhoto(
+                    clipId = ctx.targetId,
+                    sourceUri = ctx.sourceUri,
+                    variant = variant,
+                    edgeSoftness = softness,
+                    defaultBgMode = defaultBgMode,
+                    onProgress = { p, stage ->
+                        _bgRemovalState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
+            }
+
+            result.fold(
+                onSuccess = { cutoutData ->
+                    setTargetCutout(ctx.targetId, cutoutData)
+                    _bgRemovalState.update {
+                        it.copy(
+                            isProcessing = false,
+                            progress = 1f,
+                            stageText = "Recorte concluído (pessoa + objeto preservados)!"
+                        )
+                    }
+                    showToast("Plano de fundo removido com ${variant.shortLabel}!")
+                },
+                onFailure = { err ->
+                    _bgRemovalState.update {
+                        it.copy(
+                            isProcessing = false,
+                            lastError = err.message ?: "Erro ao recortar fundo."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun updateSelectedCutoutBgMode(mode: com.edipro.videoeditor.model.CutoutBackgroundMode) {
+        val id = resolveActiveBgRemovalContext(_projectState.value).targetId ?: return
+        mutateTargetCutout(id) { it.copy(bgMode = mode) }
+    }
+
+    fun updateSelectedCutoutBgColor(argb: Long) {
+        val id = resolveActiveBgRemovalContext(_projectState.value).targetId ?: return
+        mutateTargetCutout(id) {
+            it.copy(bgMode = com.edipro.videoeditor.model.CutoutBackgroundMode.SOLID_COLOR, bgColorArgb = argb)
+        }
+    }
+
+    fun updateSelectedCutoutBgImage(uri: Uri) {
+        val id = resolveActiveBgRemovalContext(_projectState.value).targetId ?: return
+        mutateTargetCutout(id) {
+            it.copy(
+                bgMode = com.edipro.videoeditor.model.CutoutBackgroundMode.CUSTOM_IMAGE,
+                bgImageUriString = uri.toString()
+            )
+        }
+        showToast("Foto de fundo aplicada atrás da pessoa!")
+    }
+
+    fun removeBgCutoutFromSelected() {
+        val id = resolveActiveBgRemovalContext(_projectState.value).targetId ?: return
+        setTargetCutout(id, null)
+        showToast("Recorte de fundo removido. Imagem original restaurada.")
+    }
+
+    private fun setTargetCutout(id: String, cutout: com.edipro.videoeditor.model.BackgroundCutoutData?) {
+        commitMutation { state ->
+            state.copy(
+                mainClips = state.mainClips.map { if (it.id == id) it.copy(cutout = cutout) else it },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { if (it.id == id) it.copy(cutout = cutout) else it })
+                }
+            )
+        }
+    }
+
+    private fun mutateTargetCutout(
+        id: String,
+        transform: (com.edipro.videoeditor.model.BackgroundCutoutData) -> com.edipro.videoeditor.model.BackgroundCutoutData
+    ) {
+        commitMutation { state ->
+            state.copy(
+                mainClips = state.mainClips.map { c ->
+                    if (c.id == id && c.cutout != null) c.copy(cutout = transform(c.cutout)) else c
+                },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { item ->
+                        if (item.id == id && item.cutout != null) item.copy(cutout = transform(item.cutout)) else item
                     })
                 }
             )

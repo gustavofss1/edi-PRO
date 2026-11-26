@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
@@ -573,6 +574,7 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.AUDIO, "Áudio", Icons.Default.MusicNote),
         Triple(ActiveToolTab.TEXT, "Texto", Icons.Default.Title),
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
+        Triple(ActiveToolTab.BG_REMOVE, "Fundo IA", Icons.Default.AutoFixHigh),
         Triple(ActiveToolTab.VOLUME, "Volume", Icons.Default.VolumeUp),
         Triple(ActiveToolTab.VOICE_FX, "Voz FX", Icons.Default.RecordVoiceOver),
         Triple(ActiveToolTab.STEMS, "4 Faixas", Icons.Default.Tune),
@@ -593,6 +595,7 @@ fun BottomEditorToolbar(
             val isSelected = activeTool == tab
             val tint = when {
                 isSelected -> EdiColors.AccentCyan
+                tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
                 tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
                 tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
                 tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber

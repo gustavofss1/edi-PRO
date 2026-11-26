@@ -24,6 +24,10 @@ Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer +
   - Escolha entre **SCNet** (`audiojs/scnet`, 12.9 MB, rápido) ou **SCNet-Large** (`audiojs/scnet-large`, 45.1 MB, máxima qualidade), ambos MIT no Hugging Face rodando offline via ONNX Runtime.
   - Separa o arquivo selecionado em **Vocal, Bateria, Baixo e Outros**, permitindo escolher entre **substituir o áudio do arquivo pelas 4 faixas** ou **manter o áudio original + as 4 faixas**.
   - Mixer individual com volume (`0%–200%`), Mute/Solo e o **mesmo sistema de chaves (keyframes)** para automatizar o volume de cada uma das 4 faixas ao longo do vídeo (no preview e na exportação MP4).
+- **Recorte Automático de Fundo com IA (`Fundo IA` — Pessoa + Objetos Segurados):**
+  - Escolha entre **BRIA RMBG-1.4** (`briaai/RMBG-1.4`, 42.3 MB, rápido em 1024px) ou **BiRefNet-Lite** (`shozebDev/birefnet-lite-512-onnx`, 93.9 MB, MIT, altíssimo detalhe em cabelos e bordas), ambos no Hugging Face rodando 100% offline via ONNX Runtime.
+  - Por serem modelos de segmentação de primeiro plano saliente, preservam **tanto a pessoa inteira quanto objetos que ela esteja segurando nas mãos**.
+  - Funciona em **Fotos e Vídeos** (na Faixa Principal ou em Camadas com transparência sobre outro vídeo), com substituição instantânea de fundo: **Transparente**, **Desfocar Fundo (Bokeh)**, **Cor Sólida (inclui Verde Chroma)** ou **Foto de Fundo Personalizada**, refletido no preview e na exportação MP4.
 - **Exportação Real em MP4:** renderização acelerada por hardware via AndroidX Media3 Transformer em `720p`, `1080p` ou `4K` (`9:16`, `16:9`, `1:1`), salvando em `Movies/EdiPRO/`.
 
 ## Como compilar o APK

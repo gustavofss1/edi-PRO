@@ -166,6 +166,90 @@ data class StemSeparationData(
     )
 }
 
+enum class BgRemovalModelVariant(
+    val label: String,
+    val shortLabel: String,
+    val repo: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val expectedSizeMb: Float,
+    val minValidBytes: Long,
+    val inputSize: Int,
+    val useImageNetNorm: Boolean,
+    val applySigmoid: Boolean
+) {
+    RMBG_1_4(
+        label = "BRIA RMBG-1.4 (Rápido • 1024px)",
+        shortLabel = "RMBG-1.4 (42 MB)",
+        repo = "briaai/RMBG-1.4",
+        fileName = "rmbg_1_4_quantized.onnx",
+        downloadUrl = "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx?download=true",
+        expectedSizeMb = 42.3f,
+        minValidBytes = 30L * 1024L * 1024L,
+        inputSize = 1024,
+        useImageNetNorm = false,
+        applySigmoid = false
+    ),
+    BIREFNET_LITE(
+        label = "BiRefNet-Lite (Máx. Detalhe • MIT)",
+        shortLabel = "BiRefNet-Lite (94 MB)",
+        repo = "shozebDev/birefnet-lite-512-onnx",
+        fileName = "birefnet_lite_512_fp16.onnx",
+        downloadUrl = "https://huggingface.co/shozebDev/birefnet-lite-512-onnx/resolve/main/onnx/model_fp16.onnx?download=true",
+        expectedSizeMb = 93.9f,
+        minValidBytes = 75L * 1024L * 1024L,
+        inputSize = 512,
+        useImageNetNorm = true,
+        applySigmoid = true
+    )
+}
+
+enum class CutoutBackgroundMode(val label: String) {
+    TRANSPARENT("Transparente"),
+    BLUR("Desfocar"),
+    SOLID_COLOR("Cor Sólida"),
+    CUSTOM_IMAGE("Foto Fundo")
+}
+
+/**
+ * Stores AI-generated foreground cutout (person + objects held in hands)
+ * for either a single Photo or a Video frame sequence.
+ */
+data class BackgroundCutoutData(
+    val modelVariant: BgRemovalModelVariant,
+    val isVideoSequence: Boolean,
+    val cutoutImagePath: String? = null,
+    val blurredImagePath: String? = null,
+    val frameDir: String? = null,
+    val frameFps: Int = 12,
+    val frameCount: Int = 0,
+    val sourceTrimStartMs: Long = 0L,
+    val bgMode: CutoutBackgroundMode = CutoutBackgroundMode.TRANSPARENT,
+    val bgColorArgb: Long = 0xFF00D148L, // Studio Chroma Green default when switching to Solid Color
+    val bgImageUriString: String? = null,
+    val edgeSoftness: Float = 0.25f
+) {
+    fun resolveCutoutFramePath(localClipTimeMs: Long): String? {
+        if (!isVideoSequence) return cutoutImagePath
+        val dir = frameDir ?: return null
+        if (frameCount <= 0) return null
+        val frameIdx = ((localClipTimeMs.coerceAtLeast(0L) * frameFps) / 1000L)
+            .toInt()
+            .coerceIn(0, frameCount - 1)
+        return "$dir/cutout_${String.format("%05d", frameIdx)}.webp"
+    }
+
+    fun resolveBlurredFramePath(localClipTimeMs: Long): String? {
+        if (!isVideoSequence) return blurredImagePath
+        val dir = frameDir ?: return null
+        if (frameCount <= 0) return null
+        val frameIdx = ((localClipTimeMs.coerceAtLeast(0L) * frameFps) / 1000L)
+            .toInt()
+            .coerceIn(0, frameCount - 1)
+        return "$dir/blur_${String.format("%05d", frameIdx)}.jpg"
+    }
+}
+
 /**
  * Video or photo clip on the top Main Track.
  */
@@ -185,6 +269,7 @@ data class MainClip(
     val voiceEffectIntensity: Float = 0.85f,
     val voiceEffectAudioPath: String? = null,
     val stems: StemSeparationData? = null,
+    val cutout: BackgroundCutoutData? = null,
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val durationMs: Long
@@ -244,7 +329,8 @@ data class OverlayItem(
     val voiceEffect: VoiceEffectType = VoiceEffectType.NONE,
     val voiceEffectIntensity: Float = 0.85f,
     val voiceEffectAudioPath: String? = null,
-    val stems: StemSeparationData? = null
+    val stems: StemSeparationData? = null,
+    val cutout: BackgroundCutoutData? = null
 ) {
     val durationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
@@ -285,6 +371,7 @@ enum class ActiveToolTab(val label: String) {
     AUDIO("Áudio"),
     TEXT("Texto"),
     LAYER("Camada"),
+    BG_REMOVE("Fundo IA"),
     VOLUME("Volume"),
     VOICE_FX("Voz FX"),
     STEMS("4 Faixas"),
@@ -333,6 +420,23 @@ data class StemSeparationUiState(
     fun currentModelStatus(): AiModelStatus = when (selectedVariant) {
         ScNetModelVariant.SCNET -> scnetStatus
         ScNetModelVariant.SCNET_LARGE -> scnetLargeStatus
+    }
+}
+
+data class BgRemovalUiState(
+    val selectedVariant: BgRemovalModelVariant = BgRemovalModelVariant.RMBG_1_4,
+    val rmbgStatus: AiModelStatus = AiModelStatus.NotDownloaded,
+    val birefnetStatus: AiModelStatus = AiModelStatus.NotDownloaded,
+    val videoFps: Int = 12,
+    val edgeSoftness: Float = 0.25f,
+    val isProcessing: Boolean = false,
+    val progress: Float = 0f,
+    val stageText: String = "",
+    val lastError: String? = null
+) {
+    fun currentModelStatus(): AiModelStatus = when (selectedVariant) {
+        BgRemovalModelVariant.RMBG_1_4 -> rmbgStatus
+        BgRemovalModelVariant.BIREFNET_LITE -> birefnetStatus
     }
 }
 

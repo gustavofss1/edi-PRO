@@ -684,6 +684,17 @@ private fun MainTrackClipBlock(
                 }
                 Spacer(Modifier.width(3.dp))
             }
+            if (clip.cutout != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentBlue)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("Fundo IA", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
             Text(
                 text = clip.displayName,
                 color = Color.White,

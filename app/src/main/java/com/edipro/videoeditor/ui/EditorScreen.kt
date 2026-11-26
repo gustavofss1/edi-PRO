@@ -56,6 +56,7 @@ import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
+import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
 import com.edipro.videoeditor.ui.components.ExportProgressDialog
 import com.edipro.videoeditor.ui.components.LayerAddItemDialog
@@ -78,6 +79,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val aiState by viewModel.aiState.collectAsState()
     val voiceFxState by viewModel.voiceFxState.collectAsState()
     val stemsState by viewModel.stemsState.collectAsState()
+    val bgRemovalState by viewModel.bgRemovalState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
     val canRedo by viewModel.canRedo.collectAsState()
@@ -141,6 +143,16 @@ fun EditorScreen(viewModel: EditorViewModel) {
         if (uri != null && layerId != null) {
             takeReadPerm(uri)
             viewModel.addOverlayMediaToLayer(layerId, uri, preferVideo = false)
+        }
+    }
+
+    // 5. Custom Background Photo picker for AI Cutout
+    val customBgImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            takeReadPerm(uri)
+            viewModel.updateSelectedCutoutBgImage(uri)
         }
     }
 
@@ -234,6 +246,24 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onUpdateSelectedOpacity = viewModel::updateSelectedOverlayOpacity,
                     onClose = viewModel::closeActiveTool
                 )
+
+                ActiveToolTab.BG_REMOVE -> {
+                    val bgCtx = viewModel.resolveActiveBgRemovalContext(state)
+                    BgRemovalToolPanel(
+                        bgState = bgRemovalState,
+                        bgContext = bgCtx,
+                        onSelectVariant = viewModel::selectBgRemovalVariant,
+                        onSelectVideoFps = viewModel::setBgRemovalVideoFps,
+                        onEdgeSoftnessChange = viewModel::setBgRemovalEdgeSoftness,
+                        onDownloadModel = viewModel::downloadBgRemovalModel,
+                        onRunRemoval = viewModel::runBgRemovalOnSelected,
+                        onSelectBgMode = viewModel::updateSelectedCutoutBgMode,
+                        onSelectBgColor = viewModel::updateSelectedCutoutBgColor,
+                        onPickCustomBgImage = { customBgImagePicker.launch(arrayOf("image/*")) },
+                        onRemoveCutout = viewModel::removeBgCutoutFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
 
                 ActiveToolTab.VOLUME -> {
                     val volCtx = viewModel.resolveActiveVolumeContext(state)

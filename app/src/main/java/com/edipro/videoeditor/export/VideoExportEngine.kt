@@ -479,13 +479,76 @@ private class TimelineCompositeBitmapOverlay(
         val timeMs = presentationTimeUs / 1000L
         reusableBitmap.eraseColor(Color.TRANSPARENT)
 
-        val activeOverlays = state.activeOverlaysAt(timeMs)
-        if (activeOverlays.isEmpty()) return reusableBitmap
+        // 1. If active Main Track clip has AI Background Cutout, composite replacement BG + cutout foreground
+        val activeMain = state.activeMainClipAt(timeMs)
+        val mainCutout = activeMain?.first?.cutout
+        if (activeMain != null && mainCutout != null) {
+            val localMs = (timeMs - activeMain.second).coerceAtLeast(0L)
+            drawMainClipCutout(reusableCanvas, mainCutout, localMs)
+        }
 
+        // 2. Active Layer Track items (including transparent cutout overlays)
+        val activeOverlays = state.activeOverlaysAt(timeMs)
         for ((_, item) in activeOverlays) {
             drawOverlayItem(reusableCanvas, item, timeMs)
         }
         return reusableBitmap
+    }
+
+    private fun drawMainClipCutout(
+        canvas: Canvas,
+        cutout: com.edipro.videoeditor.model.BackgroundCutoutData,
+        localMs: Long
+    ) {
+        val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        // Draw replacement backdrop first
+        when (cutout.bgMode) {
+            com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT -> {
+                canvas.drawColor(Color.BLACK)
+            }
+            com.edipro.videoeditor.model.CutoutBackgroundMode.SOLID_COLOR -> {
+                canvas.drawColor(cutout.bgColorArgb.toInt())
+            }
+            com.edipro.videoeditor.model.CutoutBackgroundMode.BLUR -> {
+                val blurPath = cutout.resolveBlurredFramePath(localMs)
+                val blurBmp = blurPath?.let { BitmapFactory.decodeFile(it) }
+                if (blurBmp != null) {
+                    drawCenterCropBitmap(canvas, blurBmp, fullDest, paint)
+                    blurBmp.recycle()
+                } else {
+                    canvas.drawColor(Color.BLACK)
+                }
+            }
+            com.edipro.videoeditor.model.CutoutBackgroundMode.CUSTOM_IMAGE -> {
+                val bgBmp = cutout.bgImageUriString?.let { loadImageBitmap(it) }
+                if (bgBmp != null) {
+                    drawCenterCropBitmap(canvas, bgBmp, fullDest, paint)
+                } else {
+                    canvas.drawColor(Color.BLACK)
+                }
+            }
+        }
+
+        // Draw crisp cutout person + held object on top
+        val cutoutPath = cutout.resolveCutoutFramePath(localMs)
+        val fgBmp = cutoutPath?.let { BitmapFactory.decodeFile(it) }
+        if (fgBmp != null) {
+            drawCenterCropBitmap(canvas, fgBmp, fullDest, paint)
+            fgBmp.recycle()
+        }
+    }
+
+    private fun drawCenterCropBitmap(canvas: Canvas, bitmap: Bitmap, dest: RectF, paint: Paint) {
+        val bw = bitmap.width.coerceAtLeast(1).toFloat()
+        val bh = bitmap.height.coerceAtLeast(1).toFloat()
+        val scale = maxOf(dest.width() / bw, dest.height() / bh)
+        val drawW = bw * scale
+        val drawH = bh * scale
+        val left = dest.centerX() - drawW / 2f
+        val top = dest.centerY() - drawH / 2f
+        canvas.drawBitmap(bitmap, null, RectF(left, top, left + drawW, top + drawH), paint)
     }
 
     private fun drawOverlayItem(canvas: Canvas, item: OverlayItem, projectTimeMs: Long) {
@@ -498,6 +561,8 @@ private class TimelineCompositeBitmapOverlay(
         canvas.scale(item.scale, item.scale)
 
         val alphaInt = (item.opacity.coerceIn(0f, 1f) * 255f).roundToInt()
+        val itemLocalTimelineMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
+        val cutoutPath = item.cutout?.resolveCutoutFramePath(itemLocalTimelineMs)
 
         when (item.type) {
             OverlayType.TEXT -> {
@@ -505,18 +570,34 @@ private class TimelineCompositeBitmapOverlay(
                 drawStyledText(canvas, style, alphaInt)
             }
             OverlayType.IMAGE -> {
-                val bmp = item.uriString?.let { loadImageBitmap(it) }
-                if (bmp != null) {
-                    drawFittedBitmap(canvas, bmp, alphaInt)
+                if (!cutoutPath.isNullOrBlank()) {
+                    val fgBmp = BitmapFactory.decodeFile(cutoutPath)
+                    if (fgBmp != null) {
+                        drawFittedBitmap(canvas, fgBmp, alphaInt)
+                        fgBmp.recycle()
+                    }
+                } else {
+                    val bmp = item.uriString?.let { loadImageBitmap(it) }
+                    if (bmp != null) {
+                        drawFittedBitmap(canvas, bmp, alphaInt)
+                    }
                 }
             }
             OverlayType.VIDEO -> {
-                val uriStr = item.uriString ?: return
-                val localMs = (projectTimeMs - item.startMs + item.trimStartMs).coerceAtLeast(0L)
-                val frame = extractVideoOverlayFrame(uriStr, localMs)
-                if (frame != null) {
-                    drawFittedBitmap(canvas, frame, alphaInt)
-                    frame.recycle()
+                if (!cutoutPath.isNullOrBlank()) {
+                    val fgBmp = BitmapFactory.decodeFile(cutoutPath)
+                    if (fgBmp != null) {
+                        drawFittedBitmap(canvas, fgBmp, alphaInt)
+                        fgBmp.recycle()
+                    }
+                } else {
+                    val uriStr = item.uriString ?: return
+                    val localMs = (itemLocalTimelineMs + item.trimStartMs).coerceAtLeast(0L)
+                    val frame = extractVideoOverlayFrame(uriStr, localMs)
+                    if (frame != null) {
+                        drawFittedBitmap(canvas, frame, alphaInt)
+                        frame.recycle()
+                    }
                 }
             }
         }

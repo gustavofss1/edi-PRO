@@ -75,7 +75,9 @@ fun PreviewViewport(
     modifier: Modifier = Modifier
 ) {
     val aspectFloat = state.aspectRatio.widthRatio.toFloat() / state.aspectRatio.heightRatio.toFloat()
-    val activeMain = state.activeMainClipAt(state.playheadMs)?.first
+    val activeMainPair = state.activeMainClipAt(state.playheadMs)
+    val activeMain = activeMainPair?.first
+    val activeMainLocalMs = activeMainPair?.let { (state.playheadMs - it.second).coerceAtLeast(0L) } ?: 0L
     val activeOverlays = state.activeOverlaysAt(state.playheadMs)
 
     Box(
@@ -100,6 +102,55 @@ fun PreviewViewport(
             when {
                 activeMain == null -> {
                     EmptyPreviewPlaceholder(onAddMainMediaClick = onAddMainMediaClick)
+                }
+                activeMain.cutout != null -> {
+                    val cutout = activeMain.cutout
+                    val cutoutPath = cutout.resolveCutoutFramePath(activeMainLocalMs)
+                    val blurPath = cutout.resolveBlurredFramePath(activeMainLocalMs)
+
+                    // Background behind the cutout person + held object
+                    when (cutout.bgMode) {
+                        com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT -> {
+                            CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        }
+                        com.edipro.videoeditor.model.CutoutBackgroundMode.SOLID_COLOR -> {
+                            Box(modifier = Modifier.fillMaxSize().background(Color(cutout.bgColorArgb)))
+                        }
+                        com.edipro.videoeditor.model.CutoutBackgroundMode.BLUR -> {
+                            if (!blurPath.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = java.io.File(blurPath),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Box(modifier = Modifier.fillMaxSize().background(Color(0xFF14161D)))
+                            }
+                        }
+                        com.edipro.videoeditor.model.CutoutBackgroundMode.CUSTOM_IMAGE -> {
+                            if (!cutout.bgImageUriString.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = cutout.bgImageUriString,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                            }
+                        }
+                    }
+
+                    // Cutout foreground (person + held object)
+                    if (!cutoutPath.isNullOrBlank()) {
+                        AsyncImage(
+                            model = java.io.File(cutoutPath),
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
                 activeMain.kind == MediaKind.VIDEO -> {
                     AndroidView(
@@ -134,10 +185,12 @@ fun PreviewViewport(
             for ((track, item) in activeOverlays) {
                 val isSelected = (state.selection as? SelectionTarget.OverlayItemTarget)
                     ?.let { it.trackId == track.id && it.itemId == item.id } == true
+                val itemLocalMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
 
                 OverlayCanvasItem(
                     track = track,
                     item = item,
+                    itemLocalMs = itemLocalMs,
                     isSelected = isSelected,
                     canvasWidthPx = canvasWidthPx,
                     canvasHeightPx = canvasHeightPx,
@@ -145,6 +198,26 @@ fun PreviewViewport(
                     onTransform = { dx, dy, zoom, rot ->
                         onTransformOverlay(track.id, item.id, dx, dy, zoom, rot)
                     }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckerboardBackdrop(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val cell = 14.dp.toPx()
+        val cols = (size.width / cell).toInt() + 1
+        val rows = (size.height / cell).toInt() + 1
+        val dark = Color(0xFF1A1B22)
+        val light = Color(0xFF282A34)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                drawRect(
+                    color = if ((r + c) % 2 == 0) dark else light,
+                    topLeft = Offset(c * cell, r * cell),
+                    size = androidx.compose.ui.geometry.Size(cell, cell)
                 )
             }
         }
@@ -198,6 +271,7 @@ private fun EmptyPreviewPlaceholder(onAddMainMediaClick: () -> Unit) {
 private fun OverlayCanvasItem(
     track: OverlayTrack,
     item: OverlayItem,
+    itemLocalMs: Long,
     isSelected: Boolean,
     canvasWidthPx: Float,
     canvasHeightPx: Float,
@@ -237,49 +311,61 @@ private fun OverlayCanvasItem(
             )
             .padding(4.dp)
     ) {
+        val cutoutPath = item.cutout?.resolveCutoutFramePath(itemLocalMs)
         when (item.type) {
             OverlayType.TEXT -> {
                 StyledOverlayText(style = item.textStyle ?: TextStyleConfig())
             }
             OverlayType.IMAGE -> {
+                val model: Any? = if (!cutoutPath.isNullOrBlank()) java.io.File(cutoutPath) else item.uriString
                 AsyncImage(
-                    model = item.uriString,
+                    model = model,
                     contentDescription = item.displayName,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .size(135.dp)
+                        .size(148.dp)
                         .clip(RoundedCornerShape(6.dp))
                 )
             }
             OverlayType.VIDEO -> {
-                Box(
-                    modifier = Modifier
-                        .size(width = 128.dp, height = 160.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF1E222D))
-                        .border(1.dp, EdiColors.AccentBlue.copy(alpha = 0.7f), RoundedCornerShape(8.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
+                if (!cutoutPath.isNullOrBlank()) {
+                    // Transparent AI cutout floating cleanly over the main video!
                     AsyncImage(
-                        model = item.uriString,
+                        model = java.io.File(cutoutPath),
                         contentDescription = item.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.size(width = 148.dp, height = 180.dp)
                     )
+                } else {
                     Box(
                         modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(4.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color.Black.copy(alpha = 0.65f))
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                            .size(width = 128.dp, height = 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF1E222D))
+                            .border(1.dp, EdiColors.AccentBlue.copy(alpha = 0.7f), RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Videocam,
-                            contentDescription = null,
-                            tint = EdiColors.AccentBlue,
-                            modifier = Modifier.size(12.dp)
+                        AsyncImage(
+                            model = item.uriString,
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(4.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.Black.copy(alpha = 0.65f))
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Videocam,
+                                contentDescription = null,
+                                tint = EdiColors.AccentBlue,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
                     }
                 }
             }

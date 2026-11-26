@@ -86,12 +86,7 @@ fun VolumeKeyframePanel(
     playheadProjectMs: Long,
     onSelectScope: (VolumeScope) -> Unit,
     onVolumeGainChange: (Float) -> Unit,
-    onAddOrUpdateKeyframe: () -> Unit,
-    onRemoveKeyframe: () -> Unit,
-    onClearKeyframes: () -> Unit,
     onToggleMute: () -> Unit,
-    onPrevKeyframe: () -> Unit,
-    onNextKeyframe: () -> Unit,
     onSeekLocalTime: (Long) -> Unit,
     onClose: () -> Unit
 ) {
@@ -99,11 +94,9 @@ fun VolumeKeyframePanel(
     val currentGain = env.evaluateGain(volumeContext.localTimeMs)
     val currentPct = (currentGain * 100f).roundToInt()
     val hasKeyHere = env.hasKeyframeAt(volumeContext.localTimeMs)
-    val hasPrev = env.previousKeyframe(volumeContext.localTimeMs) != null
-    val hasNext = env.nextKeyframe(volumeContext.localTimeMs) != null
 
     PanelContainer(
-        title = "Volume por Chaves",
+        title = "Volume",
         subtitle = "${volumeContext.title} — ${volumeContext.subtitle}",
         onClose = onClose
     ) {
@@ -152,7 +145,7 @@ fun VolumeKeyframePanel(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(66.dp)
+                .height(64.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(EdiColors.BgCanvas)
                 .border(0.8.dp, EdiColors.BorderSubtle, RoundedCornerShape(10.dp))
@@ -239,7 +232,7 @@ fun VolumeKeyframePanel(
             )
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         // Live Volume Slider (0% - 200%)
         Row(
@@ -271,83 +264,6 @@ fun VolumeKeyframePanel(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.width(46.dp)
             )
-        }
-
-        // Keyframe Action Controls: Prev | + / - Chave | Next | Limpar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            IconButton(
-                onClick = onPrevKeyframe,
-                enabled = hasPrev,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(EdiColors.BgCard)
-            ) {
-                Icon(
-                    Icons.Default.ChevronLeft,
-                    contentDescription = "Chave anterior",
-                    tint = if (hasPrev) EdiColors.AccentAmber else EdiColors.TextMuted
-                )
-            }
-
-            Button(
-                onClick = { if (hasKeyHere) onRemoveKeyframe() else onAddOrUpdateKeyframe() },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (hasKeyHere) EdiColors.AccentRed.copy(alpha = 0.22f) else EdiColors.AccentAmber
-                ),
-                shape = RoundedCornerShape(9.dp),
-                modifier = Modifier.weight(1f).height(36.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Diamond,
-                    contentDescription = null,
-                    tint = if (hasKeyHere) EdiColors.AccentRed else Color.Black,
-                    modifier = Modifier.size(15.dp)
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = if (hasKeyHere) "Remover Chave" else "+ Criar Chave Aqui",
-                    color = if (hasKeyHere) EdiColors.AccentRed else Color.Black,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            IconButton(
-                onClick = onNextKeyframe,
-                enabled = hasNext,
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(EdiColors.BgCard)
-            ) {
-                Icon(
-                    Icons.Default.ChevronRight,
-                    contentDescription = "Próxima chave",
-                    tint = if (hasNext) EdiColors.AccentAmber else EdiColors.TextMuted
-                )
-            }
-
-            if (env.keyframes.isNotEmpty()) {
-                IconButton(
-                    onClick = onClearKeyframes,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(EdiColors.BgCard)
-                ) {
-                    Icon(
-                        Icons.Default.DeleteSweep,
-                        contentDescription = "Limpar chaves",
-                        tint = EdiColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
         }
     }
 }

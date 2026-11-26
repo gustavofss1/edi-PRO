@@ -5,9 +5,12 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,13 +27,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Redo
-import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,7 +57,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +88,7 @@ import com.edipro.videoeditor.ui.components.VoiceFxToolPanel
 import com.edipro.videoeditor.ui.components.VolumeKeyframePanel
 import com.edipro.videoeditor.ui.theme.EdiColors
 import com.edipro.videoeditor.viewmodel.EditorViewModel
+import com.edipro.videoeditor.viewmodel.UniversalKeyframeState
 import java.io.File
 
 @Composable
@@ -205,14 +215,20 @@ fun EditorScreen(viewModel: EditorViewModel) {
             modifier = Modifier.weight(if (isFullscreenPreview) 1f else if (state.activeTool != ActiveToolTab.NONE) 0.42f else 0.50f)
         )
 
-        // 3. TRANSPORT BAR (Fullscreen | Play/Pause | Undo / Redo)
+        // 3. TRANSPORT BAR (Fullscreen | Play/Pause | Universal Keyframe ◆ + Undo / Redo)
+        val universalKeyframe = viewModel.resolveUniversalKeyframeState(state, stemsState)
         TransportControlsBar(
             isPlaying = state.isPlaying,
             isFullscreen = isFullscreenPreview,
             canUndo = canUndo,
             canRedo = canRedo,
+            universalKeyframe = universalKeyframe,
             onToggleFullscreen = { isFullscreenPreview = !isFullscreenPreview },
             onTogglePlayPause = viewModel::togglePlayPause,
+            onToggleUniversalKeyframe = viewModel::toggleUniversalKeyframeAtPlayhead,
+            onPrevUniversalKeyframe = viewModel::jumpToPreviousUniversalKeyframe,
+            onNextUniversalKeyframe = viewModel::jumpToNextUniversalKeyframe,
+            onClearUniversalKeyframes = viewModel::clearUniversalKeyframes,
             onUndo = viewModel::undo,
             onRedo = viewModel::redo
         )
@@ -254,12 +270,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         playheadProjectMs = state.playheadMs,
                         onSelectScope = viewModel::setSpeedScope,
                         onSpeedValueChange = viewModel::setActiveSpeedValue,
-                        onAddOrUpdateKeyframe = viewModel::addOrUpdateSpeedKeyframeAtPlayhead,
-                        onRemoveKeyframe = viewModel::removeSpeedKeyframeAtPlayhead,
-                        onClearKeyframes = viewModel::clearSpeedKeyframes,
                         onResetSpeed = viewModel::resetActiveSpeed,
-                        onPrevKeyframe = viewModel::jumpToPreviousSpeedKeyframe,
-                        onNextKeyframe = viewModel::jumpToNextSpeedKeyframe,
                         onSeekLocalOutputTime = { localOutMs ->
                             viewModel.seekTo((speedCtx.clipStartMs + localOutMs).coerceAtLeast(0L))
                         },
@@ -315,12 +326,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         playheadProjectMs = state.playheadMs,
                         onSelectScope = viewModel::setVolumeScope,
                         onVolumeGainChange = viewModel::setActiveVolumeGain,
-                        onAddOrUpdateKeyframe = viewModel::addOrUpdateVolumeKeyframeAtPlayhead,
-                        onRemoveKeyframe = viewModel::removeVolumeKeyframeAtPlayhead,
-                        onClearKeyframes = viewModel::clearVolumeKeyframes,
                         onToggleMute = viewModel::toggleMuteActiveVolume,
-                        onPrevKeyframe = viewModel::jumpToPreviousVolumeKeyframe,
-                        onNextKeyframe = viewModel::jumpToNextVolumeKeyframe,
                         onSeekLocalTime = { localMs ->
                             val baseOffset = state.playheadMs - volCtx.localTimeMs
                             viewModel.seekTo((baseOffset + localMs).coerceAtLeast(0L))
@@ -360,11 +366,6 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onStemVolumeChange = viewModel::setStemVolumeGain,
                         onToggleStemMute = viewModel::toggleStemMute,
                         onToggleStemSolo = viewModel::toggleStemSolo,
-                        onAddStemKeyframe = viewModel::addOrUpdateStemKeyframeAtPlayhead,
-                        onRemoveStemKeyframe = viewModel::removeStemKeyframeAtPlayhead,
-                        onClearStemKeyframes = viewModel::clearStemKeyframes,
-                        onPrevStemKeyframe = viewModel::jumpToPreviousStemKeyframe,
-                        onNextStemKeyframe = viewModel::jumpToNextStemKeyframe,
                         onSeekLocalTime = { localMs ->
                             viewModel.seekTo((stemsCtx.clipStartMs + localMs).coerceAtLeast(0L))
                         },
@@ -626,27 +627,37 @@ private fun TopStudioBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TransportControlsBar(
     isPlaying: Boolean,
     isFullscreen: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
+    universalKeyframe: UniversalKeyframeState,
     onToggleFullscreen: () -> Unit,
     onTogglePlayPause: () -> Unit,
+    onToggleUniversalKeyframe: () -> Unit,
+    onPrevUniversalKeyframe: () -> Unit,
+    onNextUniversalKeyframe: () -> Unit,
+    onClearUniversalKeyframes: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit
 ) {
-    Row(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(44.dp)
             .background(EdiColors.BgCanvas)
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 8.dp)
     ) {
-        IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+        // Left: Fullscreen toggle
+        IconButton(
+            onClick = onToggleFullscreen,
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .size(34.dp)
+        ) {
             Icon(
                 imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                 contentDescription = "Tela cheia",
@@ -655,7 +666,13 @@ private fun TransportControlsBar(
             )
         }
 
-        IconButton(onClick = onTogglePlayPause, modifier = Modifier.size(38.dp)) {
+        // Center: Play / Pause (always dead-center)
+        IconButton(
+            onClick = onTogglePlayPause,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(38.dp)
+        ) {
             Icon(
                 imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                 contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
@@ -664,21 +681,153 @@ private fun TransportControlsBar(
             )
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(34.dp)) {
+        // Right: Universal Keyframe Diamond Control (‹ ◆± ›) + Undo / Redo
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (universalKeyframe.supported && universalKeyframe.keyframeCount > 0) {
+                IconButton(
+                    onClick = onPrevUniversalKeyframe,
+                    enabled = universalKeyframe.hasPrevious,
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronLeft,
+                        contentDescription = "Chave anterior",
+                        tint = if (universalKeyframe.hasPrevious) EdiColors.AccentAmber else EdiColors.TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            UniversalKeyframeDiamondButton(
+                state = universalKeyframe,
+                onClick = onToggleUniversalKeyframe,
+                onLongClick = onClearUniversalKeyframes
+            )
+
+            if (universalKeyframe.supported && universalKeyframe.keyframeCount > 0) {
+                IconButton(
+                    onClick = onNextUniversalKeyframe,
+                    enabled = universalKeyframe.hasNext,
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = "Próxima chave",
+                        tint = if (universalKeyframe.hasNext) EdiColors.AccentAmber else EdiColors.TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(4.dp))
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(18.dp)
+                    .background(EdiColors.BorderSubtle)
+            )
+            Spacer(Modifier.width(2.dp))
+
+            IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(30.dp)) {
                 Icon(
-                    imageVector = Icons.Default.Undo,
+                    imageVector = Icons.AutoMirrored.Filled.Undo,
                     contentDescription = "Desfazer",
                     tint = if (canUndo) EdiColors.TextPrimary else EdiColors.TextMuted,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
-            IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(34.dp)) {
+            IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(30.dp)) {
                 Icon(
-                    imageVector = Icons.Default.Redo,
+                    imageVector = Icons.AutoMirrored.Filled.Redo,
                     contentDescription = "Refazer",
                     tint = if (canRedo) EdiColors.TextPrimary else EdiColors.TextMuted,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun UniversalKeyframeDiamondButton(
+    state: UniversalKeyframeState,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val supported = state.supported
+    val hasHere = state.hasKeyframeAtPlayhead
+    val bgColor = when {
+        !supported -> Color.Transparent
+        hasHere -> EdiColors.AccentAmber.copy(alpha = 0.22f)
+        else -> EdiColors.BgPanel
+    }
+    val borderColor = when {
+        !supported -> Color.Transparent
+        hasHere -> EdiColors.AccentAmber
+        else -> EdiColors.BorderSubtle
+    }
+
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .border(if (supported) 0.9.dp else 0.dp, borderColor, RoundedCornerShape(8.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = { if (supported && state.keyframeCount > 0) onLongClick() }
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(20.dp)) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val r = size.minDimension * 0.44f
+            val diamond = Path().apply {
+                moveTo(cx, cy - r)
+                lineTo(cx + r, cy)
+                lineTo(cx, cy + r)
+                lineTo(cx - r, cy)
+                close()
+            }
+
+            if (hasHere && supported) {
+                // Active keyframe right at playhead -> solid amber diamond with crisp minus sign
+                drawPath(path = diamond, color = EdiColors.AccentAmber)
+                val barHalf = r * 0.42f
+                drawLine(
+                    color = Color.Black,
+                    start = Offset(cx - barHalf, cy),
+                    end = Offset(cx + barHalf, cy),
+                    strokeWidth = 2.4f,
+                    cap = StrokeCap.Round
+                )
+            } else {
+                // Ready to add keyframe (or dimmed if active tool doesn't use keyframes) -> outlined diamond with plus
+                val strokeColor = if (supported) Color.White else EdiColors.TextMuted
+                drawPath(
+                    path = diamond,
+                    color = strokeColor,
+                    style = Stroke(width = 2.1f)
+                )
+                val plusHalf = r * 0.36f
+                drawLine(
+                    color = if (supported) EdiColors.AccentCyan else EdiColors.TextMuted,
+                    start = Offset(cx - plusHalf, cy),
+                    end = Offset(cx + plusHalf, cy),
+                    strokeWidth = 2.1f,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = if (supported) EdiColors.AccentCyan else EdiColors.TextMuted,
+                    start = Offset(cx, cy - plusHalf),
+                    end = Offset(cx, cy + plusHalf),
+                    strokeWidth = 2.1f,
+                    cap = StrokeCap.Round
                 )
             }
         }

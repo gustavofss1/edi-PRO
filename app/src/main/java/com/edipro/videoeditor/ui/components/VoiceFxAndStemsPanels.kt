@@ -244,11 +244,6 @@ fun ScNetStemsToolPanel(
     onStemVolumeChange: (StemKind, Float) -> Unit,
     onToggleStemMute: (StemKind) -> Unit,
     onToggleStemSolo: (StemKind) -> Unit,
-    onAddStemKeyframe: (StemKind) -> Unit,
-    onRemoveStemKeyframe: (StemKind) -> Unit,
-    onClearStemKeyframes: (StemKind) -> Unit,
-    onPrevStemKeyframe: (StemKind) -> Unit,
-    onNextStemKeyframe: (StemKind) -> Unit,
     onSeekLocalTime: (Long) -> Unit,
     onClose: () -> Unit
 ) {
@@ -503,13 +498,10 @@ fun ScNetStemsToolPanel(
                     }
                 }
             } else {
-                // 4-STEM MIXER + PER-STEM KEYFRAME VOLUME EDITOR!
+                // 4-STEM MIXER + CURVE PREVIEW (keyframes controlled by the universal button next to Undo/Redo)
                 val selectedKind = stemsState.selectedStemForKeyframes
                 val selectedStem = activeStems.stem(selectedKind)
                 val selectedEnv = selectedStem.volumeAutomation
-                val hasKeyHere = selectedEnv.hasKeyframeAt(stemsContext.localTimeMs)
-                val hasPrev = selectedEnv.previousKeyframe(stemsContext.localTimeMs) != null
-                val hasNext = selectedEnv.nextKeyframe(stemsContext.localTimeMs) != null
 
                 // 4 Stem Volume Strips (Vocal, Bateria, Baixo, Outros)
                 StemKind.entries.forEach { kind ->
@@ -586,7 +578,7 @@ fun ScNetStemsToolPanel(
                     }
                 }
 
-                // Keyframe Envelope Editor for the selected stem (same keyframe system!)
+                // Live Curve Preview for the focused stem (use universal ◆ button next to Undo/Redo)
                 val focusedColor = stemAccentColor(selectedKind)
                 Column(
                     modifier = Modifier
@@ -595,7 +587,7 @@ fun ScNetStemsToolPanel(
                         .background(EdiColors.BgCanvas)
                         .border(0.8.dp, focusedColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
                         .padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -603,7 +595,7 @@ fun ScNetStemsToolPanel(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Chaves de Volume: ${selectedKind.label}",
+                            text = "Curva: ${selectedKind.label}",
                             color = focusedColor,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -619,7 +611,7 @@ fun ScNetStemsToolPanel(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .height(50.dp)
                             .clip(RoundedCornerShape(7.dp))
                             .background(Color(0xFF0E0E13))
                             .pointerInput(stemsContext.durationMs, selectedKind) {
@@ -666,60 +658,6 @@ fun ScNetStemsToolPanel(
                                     close()
                                 }
                                 drawPath(diamond, color = EdiColors.AccentAmber)
-                            }
-                        }
-                    }
-
-                    // Keyframe action row for selected stem
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = { onPrevStemKeyframe(selectedKind) },
-                            enabled = hasPrev,
-                            modifier = Modifier.size(32.dp).clip(RoundedCornerShape(7.dp)).background(EdiColors.BgCard)
-                        ) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = "Anterior", tint = if (hasPrev) EdiColors.AccentAmber else EdiColors.TextMuted)
-                        }
-                        Button(
-                            onClick = {
-                                if (hasKeyHere) onRemoveStemKeyframe(selectedKind) else onAddStemKeyframe(selectedKind)
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (hasKeyHere) EdiColors.AccentRed.copy(alpha = 0.22f) else EdiColors.AccentAmber
-                            ),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.weight(1f).height(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Diamond,
-                                contentDescription = null,
-                                tint = if (hasKeyHere) EdiColors.AccentRed else Color.Black,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (hasKeyHere) "Remover Chave (${selectedKind.label})" else "+ Chave em ${selectedKind.label}",
-                                color = if (hasKeyHere) EdiColors.AccentRed else Color.Black,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        IconButton(
-                            onClick = { onNextStemKeyframe(selectedKind) },
-                            enabled = hasNext,
-                            modifier = Modifier.size(32.dp).clip(RoundedCornerShape(7.dp)).background(EdiColors.BgCard)
-                        ) {
-                            Icon(Icons.Default.ChevronRight, contentDescription = "Próxima", tint = if (hasNext) EdiColors.AccentAmber else EdiColors.TextMuted)
-                        }
-                        if (selectedEnv.keyframes.isNotEmpty()) {
-                            IconButton(
-                                onClick = { onClearStemKeyframes(selectedKind) },
-                                modifier = Modifier.size(32.dp).clip(RoundedCornerShape(7.dp)).background(EdiColors.BgCard)
-                            ) {
-                                Icon(Icons.Default.DeleteSweep, contentDescription = "Limpar", tint = EdiColors.TextSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
                     }

@@ -99,6 +99,25 @@ data class ActiveSpeedContext(
     val available: Boolean
 )
 
+enum class UniversalKeyframeTarget {
+    NONE,
+    VOLUME,
+    SPEED,
+    STEM
+}
+
+data class UniversalKeyframeState(
+    val target: UniversalKeyframeTarget = UniversalKeyframeTarget.NONE,
+    val label: String = "",
+    val hasKeyframeAtPlayhead: Boolean = false,
+    val hasPrevious: Boolean = false,
+    val hasNext: Boolean = false,
+    val keyframeCount: Int = 0
+) {
+    val supported: Boolean
+        get() = target != UniversalKeyframeTarget.NONE
+}
+
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -1314,6 +1333,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         mutateActiveVolume(recordUndo = true) { env, localTimeMs ->
             env.removeKeyframeAt(localTimeMs)
         }
+        showToast("Chave de volume removida!")
     }
 
     fun clearVolumeKeyframes() {
@@ -1342,6 +1362,137 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val next = ctx.automation.nextKeyframe(ctx.localTimeMs) ?: return
         val offset = state.playheadMs - ctx.localTimeMs
         seekTo(offset + next.timeMs)
+    }
+
+    // -------------------------------------------------------------------------
+    // Universal Keyframe System (next to Undo / Redo — works across all compatible tools)
+    // -------------------------------------------------------------------------
+
+    fun resolveUniversalKeyframeState(
+        state: ProjectState = _projectState.value,
+        stemsUi: StemSeparationUiState = _stemsState.value
+    ): UniversalKeyframeState {
+        return when (state.activeTool) {
+            ActiveToolTab.VOLUME, ActiveToolTab.NONE -> {
+                val ctx = resolveActiveVolumeContext(state)
+                if (!ctx.available) {
+                    UniversalKeyframeState()
+                } else {
+                    val env = ctx.automation
+                    UniversalKeyframeState(
+                        target = UniversalKeyframeTarget.VOLUME,
+                        label = ctx.title,
+                        hasKeyframeAtPlayhead = env.hasKeyframeAt(ctx.localTimeMs),
+                        hasPrevious = env.previousKeyframe(ctx.localTimeMs) != null,
+                        hasNext = env.nextKeyframe(ctx.localTimeMs) != null,
+                        keyframeCount = env.keyframes.size
+                    )
+                }
+            }
+
+            ActiveToolTab.SPEED -> {
+                val ctx = resolveActiveSpeedContext(state)
+                if (!ctx.available) {
+                    UniversalKeyframeState()
+                } else {
+                    val env = ctx.automation
+                    UniversalKeyframeState(
+                        target = UniversalKeyframeTarget.SPEED,
+                        label = ctx.title,
+                        hasKeyframeAtPlayhead = env.hasKeyframeAt(ctx.localSourceTimeMs),
+                        hasPrevious = env.previousKeyframe(ctx.localSourceTimeMs) != null,
+                        hasNext = env.nextKeyframe(ctx.localSourceTimeMs) != null,
+                        keyframeCount = env.keyframes.size
+                    )
+                }
+            }
+
+            ActiveToolTab.STEMS -> {
+                val ctx = resolveActiveStemsContext(state)
+                val stems = ctx.stems ?: return UniversalKeyframeState()
+                val kind = stemsUi.selectedStemForKeyframes
+                val env = stems.stem(kind).volumeAutomation
+                UniversalKeyframeState(
+                    target = UniversalKeyframeTarget.STEM,
+                    label = kind.label,
+                    hasKeyframeAtPlayhead = env.hasKeyframeAt(ctx.localTimeMs),
+                    hasPrevious = env.previousKeyframe(ctx.localTimeMs) != null,
+                    hasNext = env.nextKeyframe(ctx.localTimeMs) != null,
+                    keyframeCount = env.keyframes.size
+                )
+            }
+
+            else -> UniversalKeyframeState()
+        }
+    }
+
+    fun toggleUniversalKeyframeAtPlayhead() {
+        val ukf = resolveUniversalKeyframeState()
+        when (ukf.target) {
+            UniversalKeyframeTarget.VOLUME -> {
+                if (ukf.hasKeyframeAtPlayhead) removeVolumeKeyframeAtPlayhead()
+                else addOrUpdateVolumeKeyframeAtPlayhead()
+            }
+            UniversalKeyframeTarget.SPEED -> {
+                if (ukf.hasKeyframeAtPlayhead) {
+                    removeSpeedKeyframeAtPlayhead()
+                    showToast("Chave de velocidade removida!")
+                } else {
+                    addOrUpdateSpeedKeyframeAtPlayhead()
+                }
+            }
+            UniversalKeyframeTarget.STEM -> {
+                val kind = _stemsState.value.selectedStemForKeyframes
+                if (ukf.hasKeyframeAtPlayhead) {
+                    removeStemKeyframeAtPlayhead(kind)
+                    showToast("Chave removida de ${kind.label}!")
+                } else {
+                    addOrUpdateStemKeyframeAtPlayhead(kind)
+                }
+            }
+            UniversalKeyframeTarget.NONE -> {
+                showToast("Abra Volume, Velocidade ou 4 Faixas (com um clipe compatível) para usar chaves.")
+            }
+        }
+    }
+
+    fun jumpToPreviousUniversalKeyframe() {
+        when (resolveUniversalKeyframeState().target) {
+            UniversalKeyframeTarget.VOLUME -> jumpToPreviousVolumeKeyframe()
+            UniversalKeyframeTarget.SPEED -> jumpToPreviousSpeedKeyframe()
+            UniversalKeyframeTarget.STEM -> jumpToPreviousStemKeyframe(_stemsState.value.selectedStemForKeyframes)
+            UniversalKeyframeTarget.NONE -> Unit
+        }
+    }
+
+    fun jumpToNextUniversalKeyframe() {
+        when (resolveUniversalKeyframeState().target) {
+            UniversalKeyframeTarget.VOLUME -> jumpToNextVolumeKeyframe()
+            UniversalKeyframeTarget.SPEED -> jumpToNextSpeedKeyframe()
+            UniversalKeyframeTarget.STEM -> jumpToNextStemKeyframe(_stemsState.value.selectedStemForKeyframes)
+            UniversalKeyframeTarget.NONE -> Unit
+        }
+    }
+
+    fun clearUniversalKeyframes() {
+        val ukf = resolveUniversalKeyframeState()
+        if (ukf.keyframeCount == 0) return
+        when (ukf.target) {
+            UniversalKeyframeTarget.VOLUME -> {
+                clearVolumeKeyframes()
+                showToast("Todas as chaves de volume foram limpas.")
+            }
+            UniversalKeyframeTarget.SPEED -> {
+                clearSpeedKeyframes()
+                showToast("Todas as chaves de velocidade foram limpas.")
+            }
+            UniversalKeyframeTarget.STEM -> {
+                val kind = _stemsState.value.selectedStemForKeyframes
+                clearStemKeyframes(kind)
+                showToast("Todas as chaves de ${kind.label} foram limpas.")
+            }
+            UniversalKeyframeTarget.NONE -> Unit
+        }
     }
 
     // -------------------------------------------------------------------------

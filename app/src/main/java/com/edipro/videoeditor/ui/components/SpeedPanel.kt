@@ -71,12 +71,7 @@ fun SpeedToolPanel(
     playheadProjectMs: Long,
     onSelectScope: (SpeedScope) -> Unit,
     onSpeedValueChange: (Float) -> Unit,
-    onAddOrUpdateKeyframe: () -> Unit,
-    onRemoveKeyframe: () -> Unit,
-    onClearKeyframes: () -> Unit,
     onResetSpeed: () -> Unit,
-    onPrevKeyframe: () -> Unit,
-    onNextKeyframe: () -> Unit,
     onSeekLocalOutputTime: (Long) -> Unit,
     onSelectRifeVariant: (RifeModelVariant) -> Unit,
     onSelectTargetFps: (Int) -> Unit,
@@ -88,8 +83,6 @@ fun SpeedToolPanel(
     val env = speedContext.automation
     val currentSpeed = env.evaluateSpeedAtSource(speedContext.localSourceTimeMs)
     val hasKeyHere = env.hasKeyframeAt(speedContext.localSourceTimeMs)
-    val hasPrev = env.previousKeyframe(speedContext.localSourceTimeMs) != null
-    val hasNext = env.nextKeyframe(speedContext.localSourceTimeMs) != null
     val showAiSlowMoCard = speedContext.hasSlowMotion || speedContext.rifeFrames != null || speedState.isInterpolating
 
     PanelContainer(
@@ -100,7 +93,7 @@ fun SpeedToolPanel(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (showAiSlowMoCard) 280.dp else 215.dp)
+                .height(if (showAiSlowMoCard) 256.dp else 184.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -174,7 +167,7 @@ fun SpeedToolPanel(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(62.dp)
+                    .height(60.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(EdiColors.BgCanvas)
                     .border(0.8.dp, EdiColors.BorderSubtle, RoundedCornerShape(10.dp))
@@ -281,62 +274,7 @@ fun SpeedToolPanel(
                 )
             }
 
-            // 5. Keyframe Action Controls: Prev | + / - Chave | Next | Limpar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onPrevKeyframe,
-                    enabled = hasPrev,
-                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(EdiColors.BgCard)
-                ) {
-                    Icon(Icons.Default.ChevronLeft, contentDescription = "Chave anterior", tint = if (hasPrev) EdiColors.AccentAmber else EdiColors.TextMuted)
-                }
-
-                Button(
-                    onClick = { if (hasKeyHere) onRemoveKeyframe() else onAddOrUpdateKeyframe() },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (hasKeyHere) EdiColors.AccentRed.copy(alpha = 0.22f) else EdiColors.AccentAmber
-                    ),
-                    shape = RoundedCornerShape(9.dp),
-                    modifier = Modifier.weight(1f).height(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Diamond,
-                        contentDescription = null,
-                        tint = if (hasKeyHere) EdiColors.AccentRed else Color.Black,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (hasKeyHere) "Remover Chave" else "+ Criar Chave Aqui",
-                        color = if (hasKeyHere) EdiColors.AccentRed else Color.Black,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                IconButton(
-                    onClick = onNextKeyframe,
-                    enabled = hasNext,
-                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(EdiColors.BgCard)
-                ) {
-                    Icon(Icons.Default.ChevronRight, contentDescription = "Próxima chave", tint = if (hasNext) EdiColors.AccentAmber else EdiColors.TextMuted)
-                }
-
-                if (env.keyframes.isNotEmpty()) {
-                    IconButton(
-                        onClick = onClearKeyframes,
-                        modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(EdiColors.BgCard)
-                    ) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "Limpar chaves", tint = EdiColors.TextSecondary, modifier = Modifier.size(17.dp))
-                    }
-                }
-            }
-
-            // 6. RIFE AI Frame Interpolation Card (automatically highlighted when speed < 1.0x!)
+            // 5. RIFE AI Frame Interpolation Card (automatically highlighted when speed < 1.0x!)
             if (showAiSlowMoCard) {
                 Column(
                     modifier = Modifier

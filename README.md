@@ -10,11 +10,9 @@ Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer +
 - **Camadas Dinâmicas (`Nova Camada`):** cada camada criada adiciona sua própria linha na timeline com um botão `+` dedicado para inserir **Vídeo**, **Foto** ou **Texto** sobreposto ao vídeo principal, com suporte a arrastar, pinça (escala), rotação, opacidade, reordenação e visibilidade.
 - **Recortar & Editar (`Dividir`, `Congelar`, `Duplicar`, `Excluir`):** divisão exata na agulha branca (preservando chaves de volume em ambas as metades), **Congelar** (captura a foto do momento exato em que o vídeo está parado e insere direto na faixa atual — Principal ou Camada), duplicar e excluir.
 - **Texto com 90 Fontes Públicas e Gratuitas:** 90 fontes Google Fonts (SIL OFL / Apache-2.0) embutidas 100% offline, busca por nome, filtro por 7 categorias, seletor completo de cores (texto, contorno e fundo com paleta + matiz/opacidade), tamanho, alinhamento, negrito, itálico e sombra.
-- **Controle de Volume por Chaves (Keyframes) em 3 Níveis:**
-  - **Geral (Projeto como um todo)**
-  - **Faixa (Principal, Áudio ou qualquer Camada)**
-  - **Objeto Selecionado (Clipe individual)**
-  - Crie múltiplas chaves (`◆`) ao longo do vídeo com interpolação suave automática entre cada chave, gráfico de curva interativo, navegação entre chaves e aplicação tanto na pré-visualização quanto na exportação MP4.
+- **Sistema Universal de Chaves (`◆` ao lado de Desfazer/Refazer):**
+  - Um único botão universal de chave (`◆+` / `◆−`, com setas `‹ ›` de navegação e toque longo para limpar) posicionado fora dos menus, ao lado de **Desfazer** e **Refazer**, que funciona automaticamente com todas as ferramentas compatíveis (**Volume Geral/Faixa/Objeto**, **Velocidade Geral/Clipe** e cada faixa do **Separador em 4 Faixas SCNet**).
+- **Controle de Volume em 3 Níveis (`Geral`, `Faixa`, `Objeto`):** gráfico de curva interativo e interpolação automática suave entre chaves, tanto na pré-visualização quanto na exportação MP4.
 - **IA de Voz do Hugging Face (`MossFormer2-SE-48K ONNX INT8`):**
   - Modelo neural full-band **48 kHz** (Alibaba ClearerVoice-Studio, Apache-2.0) hospedado em `ipsilondev/MossFormer2-SE-48K-ONNX` (~94 MB).
   - Baixa uma única vez do Hugging Face com barra de progresso e roda **100% offline** no celular via ONNX Runtime Android.

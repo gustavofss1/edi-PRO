@@ -53,7 +53,8 @@ class PreviewPlaybackController(private val context: Context) {
             stems: com.edipro.videoeditor.model.StemSeparationData,
             clipLocalTimelineMs: Long,
             localMediaPosMs: Long,
-            baseCompositeGain: Float
+            baseCompositeGain: Float,
+            playbackSpeed: Float = 1.0f
         ) {
             for (stem in stems.allStems()) {
                 val f = File(stem.wavPath)
@@ -62,7 +63,7 @@ class PreviewPlaybackController(private val context: Context) {
                 activeAudioIds.add(key)
                 val stemGain = stems.effectiveStemGain(stem.kind, clipLocalTimelineMs)
                 val finalGain = (baseCompositeGain * stemGain).coerceIn(0f, 1f)
-                syncSecondaryAudio(key, Uri.fromFile(f), localMediaPosMs, finalGain, state.isPlaying, forceSeek)
+                syncSecondaryAudio(key, Uri.fromFile(f), localMediaPosMs, finalGain, state.isPlaying, forceSeek, playbackSpeed)
             }
         }
 
@@ -70,28 +71,34 @@ class PreviewPlaybackController(private val context: Context) {
         if (activeMain != null && activeMain.first.kind == MediaKind.VIDEO) {
             val (clip, clipStartMs) = activeMain
             val clipLocalOutputMs = (state.playheadMs - clipStartMs).coerceAtLeast(0L)
-            val projectSpeedAtPlayhead = state.projectSpeed.evaluateSpeedAtSource(state.playheadMs)
-            val sourceLocalOffsetMs = clip.speedAutomation.mapOutputToSourceMs(
-                outputTimeMs = clipLocalOutputMs,
-                sourceDurationMs = clip.rawTrimDurationMs,
-                multiplier = projectSpeedAtPlayhead
+            val safeMin = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+            val safeMax = maxOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(safeMin)
+            val sourceLocalOffsetMs = state.mapOutputToSourceOffsetMs(
+                clipSpeed = clip.speedAutomation,
+                rawSourceDurationMs = clip.rawTrimDurationMs,
+                clipStartMs = clipStartMs,
+                localOutputMs = clipLocalOutputMs
             )
-            val localMediaPosMs = (clip.trimStartMs + sourceLocalOffsetMs)
-                .coerceIn(clip.trimStartMs, clip.trimEndMs)
-            val instantSpeed = clip.speedAutomation.evaluateSpeedAtOutput(
-                outputTimeMs = clipLocalOutputMs,
-                sourceDurationMs = clip.rawTrimDurationMs,
-                multiplier = projectSpeedAtPlayhead
+            val localMediaPosMs = (safeMin + sourceLocalOffsetMs).coerceIn(safeMin, safeMax)
+            val instantSpeed = state.evaluateCompositeSpeedAtOutput(
+                clipSpeed = clip.speedAutomation,
+                rawSourceDurationMs = clip.rawTrimDurationMs,
+                clipStartMs = clipStartMs,
+                localOutputMs = clipLocalOutputMs
             ).coerceIn(0.1f, 4.0f)
 
-            if (loadedMainClipId != clip.id || loadedMainUri != clip.uriString) {
+            if (loadedMainUri != clip.uriString) {
                 loadedMainClipId = clip.id
                 loadedMainUri = clip.uriString
                 mainVideoPlayer.setMediaItem(MediaItem.fromUri(clip.uriString.toUri()))
                 mainVideoPlayer.prepare()
                 mainVideoPlayer.seekTo(localMediaPosMs)
-            } else if (forceSeek || abs(mainVideoPlayer.currentPosition - localMediaPosMs) > 260L) {
-                mainVideoPlayer.seekTo(localMediaPosMs)
+            } else {
+                val clipChanged = loadedMainClipId != clip.id
+                loadedMainClipId = clip.id
+                if (forceSeek || clipChanged || abs(mainVideoPlayer.currentPosition - localMediaPosMs) > 260L) {
+                    mainVideoPlayer.seekTo(localMediaPosMs)
+                }
             }
             if (abs(mainVideoPlayer.playbackParameters.speed - instantSpeed) > 0.03f) {
                 mainVideoPlayer.setPlaybackParameters(androidx.media3.common.PlaybackParameters(instantSpeed))
@@ -132,7 +139,7 @@ class PreviewPlaybackController(private val context: Context) {
             }
 
             if (clip.stems != null) {
-                syncStems(clip.id, clip.stems, clipLocalOutputMs, localMediaPosMs, effectiveGain)
+                syncStems(clip.id, clip.stems, clipLocalOutputMs, localMediaPosMs, effectiveGain, instantSpeed)
             }
 
             mainVideoPlayer.playWhenReady = state.isPlaying
@@ -145,8 +152,9 @@ class PreviewPlaybackController(private val context: Context) {
         for (audioClip in state.audioClips) {
             if (state.playheadMs in audioClip.startMs until audioClip.endMs) {
                 val clipLocalTimelineMs = (state.playheadMs - audioClip.startMs).coerceAtLeast(0L)
-                val localPos = (clipLocalTimelineMs + audioClip.trimStartMs)
-                    .coerceIn(audioClip.trimStartMs, audioClip.trimEndMs)
+                val safeMin = minOf(audioClip.trimStartMs, audioClip.trimEndMs).coerceAtLeast(0L)
+                val safeMax = maxOf(audioClip.trimStartMs, audioClip.trimEndMs).coerceAtLeast(safeMin)
+                val localPos = (clipLocalTimelineMs + safeMin).coerceIn(safeMin, safeMax)
                 val gain = VolumeAutomation.evaluateCompositeGain(
                     master = state.masterVolume,
                     track = state.audioTrackVolume,
@@ -159,10 +167,10 @@ class PreviewPlaybackController(private val context: Context) {
                     activeAudioIds.add(audioClip.id)
                     val customPath = resolveCustomAudioPath(audioClip.voiceEffectAudioPath, audioClip.enhancedAudioPath)
                     val uri = if (customPath != null) Uri.fromFile(File(customPath)) else audioClip.uriString.toUri()
-                    syncSecondaryAudio(audioClip.id, uri, localPos, gain, state.isPlaying, forceSeek)
+                    syncSecondaryAudio(audioClip.id, uri, localPos, gain, state.isPlaying, forceSeek, 1.0f)
                 }
                 if (audioClip.stems != null) {
-                    syncStems(audioClip.id, audioClip.stems, clipLocalTimelineMs, localPos, gain)
+                    syncStems(audioClip.id, audioClip.stems, clipLocalTimelineMs, localPos, gain, 1.0f)
                 }
             }
         }
@@ -170,12 +178,26 @@ class PreviewPlaybackController(private val context: Context) {
         for (track in state.overlayTracks) {
             if (!track.isVisible) continue
             for (item in track.items) {
+                val itemEndMs = state.effectiveEndMs(item)
                 if (item.type == OverlayType.VIDEO && item.uriString != null &&
-                    state.playheadMs in item.startMs until item.endMs
+                    state.playheadMs in item.startMs until itemEndMs
                 ) {
                     val clipLocalTimelineMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
-                    val localPos = (clipLocalTimelineMs + item.trimStartMs)
-                        .coerceIn(item.trimStartMs, item.trimEndMs)
+                    val safeMin = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
+                    val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
+                    val srcOffset = state.mapOutputToSourceOffsetMs(
+                        clipSpeed = item.speedAutomation,
+                        rawSourceDurationMs = item.rawTrimDurationMs,
+                        clipStartMs = item.startMs,
+                        localOutputMs = clipLocalTimelineMs
+                    )
+                    val localPos = (safeMin + srcOffset).coerceIn(safeMin, safeMax)
+                    val overlaySpeed = state.evaluateCompositeSpeedAtOutput(
+                        clipSpeed = item.speedAutomation,
+                        rawSourceDurationMs = item.rawTrimDurationMs,
+                        clipStartMs = item.startMs,
+                        localOutputMs = clipLocalTimelineMs
+                    ).coerceIn(0.1f, 4.0f)
                     val gain = VolumeAutomation.evaluateCompositeGain(
                         master = state.masterVolume,
                         track = track.volumeAutomation,
@@ -188,18 +210,29 @@ class PreviewPlaybackController(private val context: Context) {
                         activeAudioIds.add(item.id)
                         val customPath = resolveCustomAudioPath(item.voiceEffectAudioPath, item.enhancedAudioPath)
                         val uri = if (customPath != null) Uri.fromFile(File(customPath)) else item.uriString.toUri()
-                        syncSecondaryAudio(item.id, uri, localPos, gain, state.isPlaying, forceSeek)
+                        syncSecondaryAudio(item.id, uri, localPos, gain, state.isPlaying, forceSeek, overlaySpeed)
                     }
                     if (item.stems != null) {
-                        syncStems(item.id, item.stems, clipLocalTimelineMs, localPos, gain)
+                        syncStems(item.id, item.stems, clipLocalTimelineMs, localPos, gain, overlaySpeed)
                     }
                 }
             }
         }
 
-        // Pause inactive secondary audio players
-        for ((id, player) in audioTrackPlayers) {
-            if (id !in activeAudioIds) {
+        // Pause inactive secondary audio players and release players for deleted/replaced clips
+        val existingClipIds = buildSet {
+            state.mainClips.forEach { add(it.id) }
+            state.audioClips.forEach { add(it.id) }
+            state.overlayTracks.forEach { t -> t.items.forEach { add(it.id) } }
+        }
+        val iter = audioTrackPlayers.entries.iterator()
+        while (iter.hasNext()) {
+            val (key, player) = iter.next()
+            val ownerId = key.substringBefore("_stem_")
+            if (ownerId !in existingClipIds) {
+                runCatching { player.release() }
+                iter.remove()
+            } else if (key !in activeAudioIds) {
                 player.playWhenReady = false
             }
         }
@@ -211,7 +244,8 @@ class PreviewPlaybackController(private val context: Context) {
         localPosMs: Long,
         gain: Float,
         isPlaying: Boolean,
-        forceSeek: Boolean
+        forceSeek: Boolean,
+        playbackSpeed: Float = 1.0f
     ) {
         val player = audioTrackPlayers.getOrPut(clipId) {
             ExoPlayer.Builder(context).build().apply {
@@ -222,9 +256,13 @@ class PreviewPlaybackController(private val context: Context) {
         if (currentUri != uri) {
             player.setMediaItem(MediaItem.fromUri(uri))
             player.prepare()
-            player.seekTo(localPosMs)
+            player.seekTo(localPosMs.coerceAtLeast(0L))
         } else if (forceSeek || abs(player.currentPosition - localPosMs) > 250L) {
-            player.seekTo(localPosMs)
+            player.seekTo(localPosMs.coerceAtLeast(0L))
+        }
+        val clampedSpeed = playbackSpeed.coerceIn(0.1f, 4.0f)
+        if (abs(player.playbackParameters.speed - clampedSpeed) > 0.03f) {
+            player.setPlaybackParameters(androidx.media3.common.PlaybackParameters(clampedSpeed))
         }
         player.volume = gain.coerceIn(0f, 1f)
         player.playWhenReady = isPlaying

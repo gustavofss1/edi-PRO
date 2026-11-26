@@ -308,6 +308,7 @@ object ProjectSerializer {
         put("outputFps", rife.outputFps)
         put("frameCount", rife.frameCount)
         put("outputDurationMs", rife.outputDurationMs)
+        put("startFrameIndex", rife.startFrameIndex)
     }
 
     private fun decodeRife(obj: JSONObject): RifeInterpolationData = RifeInterpolationData(
@@ -315,8 +316,25 @@ object ProjectSerializer {
         frameDir = obj.optString("frameDir", ""),
         outputFps = obj.optInt("outputFps", 30),
         frameCount = obj.optInt("frameCount", 0),
-        outputDurationMs = obj.optLong("outputDurationMs", 0L)
+        outputDurationMs = obj.optLong("outputDurationMs", 0L),
+        startFrameIndex = obj.optInt("startFrameIndex", 0).coerceAtLeast(0)
     )
+
+    private fun sanitizeTrimBounds(rawStart: Long, rawEnd: Long, maxDur: Long): Pair<Long, Long> {
+        val safeMax = maxDur.coerceAtLeast(100L)
+        var s = rawStart.coerceIn(0L, safeMax)
+        var e = rawEnd.coerceIn(0L, safeMax)
+        if (s > e) {
+            val tmp = s
+            s = e
+            e = tmp
+        }
+        if (e - s < 40L) {
+            e = (s + 40L).coerceAtMost(safeMax)
+            s = (e - 40L).coerceAtLeast(0L)
+        }
+        return s to e
+    }
 
     private fun encodeMainClip(c: MainClip): JSONObject = JSONObject().apply {
         put("id", c.id)
@@ -349,15 +367,22 @@ object ProjectSerializer {
                 if (p.isNotBlank()) thumbs.add(p)
             }
         }
-        val sourceDur = obj.optLong("sourceDurationMs", 4000L)
+        val kind = enumOrDefault(obj.optString("kind"), MediaKind.VIDEO)
+        val sourceDur = obj.optLong("sourceDurationMs", 4000L).coerceAtLeast(100L)
+        val maxAllowed = if (kind == MediaKind.IMAGE) maxOf(sourceDur, 60_000L) else sourceDur
+        val (safeStart, safeEnd) = sanitizeTrimBounds(
+            rawStart = obj.optLong("trimStartMs", 0L),
+            rawEnd = obj.optLong("trimEndMs", sourceDur),
+            maxDur = maxAllowed
+        )
         return MainClip(
             id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
             uriString = obj.optString("uriString", ""),
             displayName = obj.optString("displayName", "Clipe"),
-            kind = enumOrDefault(obj.optString("kind"), MediaKind.VIDEO),
+            kind = kind,
             sourceDurationMs = sourceDur,
-            trimStartMs = obj.optLong("trimStartMs", 0L),
-            trimEndMs = obj.optLong("trimEndMs", sourceDur),
+            trimStartMs = safeStart,
+            trimEndMs = safeEnd,
             volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
             speedAutomation = obj.optJSONObject("speedAutomation")?.let(::decodeSpeed) ?: SpeedAutomation(),
             rifeFrames = obj.optJSONObject("rifeFrames")?.let(::decodeRife),
@@ -400,15 +425,20 @@ object ProjectSerializer {
                 peaks.add(pArr.optDouble(i, 0.3).toFloat())
             }
         }
-        val sourceDur = obj.optLong("sourceDurationMs", 5000L)
+        val sourceDur = obj.optLong("sourceDurationMs", 5000L).coerceAtLeast(100L)
+        val (safeStart, safeEnd) = sanitizeTrimBounds(
+            rawStart = obj.optLong("trimStartMs", 0L),
+            rawEnd = obj.optLong("trimEndMs", sourceDur),
+            maxDur = sourceDur
+        )
         return AudioClip(
             id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
             uriString = obj.optString("uriString", ""),
             displayName = obj.optString("displayName", "Áudio"),
-            startMs = obj.optLong("startMs", 0L),
+            startMs = obj.optLong("startMs", 0L).coerceAtLeast(0L),
             sourceDurationMs = sourceDur,
-            trimStartMs = obj.optLong("trimStartMs", 0L),
-            trimEndMs = obj.optLong("trimEndMs", sourceDur),
+            trimStartMs = safeStart,
+            trimEndMs = safeEnd,
             volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
             enhancedAudioPath = obj.optStringOrNull("enhancedAudioPath"),
             aiMixAmount = obj.optDouble("aiMixAmount", 1.0).toFloat(),
@@ -475,16 +505,23 @@ object ProjectSerializer {
     }
 
     private fun decodeOverlayItem(obj: JSONObject): OverlayItem {
-        val sourceDur = obj.optLong("sourceDurationMs", 4000L)
+        val type = enumOrDefault(obj.optString("type"), OverlayType.TEXT)
+        val sourceDur = obj.optLong("sourceDurationMs", 4000L).coerceAtLeast(100L)
+        val maxAllowed = if (type == OverlayType.VIDEO) sourceDur else maxOf(sourceDur, 60_000L)
+        val (safeStart, safeEnd) = sanitizeTrimBounds(
+            rawStart = obj.optLong("trimStartMs", 0L),
+            rawEnd = obj.optLong("trimEndMs", sourceDur),
+            maxDur = maxAllowed
+        )
         return OverlayItem(
             id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
-            type = enumOrDefault(obj.optString("type"), OverlayType.TEXT),
+            type = type,
             uriString = obj.optStringOrNull("uriString"),
             displayName = obj.optString("displayName", "Camada"),
-            startMs = obj.optLong("startMs", 0L),
+            startMs = obj.optLong("startMs", 0L).coerceAtLeast(0L),
             sourceDurationMs = sourceDur,
-            trimStartMs = obj.optLong("trimStartMs", 0L),
-            trimEndMs = obj.optLong("trimEndMs", sourceDur),
+            trimStartMs = safeStart,
+            trimEndMs = safeEnd,
             offsetX = obj.optDouble("offsetX", 0.0).toFloat(),
             offsetY = obj.optDouble("offsetY", 0.0).toFloat(),
             scale = obj.optDouble("scale", 1.0).toFloat(),
@@ -607,8 +644,11 @@ object FreezeFrameHelper {
         if (idx < 0) return state
         val clip = state.mainClips[idx]
         val clipStart = state.mainClipStartMs(clip.id)
-        val localOutOffset = (playheadMs - clipStart).coerceIn(0L, clip.durationMs)
-        val clampedSourceSplit = exactSourceMs.coerceIn(clip.trimStartMs, clip.trimEndMs)
+        val effDur = state.effectiveDurationMs(clip, clipStart)
+        val localOutOffset = (playheadMs - clipStart).coerceIn(0L, effDur)
+        val safeStart = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+        val safeEnd = maxOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(safeStart)
+        val clampedSourceSplit = exactSourceMs.coerceIn(safeStart, safeEnd)
 
         val freezeClip = MainClip(
             uriString = freezeUriString,
@@ -621,27 +661,33 @@ object FreezeFrameHelper {
         )
 
         val mutable = state.mainClips.toMutableList()
-        val canSplit = clampedSourceSplit > clip.trimStartMs + 200L && clampedSourceSplit < clip.trimEndMs - 200L
+        val canSplit = clampedSourceSplit > safeStart + 80L && clampedSourceSplit < safeEnd - 80L
 
         if (canSplit) {
+            val firstSourceDur = clampedSourceSplit - safeStart
+            val secondSourceDur = safeEnd - clampedSourceSplit
             val firstPart = clip.copy(
+                trimStartMs = safeStart,
                 trimEndMs = clampedSourceSplit,
+                speedAutomation = clip.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                 volumeAutomation = clip.volumeAutomation.sliceForClip(0L, localOutOffset),
                 stems = clip.stems?.sliceForClip(0L, localOutOffset),
-                rifeFrames = null
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, localOutOffset)
             )
-            val secondDuration = (clip.durationMs - localOutOffset).coerceAtLeast(200L)
+            val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
             val secondPart = clip.copy(
                 id = UUID.randomUUID().toString(),
                 trimStartMs = clampedSourceSplit,
+                trimEndMs = safeEnd,
+                speedAutomation = clip.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                 volumeAutomation = clip.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                 stems = clip.stems?.sliceForClip(localOutOffset, secondDuration),
-                rifeFrames = null
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration)
             )
             mutable[idx] = firstPart
             mutable.add(idx + 1, freezeClip)
             mutable.add(idx + 2, secondPart)
-        } else if (clampedSourceSplit <= clip.trimStartMs + 200L) {
+        } else if (clampedSourceSplit <= safeStart + 80L) {
             mutable.add(idx, freezeClip)
         } else {
             mutable.add(idx + 1, freezeClip)
@@ -670,16 +716,20 @@ object FreezeFrameHelper {
         val idx = track.items.indexOfFirst { it.id == itemId }
         if (idx < 0) return state
         val item = track.items[idx]
-        val localOutOffset = (playheadMs - item.startMs).coerceIn(0L, item.durationMs)
-        val clampedSourceSplit = exactSourceMs.coerceIn(item.trimStartMs, item.trimEndMs)
-        val canSplit = clampedSourceSplit > item.trimStartMs + 200L && clampedSourceSplit < item.trimEndMs - 200L
+        val effDur = state.effectiveDurationMs(item)
+        val effEnd = item.startMs + effDur
+        val localOutOffset = (playheadMs - item.startMs).coerceIn(0L, effDur)
+        val safeStart = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
+        val safeEnd = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeStart)
+        val clampedSourceSplit = exactSourceMs.coerceIn(safeStart, safeEnd)
+        val canSplit = clampedSourceSplit > safeStart + 80L && clampedSourceSplit < safeEnd - 80L
 
         val insertStartMs = if (canSplit) {
-            playheadMs.coerceIn(item.startMs, item.endMs)
-        } else if (clampedSourceSplit <= item.trimStartMs + 200L) {
+            playheadMs.coerceIn(item.startMs, effEnd)
+        } else if (clampedSourceSplit <= safeStart + 80L) {
             item.startMs
         } else {
-            item.endMs
+            effEnd
         }
 
         val freezeItem = OverlayItem(
@@ -703,25 +753,31 @@ object FreezeFrameHelper {
             } else {
                 val items = t.items.toMutableList()
                 if (canSplit) {
+                    val firstSourceDur = clampedSourceSplit - safeStart
+                    val secondSourceDur = safeEnd - clampedSourceSplit
                     val firstPart = item.copy(
+                        trimStartMs = safeStart,
                         trimEndMs = clampedSourceSplit,
+                        speedAutomation = item.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(0L, localOutOffset),
                         stems = item.stems?.sliceForClip(0L, localOutOffset),
-                        rifeFrames = null
+                        rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, localOutOffset)
                     )
-                    val secondDuration = (item.durationMs - localOutOffset).coerceAtLeast(200L)
+                    val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
                     val secondPart = item.copy(
                         id = UUID.randomUUID().toString(),
                         startMs = insertStartMs + freezeDurationMs,
                         trimStartMs = clampedSourceSplit,
+                        trimEndMs = safeEnd,
+                        speedAutomation = item.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                         stems = item.stems?.sliceForClip(localOutOffset, secondDuration),
-                        rifeFrames = null
+                        rifeFrames = item.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration)
                     )
                     items[idx] = firstPart
                     items.add(idx + 1, freezeItem)
                     items.add(idx + 2, secondPart)
-                } else if (clampedSourceSplit <= item.trimStartMs + 200L) {
+                } else if (clampedSourceSplit <= safeStart + 80L) {
                     items[idx] = item.copy(startMs = item.startMs + freezeDurationMs)
                     items.add(idx, freezeItem)
                 } else {

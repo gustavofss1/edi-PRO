@@ -192,16 +192,20 @@ class VideoExportEngine(private val context: Context) {
                     Effects.createExperimentalSpeedChangingEffect(speedProvider)
                 } else null
 
+                val safeClipStart = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+                val safeClipEnd = maxOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(safeClipStart + 40L)
+                val effClipDurationMs = state.effectiveDurationMs(clip, mainCursorMs)
+
                 if (useHighFpsRifeDriver) {
                     // Drive Media3 Transformer at true 30 / 60 / 120 fps so every RIFE frame is encoded!
                     val targetFps = clip.rifeFrames!!.outputFps.coerceIn(24, 120)
                     val rifeMediaItem = MediaItem.Builder()
                         .setUri(Uri.fromFile(firstRifeFile))
-                        .setImageDurationMs(clip.durationMs)
+                        .setImageDurationMs(effClipDurationMs)
                         .build()
                     val editedItem = EditedMediaItem.Builder(rifeMediaItem)
                         .setRemoveAudio(true)
-                        .setDurationUs(clip.durationMs * 1000L)
+                        .setDurationUs(effClipDurationMs * 1000L)
                         .setFrameRate(targetFps)
                         .setEffects(Effects(emptyList(), videoEffects))
                         .build()
@@ -213,8 +217,8 @@ class VideoExportEngine(private val context: Context) {
                             .setUri(clip.uriString.toUri())
                             .setClippingConfiguration(
                                 MediaItem.ClippingConfiguration.Builder()
-                                    .setStartPositionMs(clip.trimStartMs)
-                                    .setEndPositionMs(clip.trimEndMs)
+                                    .setStartPositionMs(safeClipStart)
+                                    .setEndPositionMs(safeClipEnd)
                                     .build()
                             )
                             .build()
@@ -240,12 +244,12 @@ class VideoExportEngine(private val context: Context) {
                     if (clip.kind == MediaKind.VIDEO) {
                         mediaItemBuilder.setClippingConfiguration(
                             MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionMs(clip.trimStartMs)
-                                .setEndPositionMs(clip.trimEndMs)
+                                .setStartPositionMs(safeClipStart)
+                                .setEndPositionMs(safeClipEnd)
                                 .build()
                         )
                     } else {
-                        mediaItemBuilder.setImageDurationMs(clip.durationMs)
+                        mediaItemBuilder.setImageDurationMs(effClipDurationMs)
                     }
 
                     val audioProcessors = mutableListOf<androidx.media3.common.audio.AudioProcessor>()
@@ -268,7 +272,7 @@ class VideoExportEngine(private val context: Context) {
                     val clipFps = (clip.cutout?.frameFps ?: 30).coerceIn(24, 30)
                     val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
                         .setRemoveAudio(!useInlineMainAudio)
-                        .setDurationUs(clip.durationMs * 1000L)
+                        .setDurationUs(effClipDurationMs * 1000L)
                         .setFrameRate(clipFps)
                         .setEffects(Effects(audioProcessors, videoEffects))
                         .build()
@@ -283,8 +287,8 @@ class VideoExportEngine(private val context: Context) {
                         .setUri(wavUri)
                         .setClippingConfiguration(
                             MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionMs(clip.trimStartMs)
-                                .setEndPositionMs(clip.trimEndMs)
+                                .setStartPositionMs(safeClipStart)
+                                .setEndPositionMs(safeClipEnd)
                                 .build()
                         )
                         .build()
@@ -309,15 +313,15 @@ class VideoExportEngine(private val context: Context) {
                         addStemSequences(
                             stems = stemsSnapshot,
                             clipStartMs = startSnapshot,
-                            trimStartMs = clip.trimStartMs,
-                            trimEndMs = clip.trimEndMs,
+                            trimStartMs = safeClipStart,
+                            trimEndMs = safeClipEnd,
                             trackVol = state.mainTrackVolume,
                             clipVol = clip.volumeAutomation
                         )
                     }
                 }
 
-                mainCursorMs += clip.durationMs
+                mainCursorMs += effClipDurationMs
             }
 
             sequences.add(EditedMediaItemSequence.Builder(mainEditedItems).build())
@@ -559,11 +563,23 @@ private class TimelineCompositeBitmapOverlay(
         // 1. If active Main Track clip has AI Background Cutout or RIFE interpolated slow-mo frames
         val activeMain = state.activeMainClipAt(timeMs)
         if (activeMain != null) {
+            val clip = activeMain.first
             val localMs = (timeMs - activeMain.second).coerceAtLeast(0L)
-            val mainCutout = activeMain.first.cutout
-            val mainRife = activeMain.first.rifeFrames
+            val mainCutout = clip.cutout
+            val mainRife = clip.rifeFrames
             if (mainCutout != null) {
-                drawMainClipCutout(reusableCanvas, mainCutout, localMs)
+                val cutoutLookupMs = if (clip.kind == MediaKind.VIDEO && mainCutout.isVideoSequence) {
+                    val srcOff = state.mapOutputToSourceOffsetMs(
+                        clipSpeed = clip.speedAutomation,
+                        rawSourceDurationMs = clip.rawTrimDurationMs,
+                        clipStartMs = activeMain.second,
+                        localOutputMs = localMs
+                    )
+                    (clip.trimStartMs + srcOff - mainCutout.sourceTrimStartMs).coerceAtLeast(0L)
+                } else {
+                    localMs
+                }
+                drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs)
             } else if (mainRife != null) {
                 val rifePath = mainRife.resolveFramePath(localMs)
                 val rifeBmp = rifePath?.let { BitmapFactory.decodeFile(it) }
@@ -651,7 +667,22 @@ private class TimelineCompositeBitmapOverlay(
 
         val alphaInt = (item.opacity.coerceIn(0f, 1f) * 255f).roundToInt()
         val itemLocalTimelineMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
-        val cutoutPath = item.cutout?.resolveCutoutFramePath(itemLocalTimelineMs)
+        val srcOffsetMs = if (item.type == OverlayType.VIDEO) {
+            state.mapOutputToSourceOffsetMs(
+                clipSpeed = item.speedAutomation,
+                rawSourceDurationMs = item.rawTrimDurationMs,
+                clipStartMs = item.startMs,
+                localOutputMs = itemLocalTimelineMs
+            )
+        } else {
+            itemLocalTimelineMs
+        }
+        val cutoutLookupMs = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
+            (item.trimStartMs + srcOffsetMs - item.cutout.sourceTrimStartMs).coerceAtLeast(0L)
+        } else {
+            itemLocalTimelineMs
+        }
+        val cutoutPath = item.cutout?.resolveCutoutFramePath(cutoutLookupMs)
 
         when (item.type) {
             OverlayType.TEXT -> {
@@ -673,19 +704,30 @@ private class TimelineCompositeBitmapOverlay(
                 }
             }
             OverlayType.VIDEO -> {
+                val rifePath = item.rifeFrames?.resolveFramePath(itemLocalTimelineMs)
                 if (!cutoutPath.isNullOrBlank()) {
                     val fgBmp = BitmapFactory.decodeFile(cutoutPath)
                     if (fgBmp != null) {
                         drawFittedBitmap(canvas, fgBmp, alphaInt)
                         fgBmp.recycle()
                     }
+                } else if (!rifePath.isNullOrBlank()) {
+                    val rifeBmp = BitmapFactory.decodeFile(rifePath)
+                    if (rifeBmp != null) {
+                        drawFittedBitmap(canvas, rifeBmp, alphaInt)
+                        rifeBmp.recycle()
+                    }
                 } else {
-                    val uriStr = item.uriString ?: return
-                    val localMs = (itemLocalTimelineMs + item.trimStartMs).coerceAtLeast(0L)
-                    val frame = extractVideoOverlayFrame(uriStr, localMs)
-                    if (frame != null) {
-                        drawFittedBitmap(canvas, frame, alphaInt)
-                        frame.recycle()
+                    val uriStr = item.uriString
+                    if (uriStr != null) {
+                        val safeMin = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
+                        val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
+                        val localMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
+                        val frame = extractVideoOverlayFrame(uriStr, localMs)
+                        if (frame != null) {
+                            drawFittedBitmap(canvas, frame, alphaInt)
+                            frame.recycle()
+                        }
                     }
                 }
             }

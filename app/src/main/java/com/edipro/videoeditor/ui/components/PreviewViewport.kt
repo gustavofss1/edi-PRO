@@ -163,8 +163,19 @@ fun PreviewViewport(
                 }
                 activeMain.cutout != null -> {
                     val cutout = activeMain.cutout
-                    val cutoutPath = cutout.resolveCutoutFramePath(activeMainLocalMs)
-                    val blurPath = cutout.resolveBlurredFramePath(activeMainLocalMs)
+                    val cutoutLookupMs = if (activeMain.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
+                        val srcOff = state.mapOutputToSourceOffsetMs(
+                            clipSpeed = activeMain.speedAutomation,
+                            rawSourceDurationMs = activeMain.rawTrimDurationMs,
+                            clipStartMs = activeMainPair.second,
+                            localOutputMs = activeMainLocalMs
+                        )
+                        (activeMain.trimStartMs + srcOff - cutout.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else {
+                        activeMainLocalMs
+                    }
+                    val cutoutPath = cutout.resolveCutoutFramePath(cutoutLookupMs)
+                    val blurPath = cutout.resolveBlurredFramePath(cutoutLookupMs)
 
                     // Background behind the cutout person + held object
                     when (cutout.bgMode) {
@@ -255,11 +266,23 @@ fun PreviewViewport(
                 val isSelected = (state.selection as? SelectionTarget.OverlayItemTarget)
                     ?.let { it.trackId == track.id && it.itemId == item.id } == true
                 val itemLocalMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
+                val itemCutoutLookupMs = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
+                    val srcOff = state.mapOutputToSourceOffsetMs(
+                        clipSpeed = item.speedAutomation,
+                        rawSourceDurationMs = item.rawTrimDurationMs,
+                        clipStartMs = item.startMs,
+                        localOutputMs = itemLocalMs
+                    )
+                    (item.trimStartMs + srcOff - item.cutout.sourceTrimStartMs).coerceAtLeast(0L)
+                } else {
+                    itemLocalMs
+                }
 
                 OverlayCanvasItem(
                     track = track,
                     item = item,
                     itemLocalMs = itemLocalMs,
+                    itemCutoutLookupMs = itemCutoutLookupMs,
                     isSelected = isSelected,
                     canvasWidthPx = canvasWidthPx,
                     canvasHeightPx = canvasHeightPx,
@@ -341,6 +364,7 @@ private fun OverlayCanvasItem(
     track: OverlayTrack,
     item: OverlayItem,
     itemLocalMs: Long,
+    itemCutoutLookupMs: Long,
     isSelected: Boolean,
     canvasWidthPx: Float,
     canvasHeightPx: Float,
@@ -380,7 +404,7 @@ private fun OverlayCanvasItem(
             )
             .padding(4.dp)
     ) {
-        val cutoutPath = item.cutout?.resolveCutoutFramePath(itemLocalMs)
+        val cutoutPath = item.cutout?.resolveCutoutFramePath(itemCutoutLookupMs)
         when (item.type) {
             OverlayType.TEXT -> {
                 StyledOverlayText(style = item.textStyle ?: TextStyleConfig())

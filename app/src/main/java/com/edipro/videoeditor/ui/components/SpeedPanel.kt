@@ -219,10 +219,12 @@ fun SpeedToolPanel(
                     drawLine(Color.White, Offset(playX, 0f), Offset(playX, size.height), strokeWidth = 2f)
 
                     // Golden keyframe diamonds (◆)
+                    val maxX = (size.width - 6f).coerceAtLeast(6f)
+                    val maxY = (size.height - 6f).coerceAtLeast(6f)
                     env.keyframes.forEach { kf ->
                         val outT = env.mapSourceToOutputMs(kf.sourceTimeMs, speedContext.rawSourceDurationMs)
-                        val kx = (size.width * (outT / outDur)).coerceIn(6f, size.width - 6f)
-                        val ky = speedToY(kf.speed).coerceIn(6f, size.height - 6f)
+                        val kx = (size.width * (outT / outDur)).coerceIn(6f, maxX)
+                        val ky = speedToY(kf.speed).coerceIn(6f, maxY)
                         val r = 7f
                         val diamond = Path().apply {
                             moveTo(kx, ky - r)

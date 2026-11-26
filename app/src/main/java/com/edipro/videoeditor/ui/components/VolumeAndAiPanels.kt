@@ -196,10 +196,12 @@ fun VolumeKeyframePanel(
                 )
 
                 // Golden Keyframe Diamonds (◆)
+                val maxX = (size.width - 6f).coerceAtLeast(6f)
+                val maxY = (size.height - 6f).coerceAtLeast(6f)
                 env.keyframes.forEach { kf ->
-                    val kx = (size.width * (kf.timeMs / dur)).coerceIn(6f, size.width - 6f)
+                    val kx = (size.width * (kf.timeMs / dur)).coerceIn(6f, maxX)
                     val ky = (size.height * (1f - (kf.gain / VolumeAutomation.MAX_GAIN).coerceIn(0f, 1f)))
-                        .coerceIn(6f, size.height - 6f)
+                        .coerceIn(6f, maxY)
                     val r = 7.5f
                     val diamond = Path().apply {
                         moveTo(kx, ky - r)

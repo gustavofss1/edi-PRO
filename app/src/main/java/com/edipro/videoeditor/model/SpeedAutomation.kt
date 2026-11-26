@@ -75,11 +75,11 @@ data class SpeedAutomation(
      * exact output duration on the timeline.
      */
     fun computeOutputDurationMs(sourceDurationMs: Long, multiplier: Float = 1.0f): Long {
-        val safeSrc = sourceDurationMs.coerceAtLeast(100L)
+        val safeSrc = sourceDurationMs.coerceAtLeast(40L)
         val mult = multiplier.coerceIn(MIN_SPEED, MAX_SPEED)
         if (keyframes.isEmpty()) {
             val s = (baseSpeed * mult).coerceIn(MIN_SPEED, MAX_SPEED)
-            return (safeSrc.toDouble() / s.toDouble()).roundToLong().coerceAtLeast(200L)
+            return (safeSrc.toDouble() / s.toDouble()).roundToLong().coerceAtLeast(40L)
         }
         val steps = 120
         val stepSrc = safeSrc.toDouble() / steps.toDouble()
@@ -89,7 +89,7 @@ data class SpeedAutomation(
             val s = (evaluateSpeedAtSource(midSrc) * mult).coerceIn(MIN_SPEED, MAX_SPEED)
             outMs += stepSrc / s.toDouble()
         }
-        return outMs.roundToLong().coerceAtLeast(200L)
+        return outMs.roundToLong().coerceAtLeast(40L)
     }
 
     /**
@@ -97,7 +97,7 @@ data class SpeedAutomation(
      * source media timestamp (in ms, relative to trimStartMs).
      */
     fun mapOutputToSourceMs(outputTimeMs: Long, sourceDurationMs: Long, multiplier: Float = 1.0f): Long {
-        val safeSrc = sourceDurationMs.coerceAtLeast(100L)
+        val safeSrc = sourceDurationMs.coerceAtLeast(40L)
         val safeOut = outputTimeMs.coerceAtLeast(0L)
         val mult = multiplier.coerceIn(MIN_SPEED, MAX_SPEED)
         if (keyframes.isEmpty()) {
@@ -125,7 +125,7 @@ data class SpeedAutomation(
      * Maps a source timestamp [sourceTimeMs] forward to its output timeline timestamp.
      */
     fun mapSourceToOutputMs(sourceTimeMs: Long, sourceDurationMs: Long, multiplier: Float = 1.0f): Long {
-        val safeSrc = sourceDurationMs.coerceAtLeast(100L)
+        val safeSrc = sourceDurationMs.coerceAtLeast(40L)
         val targetSrc = sourceTimeMs.coerceIn(0L, safeSrc)
         val mult = multiplier.coerceIn(MIN_SPEED, MAX_SPEED)
         if (keyframes.isEmpty()) {

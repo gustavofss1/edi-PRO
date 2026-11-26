@@ -240,15 +240,16 @@ fun MultiTrackTimeline(
                 }
 
                 // 1. MAIN TRACK (Top Track: Video / Photo principal + white "+" button)
-                Row(
+                Box(
                     modifier = Modifier
                         .height(54.dp)
-                        .padding(start = halfViewportDp, end = halfViewportDp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .width(halfViewportDp * 2 + contentWidthDp),
+                    contentAlignment = Alignment.CenterStart
                 ) {
                     if (state.mainClips.isEmpty()) {
                         Box(
                             modifier = Modifier
+                                .offset(x = halfViewportDp)
                                 .height(46.dp)
                                 .width(170.dp)
                                 .clip(RoundedCornerShape(8.dp))
@@ -275,21 +276,28 @@ fun MultiTrackTimeline(
                             }
                         }
                     } else {
+                        var cursorMs = 0L
                         state.mainClips.forEach { clip ->
+                            val clipStartMs = cursorMs
+                            val effDurMs = state.effectiveDurationMs(clip, clipStartMs)
+                            val offsetDp = halfViewportDp + dpPerSec * (clipStartMs / 1000f)
                             val isSelected = (state.selection as? SelectionTarget.MainClipTarget)?.clipId == clip.id
                             MainTrackClipBlock(
                                 clip = clip,
+                                effectiveDurationMs = effDurMs,
                                 dpPerSec = dpPerSec,
                                 isSelected = isSelected,
-                                onClick = { onSelectTarget(SelectionTarget.MainClipTarget(clip.id)) }
+                                onClick = { onSelectTarget(SelectionTarget.MainClipTarget(clip.id)) },
+                                modifier = Modifier.offset(x = offsetDp)
                             )
-                            Spacer(Modifier.width(2.dp))
+                            cursorMs += effDurMs
                         }
 
-                        Spacer(Modifier.width(6.dp))
-                        // Prominent white "+" button right on the main track (just like CapCut!)
+                        // Prominent white "+" button right after the last main clip (just like CapCut!)
+                        val addOffsetDp = halfViewportDp + dpPerSec * (cursorMs / 1000f) + 6.dp
                         Box(
                             modifier = Modifier
+                                .offset(x = addOffsetDp)
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(Color.White)
@@ -389,6 +397,7 @@ fun MultiTrackTimeline(
                         pxPerSec = pxPerSec,
                         leadingPad = halfViewportDp,
                         contentWidthDp = contentWidthDp,
+                        effectiveDurationOf = { state.effectiveDurationMs(it) },
                         onSelectTrack = {
                             onSelectTarget(SelectionTarget.TrackOnlyTarget(TrackReference.LayerTrack(track.id)))
                         },
@@ -583,13 +592,15 @@ private fun MasterVolumeLaneRow(
 @Composable
 private fun MainTrackClipBlock(
     clip: MainClip,
+    effectiveDurationMs: Long,
     dpPerSec: Dp,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val widthDp = (dpPerSec * (clip.durationMs / 1000f)).coerceAtLeast(52.dp)
+    val widthDp = (dpPerSec * (effectiveDurationMs / 1000f) - 1.dp).coerceAtLeast(8.dp)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .width(widthDp)
             .height(48.dp)
             .clip(RoundedCornerShape(7.dp))
@@ -629,7 +640,7 @@ private fun MainTrackClipBlock(
         if (clip.volumeAutomation.keyframes.isNotEmpty()) {
             VolumeCurveMiniOverlay(
                 automation = clip.volumeAutomation,
-                durationMs = clip.durationMs,
+                durationMs = effectiveDurationMs,
                 lineColor = EdiColors.AccentAmber,
                 modifier = Modifier.fillMaxSize()
             )
@@ -821,6 +832,7 @@ private fun LayerTrackRow(
     pxPerSec: Float,
     leadingPad: Dp,
     contentWidthDp: Dp,
+    effectiveDurationOf: (OverlayItem) -> Long,
     onSelectTrack: () -> Unit,
     onSelectItem: (itemId: String) -> Unit,
     onAddToLayer: () -> Unit,
@@ -831,7 +843,7 @@ private fun LayerTrackRow(
         ((selection as? SelectionTarget.TrackOnlyTarget)?.trackRef as? TrackReference.LayerTrack)?.trackId == track.id
 
     // Place the per-layer "+" button right after the last item on that row (or at 0s if empty)
-    val lastEndMs = track.items.maxOfOrNull { it.endMs } ?: 0L
+    val lastEndMs = track.items.maxOfOrNull { it.startMs + effectiveDurationOf(it) } ?: 0L
     val addButtonOffsetDp = leadingPad + dpPerSec * (lastEndMs / 1000f) + if (track.items.isNotEmpty()) 6.dp else 0.dp
 
     Box(
@@ -847,8 +859,9 @@ private fun LayerTrackRow(
         track.items.forEach { item ->
             val isItemSelected = (selection as? SelectionTarget.OverlayItemTarget)
                 ?.let { it.trackId == track.id && it.itemId == item.id } == true
+            val effDurMs = effectiveDurationOf(item)
             val offsetDp = leadingPad + dpPerSec * (item.startMs / 1000f)
-            val widthDp = (dpPerSec * (item.durationMs / 1000f)).coerceAtLeast(56.dp)
+            val widthDp = (dpPerSec * (effDurMs / 1000f) - 1.dp).coerceAtLeast(8.dp)
 
             val (bgColor, borderColor, icon) = when (item.type) {
                 OverlayType.TEXT -> Triple(Color(0xFF311F4A), EdiColors.AccentPurple, Icons.Default.Title)
@@ -879,7 +892,7 @@ private fun LayerTrackRow(
                 if (item.volumeAutomation.keyframes.isNotEmpty()) {
                     VolumeCurveMiniOverlay(
                         automation = item.volumeAutomation,
-                        durationMs = item.durationMs,
+                        durationMs = effDurMs,
                         lineColor = EdiColors.AccentAmber,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -962,6 +975,7 @@ private fun VolumeCurveMiniOverlay(
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
+        if (size.width <= 10f || size.height <= 10f) return@Canvas
         val dur = durationMs.coerceAtLeast(1L).toFloat()
         val steps = 28
         val path = Path()
@@ -975,10 +989,12 @@ private fun VolumeCurveMiniOverlay(
         drawPath(path = path, color = lineColor.copy(alpha = 0.85f), style = Stroke(width = 2.2f))
 
         // Draw golden diamond for every keyframe
+        val maxX = (size.width - 4f).coerceAtLeast(4f)
+        val maxY = (size.height - 4f).coerceAtLeast(4f)
         automation.keyframes.forEach { kf ->
-            val x = (size.width * (kf.timeMs / dur)).coerceIn(4f, size.width - 4f)
+            val x = (size.width * (kf.timeMs / dur)).coerceIn(4f, maxX)
             val y = (size.height * (1f - (kf.gain / VolumeAutomation.MAX_GAIN).coerceIn(0f, 1f)))
-                .coerceIn(4f, size.height - 4f)
+                .coerceIn(4f, maxY)
             val r = 5.5f
             val diamond = Path().apply {
                 moveTo(x, y - r)

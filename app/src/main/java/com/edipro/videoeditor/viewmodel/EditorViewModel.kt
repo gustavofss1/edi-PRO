@@ -655,121 +655,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     // -------------------------------------------------------------------------
 
     fun splitSelectedAtPlayhead() {
-        val state = _projectState.value
-        val playhead = state.playheadMs
-
-        when (val sel = state.selection) {
-            is SelectionTarget.MainClipTarget -> {
-                val idx = state.mainClips.indexOfFirst { it.id == sel.clipId }
-                if (idx < 0) return
-                val clip = state.mainClips[idx]
-                val clipStart = state.mainClipStartMs(clip.id)
-                val splitOffset = playhead - clipStart
-                if (splitOffset <= 250L || splitOffset >= clip.durationMs - 250L) {
-                    showToast("Posicione a agulha branca dentro do clipe para dividir.")
-                    return
-                }
-                val firstPart = clip.copy(
-                    trimEndMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset),
-                    stems = clip.stems?.sliceForClip(0L, splitOffset)
-                )
-                val secondDuration = clip.durationMs - splitOffset
-                val secondPart = clip.copy(
-                    id = UUID.randomUUID().toString(),
-                    trimStartMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration),
-                    stems = clip.stems?.sliceForClip(splitOffset, secondDuration)
-                )
-                commitMutation { s ->
-                    val mutable = s.mainClips.toMutableList()
-                    mutable[idx] = firstPart
-                    mutable.add(idx + 1, secondPart)
-                    s.copy(mainClips = mutable, selection = SelectionTarget.MainClipTarget(secondPart.id))
-                }
-                showToast("Clipe dividido!")
+        val current = _projectState.value
+        when (val outcome = com.edipro.videoeditor.model.ClipSplitHelper.splitAtPlayhead(current)) {
+            is com.edipro.videoeditor.model.SplitOutcome.Success -> {
+                commitMutation { outcome.updatedState }
+                playbackController.syncState(_projectState.value, forceSeek = true)
+                showToast(outcome.message)
             }
-
-            is SelectionTarget.AudioClipTarget -> {
-                val idx = state.audioClips.indexOfFirst { it.id == sel.clipId }
-                if (idx < 0) return
-                val clip = state.audioClips[idx]
-                val splitOffset = playhead - clip.startMs
-                if (splitOffset <= 250L || splitOffset >= clip.durationMs - 250L) {
-                    showToast("Posicione a agulha dentro do áudio para dividir.")
-                    return
-                }
-                val firstPart = clip.copy(
-                    trimEndMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset),
-                    stems = clip.stems?.sliceForClip(0L, splitOffset)
-                )
-                val secondDuration = clip.durationMs - splitOffset
-                val secondPart = clip.copy(
-                    id = UUID.randomUUID().toString(),
-                    startMs = playhead,
-                    trimStartMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration),
-                    stems = clip.stems?.sliceForClip(splitOffset, secondDuration)
-                )
-                commitMutation { s ->
-                    val mutable = s.audioClips.toMutableList()
-                    mutable[idx] = firstPart
-                    mutable.add(idx + 1, secondPart)
-                    s.copy(audioClips = mutable, selection = SelectionTarget.AudioClipTarget(secondPart.id))
-                }
-                showToast("Áudio dividido!")
-            }
-
-            is SelectionTarget.OverlayItemTarget -> {
-                val track = state.overlayTracks.firstOrNull { it.id == sel.trackId } ?: return
-                val idx = track.items.indexOfFirst { it.id == sel.itemId }
-                if (idx < 0) return
-                val item = track.items[idx]
-                val splitOffset = playhead - item.startMs
-                if (splitOffset <= 250L || splitOffset >= item.durationMs - 250L) {
-                    showToast("Posicione a agulha dentro do item da camada para dividir.")
-                    return
-                }
-                val firstPart = item.copy(
-                    trimEndMs = item.trimStartMs + splitOffset,
-                    volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffset),
-                    stems = item.stems?.sliceForClip(0L, splitOffset)
-                )
-                val secondDuration = item.durationMs - splitOffset
-                val secondPart = item.copy(
-                    id = UUID.randomUUID().toString(),
-                    startMs = playhead,
-                    trimStartMs = item.trimStartMs + splitOffset,
-                    volumeAutomation = item.volumeAutomation.sliceForClip(splitOffset, secondDuration),
-                    stems = item.stems?.sliceForClip(splitOffset, secondDuration)
-                )
-                commitMutation { s ->
-                    val updatedTracks = s.overlayTracks.map { t ->
-                        if (t.id == track.id) {
-                            val items = t.items.toMutableList()
-                            items[idx] = firstPart
-                            items.add(idx + 1, secondPart)
-                            t.copy(items = items)
-                        } else t
-                    }
-                    s.copy(
-                        overlayTracks = updatedTracks,
-                        selection = SelectionTarget.OverlayItemTarget(track.id, secondPart.id)
-                    )
-                }
-                showToast("Camada dividida!")
-            }
-
-            else -> {
-                // Fallback: split active main clip at playhead if nothing selected
-                val active = state.activeMainClipAt(playhead)
-                if (active != null) {
-                    _projectState.update { it.copy(selection = SelectionTarget.MainClipTarget(active.first.id)) }
-                    splitSelectedAtPlayhead()
-                } else {
-                    showToast("Selecione um clipe na timeline para recortar.")
-                }
+            is com.edipro.videoeditor.model.SplitOutcome.Rejected -> {
+                showToast(outcome.message)
             }
         }
     }
@@ -781,9 +675,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     state.copy(
                         mainClips = state.mainClips.map { c ->
                             if (c.id == sel.clipId) {
-                                val maxDur = if (c.kind == MediaKind.IMAGE) 60_000L else c.sourceDurationMs
-                                val s = newTrimStartMs.coerceIn(0L, (newTrimEndMs - 300L).coerceAtLeast(0L))
-                                val e = newTrimEndMs.coerceIn(s + 300L, maxDur)
+                                val maxDur = (if (c.kind == MediaKind.IMAGE) 60_000L else c.sourceDurationMs).coerceAtLeast(100L)
+                                val minSpan = minOf(300L, maxDur)
+                                val clampedEnd = newTrimEndMs.coerceIn(minSpan, maxDur)
+                                val s = newTrimStartMs.coerceIn(0L, (clampedEnd - minSpan).coerceAtLeast(0L))
+                                val e = clampedEnd.coerceIn(s + minSpan, maxDur)
                                 c.copy(trimStartMs = s, trimEndMs = e)
                             } else c
                         }
@@ -793,8 +689,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     state.copy(
                         audioClips = state.audioClips.map { c ->
                             if (c.id == sel.clipId) {
-                                val s = newTrimStartMs.coerceIn(0L, (newTrimEndMs - 300L).coerceAtLeast(0L))
-                                val e = newTrimEndMs.coerceIn(s + 300L, c.sourceDurationMs)
+                                val maxDur = c.sourceDurationMs.coerceAtLeast(100L)
+                                val minSpan = minOf(300L, maxDur)
+                                val clampedEnd = newTrimEndMs.coerceIn(minSpan, maxDur)
+                                val s = newTrimStartMs.coerceIn(0L, (clampedEnd - minSpan).coerceAtLeast(0L))
+                                val e = clampedEnd.coerceIn(s + minSpan, maxDur)
                                 c.copy(trimStartMs = s, trimEndMs = e)
                             } else c
                         }
@@ -807,9 +706,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                                 t.copy(
                                     items = t.items.map { item ->
                                         if (item.id == sel.itemId) {
-                                            val maxDur = if (item.type == OverlayType.VIDEO) item.sourceDurationMs else 60_000L
-                                            val s = newTrimStartMs.coerceIn(0L, (newTrimEndMs - 300L).coerceAtLeast(0L))
-                                            val e = newTrimEndMs.coerceIn(s + 300L, maxDur)
+                                            val maxDur = (if (item.type == OverlayType.VIDEO) item.sourceDurationMs else 60_000L).coerceAtLeast(100L)
+                                            val minSpan = minOf(300L, maxDur)
+                                            val clampedEnd = newTrimEndMs.coerceIn(minSpan, maxDur)
+                                            val s = newTrimStartMs.coerceIn(0L, (clampedEnd - minSpan).coerceAtLeast(0L))
+                                            val e = clampedEnd.coerceIn(s + minSpan, maxDur)
                                             item.copy(trimStartMs = s, trimEndMs = e)
                                         } else item
                                     }
@@ -946,15 +847,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             if (mainTarget != null) {
                 val clipStart = state.mainClipStartMs(mainTarget.id)
-                val localOutMs = (playhead - clipStart).coerceIn(0L, mainTarget.durationMs)
-                val projMult = state.projectSpeed.evaluateSpeedAtSource(playhead)
-                val srcOffsetMs = mainTarget.speedAutomation.mapOutputToSourceMs(
-                    outputTimeMs = localOutMs,
-                    sourceDurationMs = mainTarget.rawTrimDurationMs,
-                    multiplier = projMult
+                val effDur = state.effectiveDurationMs(mainTarget, clipStart)
+                val localOutMs = (playhead - clipStart).coerceIn(0L, effDur)
+                val safeMin = minOf(mainTarget.trimStartMs, mainTarget.trimEndMs).coerceAtLeast(0L)
+                val safeMax = maxOf(mainTarget.trimStartMs, mainTarget.trimEndMs).coerceAtLeast(safeMin)
+                val srcOffsetMs = state.mapOutputToSourceOffsetMs(
+                    clipSpeed = mainTarget.speedAutomation,
+                    rawSourceDurationMs = mainTarget.rawTrimDurationMs,
+                    clipStartMs = clipStart,
+                    localOutputMs = localOutMs
                 )
-                val exactSourceMs = (mainTarget.trimStartMs + srcOffsetMs)
-                    .coerceIn(mainTarget.trimStartMs, mainTarget.trimEndMs)
+                val exactSourceMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
 
                 val rifePath = mainTarget.rifeFrames?.resolveFramePath(localOutMs)
                 val freezeFile = if (!rifePath.isNullOrBlank() && File(rifePath).exists()) {
@@ -986,15 +889,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 showToast("Quadro congelado adicionado na faixa principal!")
             } else if (finalOverlay != null) {
                 val (track, item) = finalOverlay
-                val localOutMs = (playhead - item.startMs).coerceIn(0L, item.durationMs)
-                val projMult = state.projectSpeed.evaluateSpeedAtSource(playhead)
-                val srcOffsetMs = item.speedAutomation.mapOutputToSourceMs(
-                    outputTimeMs = localOutMs,
-                    sourceDurationMs = item.rawTrimDurationMs,
-                    multiplier = projMult
+                val effDur = state.effectiveDurationMs(item)
+                val localOutMs = (playhead - item.startMs).coerceIn(0L, effDur)
+                val safeMin = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
+                val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
+                val srcOffsetMs = state.mapOutputToSourceOffsetMs(
+                    clipSpeed = item.speedAutomation,
+                    rawSourceDurationMs = item.rawTrimDurationMs,
+                    clipStartMs = item.startMs,
+                    localOutputMs = localOutMs
                 )
-                val exactSourceMs = (item.trimStartMs + srcOffsetMs)
-                    .coerceIn(item.trimStartMs, item.trimEndMs)
+                val exactSourceMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
 
                 val rifePath = item.rifeFrames?.resolveFramePath(localOutMs)
                 val freezeFile = if (!rifePath.isNullOrBlank() && File(rifePath).exists()) {
@@ -2503,8 +2408,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             ?.let { state.selectedOverlayItem()?.second }
             ?.takeIf { it.type == OverlayType.VIDEO && it.uriString != null }
         if (selOverlay != null) {
-            val localOut = (state.playheadMs - selOverlay.startMs).coerceIn(0L, selOverlay.durationMs)
-            val localSrc = selOverlay.speedAutomation.mapOutputToSourceMs(localOut, selOverlay.rawTrimDurationMs)
+            val effDur = state.effectiveDurationMs(selOverlay)
+            val localOut = (state.playheadMs - selOverlay.startMs).coerceIn(0L, effDur)
+            val localSrc = state.mapOutputToSourceOffsetMs(
+                clipSpeed = selOverlay.speedAutomation,
+                rawSourceDurationMs = selOverlay.rawTrimDurationMs,
+                clipStartMs = selOverlay.startMs,
+                localOutputMs = localOut
+            )
             return ActiveSpeedContext(
                 scope = com.edipro.videoeditor.model.SpeedScope.OBJECT,
                 targetId = selOverlay.id,
@@ -2515,7 +2426,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 localOutputTimeMs = localOut,
                 localSourceTimeMs = localSrc,
                 rawSourceDurationMs = selOverlay.rawTrimDurationMs,
-                outputDurationMs = selOverlay.durationMs,
+                outputDurationMs = effDur,
                 sourceUri = selOverlay.uriString?.toUri(),
                 trimStartMs = selOverlay.trimStartMs,
                 trimEndMs = selOverlay.trimEndMs,
@@ -2532,8 +2443,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         if (mainClip != null) {
             val clipStart = state.mainClipStartMs(mainClip.id)
-            val localOut = (state.playheadMs - clipStart).coerceIn(0L, mainClip.durationMs)
-            val localSrc = mainClip.speedAutomation.mapOutputToSourceMs(localOut, mainClip.rawTrimDurationMs)
+            val effDur = state.effectiveDurationMs(mainClip, clipStart)
+            val localOut = (state.playheadMs - clipStart).coerceIn(0L, effDur)
+            val localSrc = state.mapOutputToSourceOffsetMs(
+                clipSpeed = mainClip.speedAutomation,
+                rawSourceDurationMs = mainClip.rawTrimDurationMs,
+                clipStartMs = clipStart,
+                localOutputMs = localOut
+            )
             return ActiveSpeedContext(
                 scope = com.edipro.videoeditor.model.SpeedScope.OBJECT,
                 targetId = mainClip.id,
@@ -2544,7 +2461,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 localOutputTimeMs = localOut,
                 localSourceTimeMs = localSrc,
                 rawSourceDurationMs = mainClip.rawTrimDurationMs,
-                outputDurationMs = mainClip.durationMs,
+                outputDurationMs = effDur,
                 sourceUri = mainClip.uriString.toUri(),
                 trimStartMs = mainClip.trimStartMs,
                 trimEndMs = mainClip.trimEndMs,

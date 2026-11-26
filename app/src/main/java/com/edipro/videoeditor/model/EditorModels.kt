@@ -326,17 +326,37 @@ data class RifeInterpolationData(
     val frameDir: String,
     val outputFps: Int,
     val frameCount: Int,
-    val outputDurationMs: Long
+    val outputDurationMs: Long,
+    val startFrameIndex: Int = 0
 ) {
     fun resolveFramePath(localOutputTimeMs: Long): String? {
         if (frameCount <= 0) return null
         val t = localOutputTimeMs.coerceAtLeast(0L)
-        val idx = if (outputDurationMs > 0L) {
+        val relIdx = if (outputDurationMs > 0L) {
             ((t * frameCount) / outputDurationMs).toInt().coerceIn(0, frameCount - 1)
         } else {
             ((t * outputFps) / 1000L).toInt().coerceIn(0, frameCount - 1)
         }
-        return "$frameDir/rife_${String.format("%05d", idx)}.jpg"
+        val absIdx = (startFrameIndex + relIdx).coerceAtLeast(0)
+        return "$frameDir/rife_${String.format("%05d", absIdx)}.jpg"
+    }
+
+    /**
+     * Slices this RIFE sequence to a sub-range [offsetOutputMs .. offsetOutputMs + sliceOutputDurationMs]
+     * so splitting a RIFE-interpolated clip keeps exact frame continuity without replaying from frame 0.
+     */
+    fun sliceForOutputRange(offsetOutputMs: Long, sliceOutputDurationMs: Long): RifeInterpolationData? {
+        if (frameCount <= 0 || outputDurationMs <= 0L || sliceOutputDurationMs <= 0L) return null
+        val startFrac = (offsetOutputMs.coerceAtLeast(0L).toDouble() / outputDurationMs.toDouble()).coerceIn(0.0, 1.0)
+        val endFrac = ((offsetOutputMs + sliceOutputDurationMs).coerceAtLeast(0L).toDouble() / outputDurationMs.toDouble()).coerceIn(startFrac, 1.0)
+        val relStart = (startFrac * frameCount).toInt().coerceIn(0, frameCount - 1)
+        val relEndExclusive = (endFrac * frameCount).toInt().coerceIn(relStart + 1, frameCount)
+        val newCount = (relEndExclusive - relStart).coerceAtLeast(1)
+        return copy(
+            startFrameIndex = startFrameIndex + relStart,
+            frameCount = newCount,
+            outputDurationMs = sliceOutputDurationMs.coerceAtLeast(40L)
+        )
     }
 }
 
@@ -365,7 +385,7 @@ data class MainClip(
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
-        get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
+        get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
 
     val durationMs: Long
         get() = if (kind == MediaKind.VIDEO) {
@@ -397,7 +417,7 @@ data class AudioClip(
     val waveformPeaks: List<Float> = emptyList()
 ) {
     val durationMs: Long
-        get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
+        get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
     val endMs: Long
         get() = startMs + durationMs
 }
@@ -434,7 +454,7 @@ data class OverlayItem(
     val cutout: BackgroundCutoutData? = null
 ) {
     val rawTrimDurationMs: Long
-        get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
+        get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
 
     val durationMs: Long
         get() = if (type == OverlayType.VIDEO) {
@@ -621,30 +641,130 @@ data class ProjectState(
     val pendingLayerTrackIdForAdd: String? = null
 ) {
     /**
+     * Exact output timeline duration of a video [clip] starting at [clipStartMs],
+     * factoring in both the clip's own [SpeedAutomation] and the global [projectSpeed].
+     */
+    fun effectiveDurationMs(clip: MainClip, clipStartMs: Long = 0L): Long {
+        if (clip.kind != MediaKind.VIDEO) return clip.rawTrimDurationMs
+        if (projectSpeed.isIdentity()) return clip.durationMs
+        if (projectSpeed.keyframes.isEmpty()) {
+            return clip.speedAutomation.computeOutputDurationMs(clip.rawTrimDurationMs, projectSpeed.baseSpeed)
+        }
+        return computeCompositeOutputDurationMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs)
+    }
+
+    /**
+     * Exact output timeline duration of an [OverlayItem], factoring in both clip and project speed for VIDEO overlays.
+     */
+    fun effectiveDurationMs(item: OverlayItem): Long {
+        if (item.type != OverlayType.VIDEO) return item.rawTrimDurationMs
+        if (projectSpeed.isIdentity()) return item.durationMs
+        if (projectSpeed.keyframes.isEmpty()) {
+            return item.speedAutomation.computeOutputDurationMs(item.rawTrimDurationMs, projectSpeed.baseSpeed)
+        }
+        return computeCompositeOutputDurationMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs)
+    }
+
+    fun effectiveEndMs(item: OverlayItem): Long = item.startMs + effectiveDurationMs(item)
+
+    /**
+     * Maps a timeline output offset [localOutputMs] (relative to [clipStartMs]) back to the exact
+     * source media offset (in ms, relative to clip.trimStartMs), inverting both clip speed and [projectSpeed].
+     */
+    fun mapOutputToSourceOffsetMs(
+        clipSpeed: SpeedAutomation,
+        rawSourceDurationMs: Long,
+        clipStartMs: Long,
+        localOutputMs: Long
+    ): Long {
+        val safeSrc = rawSourceDurationMs.coerceAtLeast(40L)
+        val safeOut = localOutputMs.coerceAtLeast(0L)
+        if (projectSpeed.isIdentity()) {
+            return clipSpeed.mapOutputToSourceMs(safeOut, safeSrc, 1.0f)
+        }
+        if (projectSpeed.keyframes.isEmpty()) {
+            return clipSpeed.mapOutputToSourceMs(safeOut, safeSrc, projectSpeed.baseSpeed)
+        }
+        val steps = 120
+        val stepSrc = safeSrc.toDouble() / steps.toDouble()
+        var accOut = 0.0
+        for (i in 0 until steps) {
+            val midSrc = ((i + 0.5) * stepSrc).toLong()
+            val cSpeed = clipSpeed.evaluateSpeedAtSource(midSrc)
+            val pSpeed = projectSpeed.evaluateSpeedAtSource(clipStartMs + accOut.toLong())
+            val s = (cSpeed * pSpeed).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+            val segOut = stepSrc / s.toDouble()
+            if (accOut + segOut >= safeOut) {
+                val frac = ((safeOut - accOut) / segOut).coerceIn(0.0, 1.0)
+                return Math.round((i + frac) * stepSrc).coerceIn(0L, safeSrc)
+            }
+            accOut += segOut
+        }
+        return safeSrc
+    }
+
+    fun evaluateCompositeSpeedAtOutput(
+        clipSpeed: SpeedAutomation,
+        rawSourceDurationMs: Long,
+        clipStartMs: Long,
+        localOutputMs: Long
+    ): Float {
+        val srcOffset = mapOutputToSourceOffsetMs(clipSpeed, rawSourceDurationMs, clipStartMs, localOutputMs)
+        val cSpeed = clipSpeed.evaluateSpeedAtSource(srcOffset)
+        val pSpeed = projectSpeed.evaluateSpeedAtSource(clipStartMs + localOutputMs.coerceAtLeast(0L))
+        return (cSpeed * pSpeed).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+    }
+
+    private fun computeCompositeOutputDurationMs(
+        clipSpeed: SpeedAutomation,
+        rawSourceDurationMs: Long,
+        clipStartMs: Long
+    ): Long {
+        val safeSrc = rawSourceDurationMs.coerceAtLeast(40L)
+        val steps = 120
+        val stepSrc = safeSrc.toDouble() / steps.toDouble()
+        var accOut = 0.0
+        for (i in 0 until steps) {
+            val midSrc = ((i + 0.5) * stepSrc).toLong()
+            val cSpeed = clipSpeed.evaluateSpeedAtSource(midSrc)
+            val pSpeed = projectSpeed.evaluateSpeedAtSource(clipStartMs + accOut.toLong())
+            val s = (cSpeed * pSpeed).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+            accOut += stepSrc / s.toDouble()
+        }
+        return Math.round(accOut).coerceAtLeast(40L)
+    }
+
+    /**
      * Computes the sequential start times of clips on the Main Track.
      */
     fun mainClipStartMs(clipId: String): Long {
         var cursor = 0L
         for (clip in mainClips) {
             if (clip.id == clipId) return cursor
-            cursor += clip.durationMs
+            cursor += effectiveDurationMs(clip, cursor)
         }
         return 0L
     }
 
-    fun mainTrackDurationMs(): Long = mainClips.sumOf { it.durationMs }
+    fun mainTrackDurationMs(): Long {
+        var cursor = 0L
+        for (clip in mainClips) {
+            cursor += effectiveDurationMs(clip, cursor)
+        }
+        return cursor
+    }
 
     fun totalDurationMs(): Long {
         val mainEnd = mainTrackDurationMs()
         val audioEnd = audioClips.maxOfOrNull { it.endMs } ?: 0L
-        val layerEnd = overlayTracks.flatMap { it.items }.maxOfOrNull { it.endMs } ?: 0L
+        val layerEnd = overlayTracks.flatMap { it.items }.maxOfOrNull { effectiveEndMs(it) } ?: 0L
         return maxOf(mainEnd, audioEnd, layerEnd, 0L)
     }
 
     fun activeMainClipAt(timeMs: Long): Pair<MainClip, Long>? {
         var cursor = 0L
         for (clip in mainClips) {
-            val end = cursor + clip.durationMs
+            val end = cursor + effectiveDurationMs(clip, cursor)
             if (timeMs in cursor until end || (clip == mainClips.lastOrNull() && timeMs == end && end > 0L)) {
                 return clip to cursor
             }
@@ -658,7 +778,8 @@ data class ProjectState(
         for (track in overlayTracks) {
             if (!track.isVisible) continue
             for (item in track.items) {
-                if (timeMs in item.startMs until item.endMs) {
+                val end = effectiveEndMs(item)
+                if (timeMs in item.startMs until end) {
                     result.add(track to item)
                 }
             }

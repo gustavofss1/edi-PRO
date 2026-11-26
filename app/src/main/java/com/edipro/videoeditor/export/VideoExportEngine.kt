@@ -1,0 +1,562 @@
+package com.edipro.videoeditor.export
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import androidx.annotation.OptIn
+import androidx.core.net.toUri
+import androidx.media3.common.Effect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.Presentation
+import androidx.media3.effect.TextureOverlay
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import com.edipro.videoeditor.fonts.FontCatalog
+import com.edipro.videoeditor.model.MediaKind
+import com.edipro.videoeditor.model.OverlayItem
+import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.TextAlignOption
+import com.edipro.videoeditor.model.TextStyleConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
+
+data class ExportOutput(
+    val filePath: String,
+    val galleryUriString: String?
+)
+
+/**
+ * Hardware-accelerated MP4 exporter powered by AndroidX Media3 Transformer.
+ * Composites:
+ *  - Main Track video & photo sequence (trimmed + scaled to chosen AspectRatio & Resolution)
+ *  - All Layer Tracks (Text with bundled Google Fonts, Photo overlays, Video overlays)
+ *  - Audio Track clips & MossFormer2 AI-enhanced audio replacements
+ *  - 3-level Keyframe Volume Automation (Master x Track x Clip)
+ */
+@OptIn(UnstableApi::class)
+class VideoExportEngine(private val context: Context) {
+
+    suspend fun exportProject(
+        state: ProjectState,
+        onProgress: (progress: Float, status: String) -> Unit
+    ): Result<ExportOutput> {
+        if (state.mainClips.isEmpty()) {
+            return Result.failure(IllegalStateException("Adicione pelo menos um vídeo ou foto na faixa principal."))
+        }
+
+        val (outWidth, outHeight) = state.exportResolution.dimensionsFor(state.aspectRatio)
+        val tempOutputFile = File(
+            context.cacheDir,
+            "EdiPRO_export_${System.currentTimeMillis()}.mp4"
+        )
+
+        val compositedOverlay = TimelineCompositeBitmapOverlay(
+            context = context,
+            state = state,
+            canvasWidth = outWidth,
+            canvasHeight = outHeight
+        )
+
+        return try {
+            onProgress(0.02f, "Preparando faixas e camadas...")
+
+            val sequences = mutableListOf<EditedMediaItemSequence>()
+
+            // 1. Main Track video/photo sequence
+            var mainCursorMs = 0L
+            val mainEditedItems = mutableListOf<EditedMediaItem>()
+            val enhancedAudioItems = mutableListOf<Pair<Long, EditedMediaItem>>()
+
+            for (clip in state.mainClips) {
+                val hasEnhancedAudio = !clip.enhancedAudioPath.isNullOrBlank() &&
+                    File(clip.enhancedAudioPath).exists()
+
+                val mediaItemBuilder = MediaItem.Builder()
+                    .setUri(clip.uriString.toUri())
+
+                if (clip.kind == MediaKind.VIDEO) {
+                    mediaItemBuilder.setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(clip.trimStartMs)
+                            .setEndPositionMs(clip.trimEndMs)
+                            .build()
+                    )
+                } else {
+                    mediaItemBuilder.setImageDurationMs(clip.durationMs)
+                }
+
+                val videoEffects = mutableListOf<Effect>(
+                    Presentation.createForWidthAndHeight(
+                        outWidth,
+                        outHeight,
+                        Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                    ),
+                    OverlayEffect(listOf<TextureOverlay>(compositedOverlay))
+                )
+
+                val audioProcessors = if (clip.kind == MediaKind.VIDEO && !hasEnhancedAudio) {
+                    listOf(
+                        KeyframeVolumeAudioProcessor(
+                            masterVolume = state.masterVolume,
+                            trackVolume = state.mainTrackVolume,
+                            clipVolume = clip.volumeAutomation,
+                            clipProjectStartMs = mainCursorMs
+                        )
+                    )
+                } else {
+                    emptyList()
+                }
+
+                val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
+                    .setRemoveAudio(clip.kind == MediaKind.IMAGE || hasEnhancedAudio)
+                    .setDurationUs(clip.durationMs * 1000L)
+                    .setFrameRate(30)
+                    .setEffects(Effects(audioProcessors, videoEffects))
+                    .build()
+
+                mainEditedItems.add(editedItem)
+
+                // If AI-enhanced WAV exists for this main clip, add it as a synchronized audio item
+                if (hasEnhancedAudio) {
+                    val wavUri = Uri.fromFile(File(clip.enhancedAudioPath!!))
+                    val wavMedia = MediaItem.Builder()
+                        .setUri(wavUri)
+                        .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(clip.trimStartMs)
+                                .setEndPositionMs(clip.trimEndMs)
+                                .build()
+                        )
+                        .build()
+                    val wavProcessor = KeyframeVolumeAudioProcessor(
+                        masterVolume = state.masterVolume,
+                        trackVolume = state.mainTrackVolume,
+                        clipVolume = clip.volumeAutomation,
+                        clipProjectStartMs = mainCursorMs
+                    )
+                    val wavEdited = EditedMediaItem.Builder(wavMedia)
+                        .setRemoveVideo(true)
+                        .setEffects(Effects(listOf(wavProcessor), emptyList()))
+                        .build()
+                    enhancedAudioItems.add(mainCursorMs to wavEdited)
+                }
+
+                mainCursorMs += clip.durationMs
+            }
+
+            sequences.add(EditedMediaItemSequence.Builder(mainEditedItems).build())
+
+            // 2. Synchronized AI-enhanced main clip audio tracks
+            for ((startMs, editedAudio) in enhancedAudioItems) {
+                val builder = EditedMediaItemSequence.Builder()
+                if (startMs > 0L) builder.addGap(startMs * 1000L)
+                builder.addItem(editedAudio)
+                sequences.add(builder.build())
+            }
+
+            // 3. Audio Track clips (each with Master x AudioTrack x AudioClip keyframe automation)
+            for (audioClip in state.audioClips) {
+                val useEnhanced = !audioClip.enhancedAudioPath.isNullOrBlank() &&
+                    File(audioClip.enhancedAudioPath).exists()
+                val uri = if (useEnhanced) {
+                    Uri.fromFile(File(audioClip.enhancedAudioPath!!))
+                } else {
+                    audioClip.uriString.toUri()
+                }
+                val item = MediaItem.Builder()
+                    .setUri(uri)
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(audioClip.trimStartMs)
+                            .setEndPositionMs(audioClip.trimEndMs)
+                            .build()
+                    )
+                    .build()
+                val processor = KeyframeVolumeAudioProcessor(
+                    masterVolume = state.masterVolume,
+                    trackVolume = state.audioTrackVolume,
+                    clipVolume = audioClip.volumeAutomation,
+                    clipProjectStartMs = audioClip.startMs
+                )
+                val edited = EditedMediaItem.Builder(item)
+                    .setRemoveVideo(true)
+                    .setEffects(Effects(listOf(processor), emptyList()))
+                    .build()
+                val seqBuilder = EditedMediaItemSequence.Builder()
+                if (audioClip.startMs > 0L) seqBuilder.addGap(audioClip.startMs * 1000L)
+                seqBuilder.addItem(edited)
+                sequences.add(seqBuilder.build())
+            }
+
+            // 4. Overlay Layer Video audio tracks (with Master x LayerTrack x OverlayItem keyframes)
+            for (track in state.overlayTracks) {
+                if (!track.isVisible) continue
+                for (overlay in track.items) {
+                    if (overlay.type != OverlayType.VIDEO || overlay.uriString == null) continue
+                    val useEnhanced = !overlay.enhancedAudioPath.isNullOrBlank() &&
+                        File(overlay.enhancedAudioPath).exists()
+                    val uri = if (useEnhanced) {
+                        Uri.fromFile(File(overlay.enhancedAudioPath!!))
+                    } else {
+                        overlay.uriString.toUri()
+                    }
+                    val item = MediaItem.Builder()
+                        .setUri(uri)
+                        .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(overlay.trimStartMs)
+                                .setEndPositionMs(overlay.trimEndMs)
+                                .build()
+                        )
+                        .build()
+                    val processor = KeyframeVolumeAudioProcessor(
+                        masterVolume = state.masterVolume,
+                        trackVolume = track.volumeAutomation,
+                        clipVolume = overlay.volumeAutomation,
+                        clipProjectStartMs = overlay.startMs
+                    )
+                    val edited = EditedMediaItem.Builder(item)
+                        .setRemoveVideo(true)
+                        .setEffects(Effects(listOf(processor), emptyList()))
+                        .build()
+                    val seqBuilder = EditedMediaItemSequence.Builder()
+                    if (overlay.startMs > 0L) seqBuilder.addGap(overlay.startMs * 1000L)
+                    seqBuilder.addItem(edited)
+                    sequences.add(seqBuilder.build())
+                }
+            }
+
+            val composition = Composition.Builder(sequences).build()
+
+            runTransformerOnMainThread(
+                composition = composition,
+                outputFile = tempOutputFile,
+                onProgress = onProgress
+            )
+
+            onProgress(0.96f, "Salvando vídeo na galeria...")
+            val galleryUri = saveMp4ToGallery(tempOutputFile)
+            onProgress(1.0f, "Exportação concluída!")
+
+            Result.success(
+                ExportOutput(
+                    filePath = tempOutputFile.absolutePath,
+                    galleryUriString = galleryUri?.toString()
+                )
+            )
+        } catch (e: Exception) {
+            if (tempOutputFile.exists()) tempOutputFile.delete()
+            Result.failure(e)
+        } finally {
+            compositedOverlay.releaseResources()
+        }
+    }
+
+    private suspend fun runTransformerOnMainThread(
+        composition: Composition,
+        outputFile: File,
+        onProgress: (progress: Float, status: String) -> Unit
+    ) = withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            val handler = Handler(Looper.getMainLooper())
+            val progressHolder = ProgressHolder()
+            var finished = false
+
+            val transformer = Transformer.Builder(context)
+                .setVideoMimeType(MimeTypes.VIDEO_H264)
+                .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                .addListener(object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                        finished = true
+                        handler.removeCallbacksAndMessages(null)
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun onError(
+                        composition: Composition,
+                        exportResult: ExportResult,
+                        exportException: ExportException
+                    ) {
+                        finished = true
+                        handler.removeCallbacksAndMessages(null)
+                        if (cont.isActive) {
+                            cont.resumeWith(Result.failure(exportException))
+                        }
+                    }
+                })
+                .build()
+
+            val poller = object : Runnable {
+                override fun run() {
+                    if (finished) return
+                    val state = transformer.getProgress(progressHolder)
+                    if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                        val p = (progressHolder.progress / 100f).coerceIn(0.05f, 0.95f)
+                        onProgress(p, "Renderizando vídeo (${progressHolder.progress}%)...")
+                    }
+                    handler.postDelayed(this, 180L)
+                }
+            }
+
+            cont.invokeOnCancellation {
+                finished = true
+                handler.removeCallbacksAndMessages(null)
+                transformer.cancel()
+            }
+
+            onProgress(0.05f, "Renderizando vídeo...")
+            transformer.start(composition, outputFile.absolutePath)
+            handler.postDelayed(poller, 180L)
+        }
+    }
+
+    private suspend fun saveMp4ToGallery(sourceFile: File): Uri? = withContext(Dispatchers.IO) {
+        val fileName = "EdiPRO_${System.currentTimeMillis()}.mp4"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/EdiPRO")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@withContext null
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(sourceFile).use { input -> input.copyTo(out) }
+            }
+            values.clear()
+            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } else {
+            val moviesDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                "EdiPRO"
+            ).apply { if (!exists()) mkdirs() }
+            val dest = File(moviesDir, fileName)
+            sourceFile.copyTo(dest, overwrite = true)
+            Uri.fromFile(dest)
+        }
+    }
+}
+
+/**
+ * Dynamic full-frame BitmapOverlay that composites all active Layer Track items
+ * (Text with bundled TTF fonts, Photos, and Video PIP overlays) in exact z-order
+ * for every presentation timestamp during Media3 Transformer export.
+ */
+@OptIn(UnstableApi::class)
+private class TimelineCompositeBitmapOverlay(
+    private val context: Context,
+    private val state: ProjectState,
+    private val canvasWidth: Int,
+    private val canvasHeight: Int
+) : BitmapOverlay() {
+
+    private val imageCache = mutableMapOf<String, Bitmap>()
+    private val videoRetrievers = mutableMapOf<String, MediaMetadataRetriever>()
+    private val reusableBitmap = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+    private val reusableCanvas = Canvas(reusableBitmap)
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        val timeMs = presentationTimeUs / 1000L
+        reusableBitmap.eraseColor(Color.TRANSPARENT)
+
+        val activeOverlays = state.activeOverlaysAt(timeMs)
+        if (activeOverlays.isEmpty()) return reusableBitmap
+
+        for ((_, item) in activeOverlays) {
+            drawOverlayItem(reusableCanvas, item, timeMs)
+        }
+        return reusableBitmap
+    }
+
+    private fun drawOverlayItem(canvas: Canvas, item: OverlayItem, projectTimeMs: Long) {
+        val cx = canvasWidth * (0.5f + item.offsetX * 0.5f)
+        val cy = canvasHeight * (0.5f + item.offsetY * 0.5f)
+
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate(item.rotationDeg)
+        canvas.scale(item.scale, item.scale)
+
+        val alphaInt = (item.opacity.coerceIn(0f, 1f) * 255f).roundToInt()
+
+        when (item.type) {
+            OverlayType.TEXT -> {
+                val style = item.textStyle ?: TextStyleConfig()
+                drawStyledText(canvas, style, alphaInt)
+            }
+            OverlayType.IMAGE -> {
+                val bmp = item.uriString?.let { loadImageBitmap(it) }
+                if (bmp != null) {
+                    drawFittedBitmap(canvas, bmp, alphaInt)
+                }
+            }
+            OverlayType.VIDEO -> {
+                val uriStr = item.uriString ?: return
+                val localMs = (projectTimeMs - item.startMs + item.trimStartMs).coerceAtLeast(0L)
+                val frame = extractVideoOverlayFrame(uriStr, localMs)
+                if (frame != null) {
+                    drawFittedBitmap(canvas, frame, alphaInt)
+                    frame.recycle()
+                }
+            }
+        }
+        canvas.restore()
+    }
+
+    private fun drawFittedBitmap(canvas: Canvas, bitmap: Bitmap, alphaInt: Int) {
+        val targetMaxW = canvasWidth * 0.45f
+        val targetMaxH = canvasHeight * 0.45f
+        val ratio = minOf(targetMaxW / bitmap.width.coerceAtLeast(1), targetMaxH / bitmap.height.coerceAtLeast(1))
+        val drawW = bitmap.width * ratio
+        val drawH = bitmap.height * ratio
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = alphaInt
+        }
+        val dest = RectF(-drawW / 2f, -drawH / 2f, drawW / 2f, drawH / 2f)
+        canvas.drawBitmap(bitmap, null, dest, paint)
+    }
+
+    private fun drawStyledText(canvas: Canvas, style: TextStyleConfig, alphaInt: Int) {
+        val baseTypeface = FontCatalog.getTypeface(context, style.fontId)
+        val tfStyle = when {
+            style.isBold && style.isItalic -> Typeface.BOLD_ITALIC
+            style.isBold -> Typeface.BOLD
+            style.isItalic -> Typeface.ITALIC
+            else -> Typeface.NORMAL
+        }
+        val typeface = Typeface.create(baseTypeface, tfStyle)
+        val scaleFactor = canvasWidth / 360f
+        val textSizePx = style.fontSizeSp * scaleFactor
+
+        val fillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.typeface = typeface
+            this.textSize = textSizePx
+            this.color = style.textColorArgb.toInt()
+            this.alpha = ((Color.alpha(style.textColorArgb.toInt()) * alphaInt) / 255)
+            this.letterSpacing = style.letterSpacingSp * 0.04f
+            if (style.shadowEnabled) {
+                setShadowLayer(4f * scaleFactor, 2f * scaleFactor, 2f * scaleFactor, Color.argb(180, 0, 0, 0))
+            }
+        }
+
+        val maxLayoutW = (canvasWidth * 0.85f).roundToInt().coerceAtLeast(100)
+        val layoutAlign = when (style.alignment) {
+            TextAlignOption.LEFT -> Layout.Alignment.ALIGN_NORMAL
+            TextAlignOption.CENTER -> Layout.Alignment.ALIGN_CENTER
+            TextAlignOption.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+        }
+
+        val fillLayout = StaticLayout.Builder
+            .obtain(style.text, 0, style.text.length, fillPaint, maxLayoutW)
+            .setAlignment(layoutAlign)
+            .setIncludePad(true)
+            .build()
+
+        var maxLineW = 0f
+        for (i in 0 until fillLayout.lineCount) {
+            maxLineW = maxOf(maxLineW, fillLayout.getLineWidth(i))
+        }
+        val boxW = (maxLineW + 32f * scaleFactor).coerceAtMost(maxLayoutW.toFloat())
+        val boxH = fillLayout.height + 18f * scaleFactor
+
+        // Optional background pill
+        val bgAlpha = Color.alpha(style.backgroundColorArgb.toInt())
+        if (bgAlpha > 0) {
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.backgroundColorArgb.toInt()
+                alpha = (bgAlpha * alphaInt) / 255
+            }
+            val rect = RectF(-boxW / 2f, -boxH / 2f, boxW / 2f, boxH / 2f)
+            canvas.drawRoundRect(rect, 12f * scaleFactor, 12f * scaleFactor, bgPaint)
+        }
+
+        canvas.save()
+        canvas.translate(-maxLayoutW / 2f, -fillLayout.height / 2f)
+
+        // Optional stroke pass
+        if (style.strokeWidthDp > 0.1f && Color.alpha(style.strokeColorArgb.toInt()) > 0) {
+            val strokePaint = TextPaint(fillPaint).apply {
+                this.style = Paint.Style.STROKE
+                this.strokeWidth = style.strokeWidthDp * scaleFactor * 1.4f
+                this.strokeJoin = Paint.Join.ROUND
+                this.color = style.strokeColorArgb.toInt()
+                this.alpha = ((Color.alpha(style.strokeColorArgb.toInt()) * alphaInt) / 255)
+                clearShadowLayer()
+            }
+            val strokeLayout = StaticLayout.Builder
+                .obtain(style.text, 0, style.text.length, strokePaint, maxLayoutW)
+                .setAlignment(layoutAlign)
+                .setIncludePad(true)
+                .build()
+            strokeLayout.draw(canvas)
+        }
+
+        fillLayout.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun loadImageBitmap(uriString: String): Bitmap? {
+        return imageCache.getOrPut(uriString) {
+            runCatching {
+                context.contentResolver.openInputStream(uriString.toUri())?.use { input ->
+                    BitmapFactory.decodeStream(input)
+                }
+            }.getOrNull() ?: return null
+        }
+    }
+
+    private fun extractVideoOverlayFrame(uriString: String, localTimeMs: Long): Bitmap? {
+        val retriever = videoRetrievers.getOrPut(uriString) {
+            MediaMetadataRetriever().apply {
+                runCatching { setDataSource(context, uriString.toUri()) }
+            }
+        }
+        return runCatching {
+            retriever.getFrameAtTime(localTimeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }.getOrNull()
+    }
+
+    fun releaseResources() {
+        imageCache.values.forEach { runCatching { it.recycle() } }
+        imageCache.clear()
+        videoRetrievers.values.forEach { runCatching { it.release() } }
+        videoRetrievers.clear()
+        runCatching { reusableBitmap.recycle() }
+    }
+}

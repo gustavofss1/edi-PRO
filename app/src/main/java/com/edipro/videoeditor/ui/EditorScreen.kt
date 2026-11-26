@@ -1,0 +1,505 @@
+package com.edipro.videoeditor.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Redo
+import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.edipro.videoeditor.model.ActiveToolTab
+import com.edipro.videoeditor.model.AspectRatioPreset
+import com.edipro.videoeditor.model.ExportResolution
+import com.edipro.videoeditor.model.SelectionTarget
+import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
+import com.edipro.videoeditor.ui.components.BottomEditorToolbar
+import com.edipro.videoeditor.ui.components.ExportProgressDialog
+import com.edipro.videoeditor.ui.components.LayerAddItemDialog
+import com.edipro.videoeditor.ui.components.LayerToolPanel
+import com.edipro.videoeditor.ui.components.MultiTrackTimeline
+import com.edipro.videoeditor.ui.components.PreviewViewport
+import com.edipro.videoeditor.ui.components.TextToolPanel
+import com.edipro.videoeditor.ui.components.TrimToolPanel
+import com.edipro.videoeditor.ui.components.VolumeKeyframePanel
+import com.edipro.videoeditor.ui.theme.EdiColors
+import com.edipro.videoeditor.viewmodel.EditorViewModel
+import java.io.File
+
+@Composable
+fun EditorScreen(viewModel: EditorViewModel) {
+    val context = LocalContext.current
+    val state by viewModel.projectState.collectAsState()
+    val aiState by viewModel.aiState.collectAsState()
+    val exportState by viewModel.exportState.collectAsState()
+    val canUndo by viewModel.canUndo.collectAsState()
+    val canRedo by viewModel.canRedo.collectAsState()
+    val toastMsg by viewModel.toastMessage.collectAsState()
+
+    var isFullscreenPreview by remember { mutableStateOf(false) }
+    var targetLayerIdForPicker by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(toastMsg) {
+        toastMsg?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            viewModel.consumeToast()
+        }
+    }
+
+    fun takeReadPerm(uri: Uri) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+    }
+
+    // 1. Main track picker (Video or Photo)
+    val mainMediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            takeReadPerm(uri)
+            viewModel.addMainMedia(uri)
+        }
+    }
+
+    // 2. Audio track picker
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            takeReadPerm(uri)
+            viewModel.addAudioMedia(uri)
+        }
+    }
+
+    // 3. Layer Video picker
+    val layerVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val layerId = targetLayerIdForPicker
+        if (uri != null && layerId != null) {
+            takeReadPerm(uri)
+            viewModel.addOverlayMediaToLayer(layerId, uri, preferVideo = true)
+        }
+    }
+
+    // 4. Layer Photo picker
+    val layerPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val layerId = targetLayerIdForPicker
+        if (uri != null && layerId != null) {
+            takeReadPerm(uri)
+            viewModel.addOverlayMediaToLayer(layerId, uri, preferVideo = false)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(EdiColors.BgCanvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        // 1. TOP BAR (CapCut Style: Brand + Aspect + Resolution + Cyan Exportar)
+        TopStudioBar(
+            aspectRatio = state.aspectRatio,
+            resolution = state.exportResolution,
+            onAspectChange = viewModel::setAspectRatio,
+            onResolutionChange = viewModel::setExportResolution,
+            onExportClick = viewModel::startExport
+        )
+
+        // 2. CENTER VIDEO/PHOTO PREVIEW WITH LIVE INTERACTIVE OVERLAYS
+        PreviewViewport(
+            state = state,
+            exoPlayer = viewModel.playbackController.mainVideoPlayer,
+            onAddMainMediaClick = { mainMediaPicker.launch(arrayOf("video/*", "image/*")) },
+            onSelectOverlay = { trackId, itemId ->
+                viewModel.selectTarget(SelectionTarget.OverlayItemTarget(trackId, itemId))
+            },
+            onTransformOverlay = { trackId, itemId, dx, dy, zoom, rot ->
+                viewModel.updateOverlayTransform(trackId, itemId, dx, dy, zoom, rot)
+            },
+            onClearSelection = { viewModel.selectTarget(SelectionTarget.None) },
+            modifier = Modifier.weight(if (isFullscreenPreview) 1f else if (state.activeTool != ActiveToolTab.NONE) 0.42f else 0.50f)
+        )
+
+        // 3. TRANSPORT BAR (Fullscreen | Play/Pause | Undo / Redo)
+        TransportControlsBar(
+            isPlaying = state.isPlaying,
+            isFullscreen = isFullscreenPreview,
+            canUndo = canUndo,
+            canRedo = canRedo,
+            onToggleFullscreen = { isFullscreenPreview = !isFullscreenPreview },
+            onTogglePlayPause = viewModel::togglePlayPause,
+            onUndo = viewModel::undo,
+            onRedo = viewModel::redo
+        )
+
+        if (!isFullscreenPreview) {
+            // 4. MULTI-TRACK TIMELINE (Main Track top, Audio Track, Dynamic Layer Rows with "+" on each)
+            MultiTrackTimeline(
+                state = state,
+                onSeekTo = viewModel::seekTo,
+                onZoomChange = viewModel::setZoom,
+                onSelectTarget = viewModel::selectTarget,
+                onAddMainMediaClick = { mainMediaPicker.launch(arrayOf("video/*", "image/*")) },
+                onAddAudioClick = { audioPicker.launch(arrayOf("audio/*")) },
+                onAddToLayerClick = { trackId -> viewModel.openAddMenuForLayer(trackId) },
+                onToggleLayerVisibility = viewModel::toggleLayerVisibility,
+                onShiftItemStart = { target, newStart ->
+                    viewModel.selectTarget(target)
+                    viewModel.shiftSelectedStartTime(newStart)
+                },
+                modifier = Modifier.weight(if (state.activeTool != ActiveToolTab.NONE) 0.34f else 0.50f)
+            )
+
+            // 5. CONTEXTUAL TOOL PANEL
+            when (state.activeTool) {
+                ActiveToolTab.TRIM -> TrimToolPanel(
+                    state = state,
+                    onSplit = viewModel::splitSelectedAtPlayhead,
+                    onDuplicate = viewModel::duplicateSelected,
+                    onDelete = viewModel::deleteSelected,
+                    onTrimBounds = viewModel::trimSelectedBounds,
+                    onShiftStart = viewModel::shiftSelectedStartTime,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.TEXT -> TextToolPanel(
+                    state = state,
+                    onAddText = { viewModel.addTextOverlay() },
+                    onUpdateTextStyle = viewModel::updateSelectedTextStyle,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.LAYER -> LayerToolPanel(
+                    state = state,
+                    onCreateNewLayer = viewModel::createNewLayerTrack,
+                    onAddToLayer = viewModel::openAddMenuForLayer,
+                    onToggleVisibility = viewModel::toggleLayerVisibility,
+                    onMoveLayer = viewModel::moveLayerTrack,
+                    onDeleteLayer = viewModel::deleteLayerTrack,
+                    onUpdateSelectedOpacity = viewModel::updateSelectedOverlayOpacity,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.VOLUME -> {
+                    val volCtx = viewModel.resolveActiveVolumeContext(state)
+                    VolumeKeyframePanel(
+                        volumeContext = volCtx,
+                        playheadProjectMs = state.playheadMs,
+                        onSelectScope = viewModel::setVolumeScope,
+                        onVolumeGainChange = viewModel::setActiveVolumeGain,
+                        onAddOrUpdateKeyframe = viewModel::addOrUpdateVolumeKeyframeAtPlayhead,
+                        onRemoveKeyframe = viewModel::removeVolumeKeyframeAtPlayhead,
+                        onClearKeyframes = viewModel::clearVolumeKeyframes,
+                        onToggleMute = viewModel::toggleMuteActiveVolume,
+                        onPrevKeyframe = viewModel::jumpToPreviousVolumeKeyframe,
+                        onNextKeyframe = viewModel::jumpToNextVolumeKeyframe,
+                        onSeekLocalTime = { localMs ->
+                            val baseOffset = state.playheadMs - volCtx.localTimeMs
+                            viewModel.seekTo((baseOffset + localMs).coerceAtLeast(0L))
+                        },
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.AI_VOICE -> {
+                    val (targetName, alreadyEnhanced) = viewModel.resolveAiTargetLabel(state)
+                    AiVoiceToolPanel(
+                        aiState = aiState,
+                        targetClipName = targetName,
+                        targetAlreadyEnhanced = alreadyEnhanced,
+                        onDownloadModel = viewModel::downloadHuggingFaceModel,
+                        onRunEnhancement = viewModel::runAiVoiceEnhancementOnSelected,
+                        onMixAmountChange = viewModel::setAiMixAmount,
+                        onSpeechBoostChange = viewModel::setAiSpeechBoost,
+                        onPreviewOriginal = { viewModel.previewAiBeforeAfter(useEnhanced = false) },
+                        onPreviewEnhanced = { viewModel.previewAiBeforeAfter(useEnhanced = true) },
+                        onStopPreview = viewModel::stopAiPreview,
+                        onRestoreOriginal = viewModel::removeAiEnhancementFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                else -> Unit
+            }
+
+            // 6. FIXED BOTTOM TOOLBAR
+            BottomEditorToolbar(
+                activeTool = state.activeTool,
+                onToolSelected = viewModel::selectTool,
+                onAudioQuickAdd = { audioPicker.launch(arrayOf("audio/*")) }
+            )
+        }
+    }
+
+    // Per-Layer "+" Dialog: Add Video, Photo, or Text to THAT specific layer row
+    val pendingLayerId = state.pendingLayerTrackIdForAdd
+    if (pendingLayerId != null) {
+        val layerName = state.overlayTracks.firstOrNull { it.id == pendingLayerId }?.name ?: "Camada"
+        LayerAddItemDialog(
+            layerName = layerName,
+            onAddVideo = {
+                targetLayerIdForPicker = pendingLayerId
+                viewModel.dismissAddMenuForLayer()
+                layerVideoPicker.launch(arrayOf("video/*"))
+            },
+            onAddPhoto = {
+                targetLayerIdForPicker = pendingLayerId
+                viewModel.dismissAddMenuForLayer()
+                layerPhotoPicker.launch(arrayOf("image/*"))
+            },
+            onAddText = {
+                viewModel.addTextOverlay(trackId = pendingLayerId)
+            },
+            onDismiss = viewModel::dismissAddMenuForLayer
+        )
+    }
+
+    // Export Progress & Share Dialog
+    ExportProgressDialog(
+        exportState = exportState,
+        onShareFile = { path ->
+            runCatching {
+                val file = File(path)
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "video/mp4"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, "Compartilhar vídeo EdiPRO"))
+            }
+        },
+        onDismiss = viewModel::dismissExportDialog
+    )
+}
+
+@Composable
+private fun TopStudioBar(
+    aspectRatio: AspectRatioPreset,
+    resolution: ExportResolution,
+    onAspectChange: (AspectRatioPreset) -> Unit,
+    onResolutionChange: (ExportResolution) -> Unit,
+    onExportClick: () -> Unit
+) {
+    var aspectMenuOpen by remember { mutableStateOf(false) }
+    var resMenuOpen by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .background(EdiColors.BgCanvas)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Brand & Aspect selector
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Edi",
+                color = EdiColors.TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = "PRO",
+                color = EdiColors.AccentCyan,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Spacer(Modifier.width(10.dp))
+            Box {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(EdiColors.BgPanel)
+                        .border(0.6.dp, EdiColors.BorderSubtle, RoundedCornerShape(7.dp))
+                        .clickable { aspectMenuOpen = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(aspectRatio.label, color = EdiColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = EdiColors.TextSecondary, modifier = Modifier.size(16.dp))
+                }
+                DropdownMenu(
+                    expanded = aspectMenuOpen,
+                    onDismissRequest = { aspectMenuOpen = false },
+                    modifier = Modifier.background(EdiColors.BgPanel)
+                ) {
+                    AspectRatioPreset.entries.forEach { preset ->
+                        DropdownMenuItem(
+                            text = { Text("Proporção ${preset.label}", color = EdiColors.TextPrimary) },
+                            onClick = {
+                                onAspectChange(preset)
+                                aspectMenuOpen = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Resolution Selector + Cyan Export Button (CapCut style!)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(EdiColors.BgPanel)
+                        .border(0.6.dp, EdiColors.BorderSubtle, RoundedCornerShape(8.dp))
+                        .clickable { resMenuOpen = true }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(resolution.label, color = EdiColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = EdiColors.TextSecondary, modifier = Modifier.size(16.dp))
+                }
+                DropdownMenu(
+                    expanded = resMenuOpen,
+                    onDismissRequest = { resMenuOpen = false },
+                    modifier = Modifier.background(EdiColors.BgPanel)
+                ) {
+                    ExportResolution.entries.forEach { res ->
+                        DropdownMenuItem(
+                            text = { Text(res.label, color = EdiColors.TextPrimary) },
+                            onClick = {
+                                onResolutionChange(res)
+                                resMenuOpen = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(EdiColors.AccentCyan)
+                    .clickable(onClick = onExportClick)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Exportar",
+                    color = Color.Black,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransportControlsBar(
+    isPlaying: Boolean,
+    isFullscreen: Boolean,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .background(EdiColors.BgCanvas)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+            Icon(
+                imageVector = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                contentDescription = "Tela cheia",
+                tint = EdiColors.TextPrimary,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+
+        IconButton(onClick = onTogglePlayPause, modifier = Modifier.size(38.dp)) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
+                tint = Color.White,
+                modifier = Modifier.size(28.dp)
+            )
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Undo,
+                    contentDescription = "Desfazer",
+                    tint = if (canUndo) EdiColors.TextPrimary else EdiColors.TextMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Redo,
+                    contentDescription = "Refazer",
+                    tint = if (canRedo) EdiColors.TextPrimary else EdiColors.TextMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}

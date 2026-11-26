@@ -1,0 +1,739 @@
+package com.edipro.videoeditor.data
+
+import android.content.Context
+import com.edipro.videoeditor.model.AspectRatioPreset
+import com.edipro.videoeditor.model.AudioClip
+import com.edipro.videoeditor.model.BackgroundCutoutData
+import com.edipro.videoeditor.model.BgRemovalModelVariant
+import com.edipro.videoeditor.model.CutoutBackgroundMode
+import com.edipro.videoeditor.model.ExportResolution
+import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MediaKind
+import com.edipro.videoeditor.model.OverlayItem
+import com.edipro.videoeditor.model.OverlayTrack
+import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.RifeInterpolationData
+import com.edipro.videoeditor.model.RifeModelVariant
+import com.edipro.videoeditor.model.SavedProjectSummary
+import com.edipro.videoeditor.model.ScNetModelVariant
+import com.edipro.videoeditor.model.SelectionTarget
+import com.edipro.videoeditor.model.SeparatedStem
+import com.edipro.videoeditor.model.SpeedAutomation
+import com.edipro.videoeditor.model.SpeedKeyframe
+import com.edipro.videoeditor.model.StemKind
+import com.edipro.videoeditor.model.StemSeparationData
+import com.edipro.videoeditor.model.TextAlignOption
+import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VoiceEffectType
+import com.edipro.videoeditor.model.VolumeAutomation
+import com.edipro.videoeditor.model.VolumeKeyframe
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/**
+ * Pure JSON serializer/deserializer for full [ProjectState] snapshots (clips, tracks, text styles,
+ * volume/speed keyframes, voice FX, SCNet 4-stem data, AI cutouts, and RIFE interpolation cache).
+ */
+object ProjectSerializer {
+
+    fun toJsonString(state: ProjectState): String {
+        val root = JSONObject()
+        root.put("version", 1)
+        root.put("projectId", state.projectId)
+        root.put("projectName", state.projectName)
+        root.put("createdAtMs", state.createdAtMs)
+        root.put("updatedAtMs", state.updatedAtMs)
+        root.put("aspectRatio", state.aspectRatio.name)
+        root.put("exportResolution", state.exportResolution.name)
+        root.put("playheadMs", state.playheadMs)
+        root.put("zoomPxPerSec", state.zoomPxPerSec.toDouble())
+
+        root.put("masterVolume", encodeVolume(state.masterVolume))
+        root.put("mainTrackVolume", encodeVolume(state.mainTrackVolume))
+        root.put("audioTrackVolume", encodeVolume(state.audioTrackVolume))
+        root.put("projectSpeed", encodeSpeed(state.projectSpeed))
+
+        root.put("mainClips", JSONArray().apply {
+            state.mainClips.forEach { put(encodeMainClip(it)) }
+        })
+        root.put("audioClips", JSONArray().apply {
+            state.audioClips.forEach { put(encodeAudioClip(it)) }
+        })
+        root.put("overlayTracks", JSONArray().apply {
+            state.overlayTracks.forEach { put(encodeOverlayTrack(it)) }
+        })
+        return root.toString(2)
+    }
+
+    fun fromJsonString(json: String): ProjectState {
+        val root = JSONObject(json)
+        val projectId = root.optString("projectId").ifBlank { UUID.randomUUID().toString() }
+        val projectName = root.optString("projectName", "Projeto").ifBlank { "Projeto" }
+        val now = System.currentTimeMillis()
+        val createdAtMs = root.optLong("createdAtMs", now)
+        val updatedAtMs = root.optLong("updatedAtMs", now)
+        val aspectRatio = enumOrDefault(root.optString("aspectRatio"), AspectRatioPreset.PORTRAIT_9_16)
+        val exportResolution = enumOrDefault(root.optString("exportResolution"), ExportResolution.FHD_1080)
+        val playheadMs = root.optLong("playheadMs", 0L).coerceAtLeast(0L)
+        val zoomPxPerSec = root.optDouble("zoomPxPerSec", 68.0).toFloat().coerceIn(28f, 180f)
+
+        val mainClips = mutableListOf<MainClip>()
+        val mainArr = root.optJSONArray("mainClips")
+        if (mainArr != null) {
+            for (i in 0 until mainArr.length()) {
+                mainClips.add(decodeMainClip(mainArr.getJSONObject(i)))
+            }
+        }
+
+        val audioClips = mutableListOf<AudioClip>()
+        val audioArr = root.optJSONArray("audioClips")
+        if (audioArr != null) {
+            for (i in 0 until audioArr.length()) {
+                audioClips.add(decodeAudioClip(audioArr.getJSONObject(i)))
+            }
+        }
+
+        val overlayTracks = mutableListOf<OverlayTrack>()
+        val tracksArr = root.optJSONArray("overlayTracks")
+        if (tracksArr != null) {
+            for (i in 0 until tracksArr.length()) {
+                overlayTracks.add(decodeOverlayTrack(tracksArr.getJSONObject(i)))
+            }
+        }
+        if (overlayTracks.isEmpty()) {
+            overlayTracks.add(OverlayTrack(id = "layer-default-1", name = "Camada 1"))
+        }
+
+        return ProjectState(
+            projectId = projectId,
+            projectName = projectName,
+            createdAtMs = createdAtMs,
+            updatedAtMs = updatedAtMs,
+            aspectRatio = aspectRatio,
+            exportResolution = exportResolution,
+            mainClips = mainClips,
+            audioClips = audioClips,
+            overlayTracks = overlayTracks,
+            masterVolume = root.optJSONObject("masterVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
+            mainTrackVolume = root.optJSONObject("mainTrackVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
+            audioTrackVolume = root.optJSONObject("audioTrackVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
+            projectSpeed = root.optJSONObject("projectSpeed")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            playheadMs = playheadMs,
+            isPlaying = false,
+            zoomPxPerSec = zoomPxPerSec,
+            selection = SelectionTarget.None
+        )
+    }
+
+    fun summarize(state: ProjectState): SavedProjectSummary {
+        val cover = state.mainClips.firstOrNull()?.let { c ->
+            c.thumbnailPaths.firstOrNull { it.isNotBlank() } ?: c.uriString
+        } ?: state.overlayTracks
+            .flatMap { it.items }
+            .firstOrNull { it.type != OverlayType.TEXT && !it.uriString.isNullOrBlank() }
+            ?.uriString
+
+        val totalClips = state.mainClips.size +
+            state.audioClips.size +
+            state.overlayTracks.sumOf { it.items.size }
+
+        return SavedProjectSummary(
+            projectId = state.projectId,
+            projectName = state.projectName,
+            aspectRatio = state.aspectRatio,
+            exportResolution = state.exportResolution,
+            durationMs = state.totalDurationMs(),
+            clipCount = totalClips,
+            layerCount = state.overlayTracks.size,
+            coverThumbPath = cover,
+            createdAtMs = state.createdAtMs,
+            updatedAtMs = state.updatedAtMs
+        )
+    }
+
+    private fun encodeVolume(vol: VolumeAutomation): JSONObject = JSONObject().apply {
+        put("baseGain", vol.baseGain.toDouble())
+        put("isMuted", vol.isMuted)
+        put("keyframes", JSONArray().apply {
+            vol.keyframes.forEach { kf ->
+                put(JSONObject().apply {
+                    put("timeMs", kf.timeMs)
+                    put("gain", kf.gain.toDouble())
+                })
+            }
+        })
+    }
+
+    private fun decodeVolume(obj: JSONObject): VolumeAutomation {
+        val kfs = mutableListOf<VolumeKeyframe>()
+        val arr = obj.optJSONArray("keyframes")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val k = arr.getJSONObject(i)
+                kfs.add(VolumeKeyframe(k.optLong("timeMs", 0L), k.optDouble("gain", 1.0).toFloat()))
+            }
+        }
+        return VolumeAutomation(
+            baseGain = obj.optDouble("baseGain", 1.0).toFloat(),
+            isMuted = obj.optBoolean("isMuted", false),
+            keyframes = kfs.sortedBy { it.timeMs }
+        )
+    }
+
+    private fun encodeSpeed(speed: SpeedAutomation): JSONObject = JSONObject().apply {
+        put("baseSpeed", speed.baseSpeed.toDouble())
+        put("keyframes", JSONArray().apply {
+            speed.keyframes.forEach { kf ->
+                put(JSONObject().apply {
+                    put("sourceTimeMs", kf.sourceTimeMs)
+                    put("speed", kf.speed.toDouble())
+                })
+            }
+        })
+    }
+
+    private fun decodeSpeed(obj: JSONObject): SpeedAutomation {
+        val kfs = mutableListOf<SpeedKeyframe>()
+        val arr = obj.optJSONArray("keyframes")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val k = arr.getJSONObject(i)
+                kfs.add(SpeedKeyframe(k.optLong("sourceTimeMs", 0L), k.optDouble("speed", 1.0).toFloat()))
+            }
+        }
+        return SpeedAutomation(
+            baseSpeed = obj.optDouble("baseSpeed", 1.0).toFloat(),
+            keyframes = kfs.sortedBy { it.sourceTimeMs }
+        )
+    }
+
+    private fun encodeTextStyle(style: TextStyleConfig): JSONObject = JSONObject().apply {
+        put("text", style.text)
+        put("fontId", style.fontId)
+        put("textColorArgb", style.textColorArgb)
+        put("strokeColorArgb", style.strokeColorArgb)
+        put("strokeWidthDp", style.strokeWidthDp.toDouble())
+        put("backgroundColorArgb", style.backgroundColorArgb)
+        put("fontSizeSp", style.fontSizeSp.toDouble())
+        put("alignment", style.alignment.name)
+        put("letterSpacingSp", style.letterSpacingSp.toDouble())
+        put("isBold", style.isBold)
+        put("isItalic", style.isItalic)
+        put("shadowEnabled", style.shadowEnabled)
+    }
+
+    private fun decodeTextStyle(obj: JSONObject): TextStyleConfig = TextStyleConfig(
+        text = obj.optString("text", "Seu texto aqui"),
+        fontId = obj.optString("fontId", "montserrat"),
+        textColorArgb = obj.optLong("textColorArgb", 0xFFFFFFFFL),
+        strokeColorArgb = obj.optLong("strokeColorArgb", 0xFF000000L),
+        strokeWidthDp = obj.optDouble("strokeWidthDp", 2.5).toFloat(),
+        backgroundColorArgb = obj.optLong("backgroundColorArgb", 0x00000000L),
+        fontSizeSp = obj.optDouble("fontSizeSp", 28.0).toFloat(),
+        alignment = enumOrDefault(obj.optString("alignment"), TextAlignOption.CENTER),
+        letterSpacingSp = obj.optDouble("letterSpacingSp", 0.5).toFloat(),
+        isBold = obj.optBoolean("isBold", false),
+        isItalic = obj.optBoolean("isItalic", false),
+        shadowEnabled = obj.optBoolean("shadowEnabled", true)
+    )
+
+    private fun encodeStem(stem: SeparatedStem): JSONObject = JSONObject().apply {
+        put("kind", stem.kind.name)
+        put("wavPath", stem.wavPath)
+        put("volumeAutomation", encodeVolume(stem.volumeAutomation))
+        put("isSolo", stem.isSolo)
+    }
+
+    private fun decodeStem(obj: JSONObject, fallbackKind: StemKind): SeparatedStem = SeparatedStem(
+        kind = enumOrDefault(obj.optString("kind"), fallbackKind),
+        wavPath = obj.optString("wavPath", ""),
+        volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
+        isSolo = obj.optBoolean("isSolo", false)
+    )
+
+    private fun encodeStems(stems: StemSeparationData): JSONObject = JSONObject().apply {
+        put("modelVariant", stems.modelVariant.name)
+        put("keepOriginalAudio", stems.keepOriginalAudio)
+        put("vocals", encodeStem(stems.vocals))
+        put("drums", encodeStem(stems.drums))
+        put("bass", encodeStem(stems.bass))
+        put("other", encodeStem(stems.other))
+    }
+
+    private fun decodeStems(obj: JSONObject): StemSeparationData = StemSeparationData(
+        modelVariant = enumOrDefault(obj.optString("modelVariant"), ScNetModelVariant.SCNET_MOBILE_2_75S),
+        keepOriginalAudio = obj.optBoolean("keepOriginalAudio", false),
+        vocals = decodeStem(obj.getJSONObject("vocals"), StemKind.VOCALS),
+        drums = decodeStem(obj.getJSONObject("drums"), StemKind.DRUMS),
+        bass = decodeStem(obj.getJSONObject("bass"), StemKind.BASS),
+        other = decodeStem(obj.getJSONObject("other"), StemKind.OTHER)
+    )
+
+    private fun encodeCutout(cutout: BackgroundCutoutData): JSONObject = JSONObject().apply {
+        put("modelVariant", cutout.modelVariant.name)
+        put("isVideoSequence", cutout.isVideoSequence)
+        cutout.cutoutImagePath?.let { put("cutoutImagePath", it) }
+        cutout.blurredImagePath?.let { put("blurredImagePath", it) }
+        cutout.frameDir?.let { put("frameDir", it) }
+        put("frameFps", cutout.frameFps)
+        put("frameCount", cutout.frameCount)
+        put("sourceTrimStartMs", cutout.sourceTrimStartMs)
+        put("bgMode", cutout.bgMode.name)
+        put("bgColorArgb", cutout.bgColorArgb)
+        cutout.bgImageUriString?.let { put("bgImageUriString", it) }
+        put("edgeSoftness", cutout.edgeSoftness.toDouble())
+    }
+
+    private fun decodeCutout(obj: JSONObject): BackgroundCutoutData = BackgroundCutoutData(
+        modelVariant = enumOrDefault(obj.optString("modelVariant"), BgRemovalModelVariant.RMBG_1_4),
+        isVideoSequence = obj.optBoolean("isVideoSequence", false),
+        cutoutImagePath = obj.optStringOrNull("cutoutImagePath"),
+        blurredImagePath = obj.optStringOrNull("blurredImagePath"),
+        frameDir = obj.optStringOrNull("frameDir"),
+        frameFps = obj.optInt("frameFps", 12),
+        frameCount = obj.optInt("frameCount", 0),
+        sourceTrimStartMs = obj.optLong("sourceTrimStartMs", 0L),
+        bgMode = enumOrDefault(obj.optString("bgMode"), CutoutBackgroundMode.TRANSPARENT),
+        bgColorArgb = obj.optLong("bgColorArgb", 0xFF00D148L),
+        bgImageUriString = obj.optStringOrNull("bgImageUriString"),
+        edgeSoftness = obj.optDouble("edgeSoftness", 0.25).toFloat()
+    )
+
+    private fun encodeRife(rife: RifeInterpolationData): JSONObject = JSONObject().apply {
+        put("modelVariant", rife.modelVariant.name)
+        put("frameDir", rife.frameDir)
+        put("outputFps", rife.outputFps)
+        put("frameCount", rife.frameCount)
+        put("outputDurationMs", rife.outputDurationMs)
+    }
+
+    private fun decodeRife(obj: JSONObject): RifeInterpolationData = RifeInterpolationData(
+        modelVariant = enumOrDefault(obj.optString("modelVariant"), RifeModelVariant.RIFE_V417_LITE),
+        frameDir = obj.optString("frameDir", ""),
+        outputFps = obj.optInt("outputFps", 30),
+        frameCount = obj.optInt("frameCount", 0),
+        outputDurationMs = obj.optLong("outputDurationMs", 0L)
+    )
+
+    private fun encodeMainClip(c: MainClip): JSONObject = JSONObject().apply {
+        put("id", c.id)
+        put("uriString", c.uriString)
+        put("displayName", c.displayName)
+        put("kind", c.kind.name)
+        put("sourceDurationMs", c.sourceDurationMs)
+        put("trimStartMs", c.trimStartMs)
+        put("trimEndMs", c.trimEndMs)
+        put("volumeAutomation", encodeVolume(c.volumeAutomation))
+        put("speedAutomation", encodeSpeed(c.speedAutomation))
+        c.rifeFrames?.let { put("rifeFrames", encodeRife(it)) }
+        c.enhancedAudioPath?.let { put("enhancedAudioPath", it) }
+        put("aiMixAmount", c.aiMixAmount.toDouble())
+        put("aiSpeechBoost", c.aiSpeechBoost)
+        put("voiceEffect", c.voiceEffect.name)
+        put("voiceEffectIntensity", c.voiceEffectIntensity.toDouble())
+        c.voiceEffectAudioPath?.let { put("voiceEffectAudioPath", it) }
+        c.stems?.let { put("stems", encodeStems(it)) }
+        c.cutout?.let { put("cutout", encodeCutout(it)) }
+        put("thumbnailPaths", JSONArray(c.thumbnailPaths))
+    }
+
+    private fun decodeMainClip(obj: JSONObject): MainClip {
+        val thumbs = mutableListOf<String>()
+        val tArr = obj.optJSONArray("thumbnailPaths")
+        if (tArr != null) {
+            for (i in 0 until tArr.length()) {
+                val p = tArr.optString(i)
+                if (p.isNotBlank()) thumbs.add(p)
+            }
+        }
+        val sourceDur = obj.optLong("sourceDurationMs", 4000L)
+        return MainClip(
+            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+            uriString = obj.optString("uriString", ""),
+            displayName = obj.optString("displayName", "Clipe"),
+            kind = enumOrDefault(obj.optString("kind"), MediaKind.VIDEO),
+            sourceDurationMs = sourceDur,
+            trimStartMs = obj.optLong("trimStartMs", 0L),
+            trimEndMs = obj.optLong("trimEndMs", sourceDur),
+            volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
+            speedAutomation = obj.optJSONObject("speedAutomation")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            rifeFrames = obj.optJSONObject("rifeFrames")?.let(::decodeRife),
+            enhancedAudioPath = obj.optStringOrNull("enhancedAudioPath"),
+            aiMixAmount = obj.optDouble("aiMixAmount", 1.0).toFloat(),
+            aiSpeechBoost = obj.optBoolean("aiSpeechBoost", true),
+            voiceEffect = enumOrDefault(obj.optString("voiceEffect"), VoiceEffectType.NONE),
+            voiceEffectIntensity = obj.optDouble("voiceEffectIntensity", 0.85).toFloat(),
+            voiceEffectAudioPath = obj.optStringOrNull("voiceEffectAudioPath"),
+            stems = obj.optJSONObject("stems")?.let(::decodeStems),
+            cutout = obj.optJSONObject("cutout")?.let(::decodeCutout),
+            thumbnailPaths = thumbs
+        )
+    }
+
+    private fun encodeAudioClip(c: AudioClip): JSONObject = JSONObject().apply {
+        put("id", c.id)
+        put("uriString", c.uriString)
+        put("displayName", c.displayName)
+        put("startMs", c.startMs)
+        put("sourceDurationMs", c.sourceDurationMs)
+        put("trimStartMs", c.trimStartMs)
+        put("trimEndMs", c.trimEndMs)
+        put("volumeAutomation", encodeVolume(c.volumeAutomation))
+        c.enhancedAudioPath?.let { put("enhancedAudioPath", it) }
+        put("aiMixAmount", c.aiMixAmount.toDouble())
+        put("aiSpeechBoost", c.aiSpeechBoost)
+        put("voiceEffect", c.voiceEffect.name)
+        put("voiceEffectIntensity", c.voiceEffectIntensity.toDouble())
+        c.voiceEffectAudioPath?.let { put("voiceEffectAudioPath", it) }
+        c.stems?.let { put("stems", encodeStems(it)) }
+        put("waveformPeaks", JSONArray().apply { c.waveformPeaks.forEach { put(it.toDouble()) } })
+    }
+
+    private fun decodeAudioClip(obj: JSONObject): AudioClip {
+        val peaks = mutableListOf<Float>()
+        val pArr = obj.optJSONArray("waveformPeaks")
+        if (pArr != null) {
+            for (i in 0 until pArr.length()) {
+                peaks.add(pArr.optDouble(i, 0.3).toFloat())
+            }
+        }
+        val sourceDur = obj.optLong("sourceDurationMs", 5000L)
+        return AudioClip(
+            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+            uriString = obj.optString("uriString", ""),
+            displayName = obj.optString("displayName", "Áudio"),
+            startMs = obj.optLong("startMs", 0L),
+            sourceDurationMs = sourceDur,
+            trimStartMs = obj.optLong("trimStartMs", 0L),
+            trimEndMs = obj.optLong("trimEndMs", sourceDur),
+            volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
+            enhancedAudioPath = obj.optStringOrNull("enhancedAudioPath"),
+            aiMixAmount = obj.optDouble("aiMixAmount", 1.0).toFloat(),
+            aiSpeechBoost = obj.optBoolean("aiSpeechBoost", true),
+            voiceEffect = enumOrDefault(obj.optString("voiceEffect"), VoiceEffectType.NONE),
+            voiceEffectIntensity = obj.optDouble("voiceEffectIntensity", 0.85).toFloat(),
+            voiceEffectAudioPath = obj.optStringOrNull("voiceEffectAudioPath"),
+            stems = obj.optJSONObject("stems")?.let(::decodeStems),
+            waveformPeaks = peaks
+        )
+    }
+
+    private fun encodeOverlayTrack(t: OverlayTrack): JSONObject = JSONObject().apply {
+        put("id", t.id)
+        put("name", t.name)
+        put("isVisible", t.isVisible)
+        put("volumeAutomation", encodeVolume(t.volumeAutomation))
+        put("items", JSONArray().apply { t.items.forEach { put(encodeOverlayItem(it)) } })
+    }
+
+    private fun decodeOverlayTrack(obj: JSONObject): OverlayTrack {
+        val items = mutableListOf<OverlayItem>()
+        val arr = obj.optJSONArray("items")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                items.add(decodeOverlayItem(arr.getJSONObject(i)))
+            }
+        }
+        return OverlayTrack(
+            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+            name = obj.optString("name", "Camada"),
+            items = items,
+            volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
+            isVisible = obj.optBoolean("isVisible", true)
+        )
+    }
+
+    private fun encodeOverlayItem(item: OverlayItem): JSONObject = JSONObject().apply {
+        put("id", item.id)
+        put("type", item.type.name)
+        item.uriString?.let { put("uriString", it) }
+        put("displayName", item.displayName)
+        put("startMs", item.startMs)
+        put("sourceDurationMs", item.sourceDurationMs)
+        put("trimStartMs", item.trimStartMs)
+        put("trimEndMs", item.trimEndMs)
+        put("offsetX", item.offsetX.toDouble())
+        put("offsetY", item.offsetY.toDouble())
+        put("scale", item.scale.toDouble())
+        put("rotationDeg", item.rotationDeg.toDouble())
+        put("opacity", item.opacity.toDouble())
+        item.textStyle?.let { put("textStyle", encodeTextStyle(it)) }
+        put("volumeAutomation", encodeVolume(item.volumeAutomation))
+        put("speedAutomation", encodeSpeed(item.speedAutomation))
+        item.rifeFrames?.let { put("rifeFrames", encodeRife(it)) }
+        item.enhancedAudioPath?.let { put("enhancedAudioPath", it) }
+        put("aiMixAmount", item.aiMixAmount.toDouble())
+        put("aiSpeechBoost", item.aiSpeechBoost)
+        put("voiceEffect", item.voiceEffect.name)
+        put("voiceEffectIntensity", item.voiceEffectIntensity.toDouble())
+        item.voiceEffectAudioPath?.let { put("voiceEffectAudioPath", it) }
+        item.stems?.let { put("stems", encodeStems(it)) }
+        item.cutout?.let { put("cutout", encodeCutout(it)) }
+    }
+
+    private fun decodeOverlayItem(obj: JSONObject): OverlayItem {
+        val sourceDur = obj.optLong("sourceDurationMs", 4000L)
+        return OverlayItem(
+            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+            type = enumOrDefault(obj.optString("type"), OverlayType.TEXT),
+            uriString = obj.optStringOrNull("uriString"),
+            displayName = obj.optString("displayName", "Camada"),
+            startMs = obj.optLong("startMs", 0L),
+            sourceDurationMs = sourceDur,
+            trimStartMs = obj.optLong("trimStartMs", 0L),
+            trimEndMs = obj.optLong("trimEndMs", sourceDur),
+            offsetX = obj.optDouble("offsetX", 0.0).toFloat(),
+            offsetY = obj.optDouble("offsetY", 0.0).toFloat(),
+            scale = obj.optDouble("scale", 1.0).toFloat(),
+            rotationDeg = obj.optDouble("rotationDeg", 0.0).toFloat(),
+            opacity = obj.optDouble("opacity", 1.0).toFloat(),
+            textStyle = obj.optJSONObject("textStyle")?.let(::decodeTextStyle),
+            volumeAutomation = obj.optJSONObject("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
+            speedAutomation = obj.optJSONObject("speedAutomation")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            rifeFrames = obj.optJSONObject("rifeFrames")?.let(::decodeRife),
+            enhancedAudioPath = obj.optStringOrNull("enhancedAudioPath"),
+            aiMixAmount = obj.optDouble("aiMixAmount", 1.0).toFloat(),
+            aiSpeechBoost = obj.optBoolean("aiSpeechBoost", true),
+            voiceEffect = enumOrDefault(obj.optString("voiceEffect"), VoiceEffectType.NONE),
+            voiceEffectIntensity = obj.optDouble("voiceEffectIntensity", 0.85).toFloat(),
+            voiceEffectAudioPath = obj.optStringOrNull("voiceEffectAudioPath"),
+            stems = obj.optJSONObject("stems")?.let(::decodeStems),
+            cutout = obj.optJSONObject("cutout")?.let(::decodeCutout)
+        )
+    }
+
+    private fun JSONObject.optStringOrNull(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        val s = optString(key, "")
+        return s.ifBlank { null }
+    }
+
+    private inline fun <reified T : Enum<T>> enumOrDefault(name: String, default: T): T {
+        return runCatching { enumValueOf<T>(name) }.getOrDefault(default)
+    }
+}
+
+/**
+ * Local persistent storage for EdiPRO projects under `filesDir/projects/<projectId>.json`.
+ */
+class ProjectRepository(context: Context) {
+
+    private val projectsDir: File = File(context.filesDir, "projects").apply { if (!exists()) mkdirs() }
+
+    private fun fileFor(projectId: String): File = File(projectsDir, "${projectId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.json")
+
+    fun saveProject(state: ProjectState): SavedProjectSummary {
+        val stamped = state.copy(updatedAtMs = System.currentTimeMillis())
+        val json = ProjectSerializer.toJsonString(stamped)
+        val target = fileFor(stamped.projectId)
+        val tmp = File(projectsDir, "${target.name}.tmp")
+        tmp.writeText(json, Charsets.UTF_8)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        return ProjectSerializer.summarize(stamped)
+    }
+
+    fun listProjects(): List<SavedProjectSummary> {
+        val files = projectsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return emptyList()
+        return files.mapNotNull { file ->
+            runCatching {
+                val state = ProjectSerializer.fromJsonString(file.readText(Charsets.UTF_8))
+                ProjectSerializer.summarize(state)
+            }.getOrNull()
+        }.sortedByDescending { it.updatedAtMs }
+    }
+
+    fun loadProject(projectId: String): ProjectState? {
+        val file = fileFor(projectId)
+        if (!file.exists()) return null
+        return runCatching {
+            ProjectSerializer.fromJsonString(file.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    fun deleteProject(projectId: String) {
+        val file = fileFor(projectId)
+        if (file.exists()) file.delete()
+    }
+
+    fun renameProject(projectId: String, newName: String): SavedProjectSummary? {
+        val loaded = loadProject(projectId) ?: return null
+        val cleaned = newName.trim().ifBlank { loaded.projectName }
+        return saveProject(loaded.copy(projectName = cleaned))
+    }
+
+    fun duplicateProject(projectId: String): SavedProjectSummary? {
+        val loaded = loadProject(projectId) ?: return null
+        val now = System.currentTimeMillis()
+        val copy = loaded.copy(
+            projectId = UUID.randomUUID().toString(),
+            projectName = "${loaded.projectName} (Cópia)",
+            createdAtMs = now,
+            updatedAtMs = now
+        )
+        return saveProject(copy)
+    }
+}
+
+/**
+ * Pure timeline insertion helpers for the "Congelar" (Freeze Frame) button on both Main Track
+ * and Layer Tracks, enabling deterministic unit testing.
+ */
+object FreezeFrameHelper {
+
+    const val DEFAULT_FREEZE_DURATION_MS = 3_000L
+
+    /**
+     * Inserts a frozen-frame image clip into the Main Track at the exact playhead moment.
+     * If the playhead is strictly inside the video clip, splits the video into `[before, freeze, after]`
+     * so playback pauses seamlessly on that exact frame and resumes right after.
+     */
+    fun insertMainTrackFreeze(
+        state: ProjectState,
+        clipId: String,
+        playheadMs: Long,
+        exactSourceMs: Long,
+        freezeUriString: String,
+        freezeThumbPath: String,
+        freezeDurationMs: Long = DEFAULT_FREEZE_DURATION_MS
+    ): ProjectState {
+        val idx = state.mainClips.indexOfFirst { it.id == clipId }
+        if (idx < 0) return state
+        val clip = state.mainClips[idx]
+        val clipStart = state.mainClipStartMs(clip.id)
+        val localOutOffset = (playheadMs - clipStart).coerceIn(0L, clip.durationMs)
+        val clampedSourceSplit = exactSourceMs.coerceIn(clip.trimStartMs, clip.trimEndMs)
+
+        val freezeClip = MainClip(
+            uriString = freezeUriString,
+            displayName = "Congelado (${clip.displayName.take(14)})",
+            kind = MediaKind.IMAGE,
+            sourceDurationMs = freezeDurationMs,
+            trimStartMs = 0L,
+            trimEndMs = freezeDurationMs,
+            thumbnailPaths = listOf(freezeThumbPath)
+        )
+
+        val mutable = state.mainClips.toMutableList()
+        val canSplit = clampedSourceSplit > clip.trimStartMs + 200L && clampedSourceSplit < clip.trimEndMs - 200L
+
+        if (canSplit) {
+            val firstPart = clip.copy(
+                trimEndMs = clampedSourceSplit,
+                volumeAutomation = clip.volumeAutomation.sliceForClip(0L, localOutOffset),
+                stems = clip.stems?.sliceForClip(0L, localOutOffset),
+                rifeFrames = null
+            )
+            val secondDuration = (clip.durationMs - localOutOffset).coerceAtLeast(200L)
+            val secondPart = clip.copy(
+                id = UUID.randomUUID().toString(),
+                trimStartMs = clampedSourceSplit,
+                volumeAutomation = clip.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
+                stems = clip.stems?.sliceForClip(localOutOffset, secondDuration),
+                rifeFrames = null
+            )
+            mutable[idx] = firstPart
+            mutable.add(idx + 1, freezeClip)
+            mutable.add(idx + 2, secondPart)
+        } else if (clampedSourceSplit <= clip.trimStartMs + 200L) {
+            mutable.add(idx, freezeClip)
+        } else {
+            mutable.add(idx + 1, freezeClip)
+        }
+
+        return state.copy(
+            mainClips = mutable,
+            selection = SelectionTarget.MainClipTarget(freezeClip.id)
+        )
+    }
+
+    /**
+     * Inserts a frozen-frame image overlay onto the SAME Layer Track where the video item lives,
+     * preserving the video's exact on-screen transform (offsetX, offsetY, scale, rotation, opacity).
+     */
+    fun insertOverlayTrackFreeze(
+        state: ProjectState,
+        trackId: String,
+        itemId: String,
+        playheadMs: Long,
+        exactSourceMs: Long,
+        freezeUriString: String,
+        freezeDurationMs: Long = DEFAULT_FREEZE_DURATION_MS
+    ): ProjectState {
+        val track = state.overlayTracks.firstOrNull { it.id == trackId } ?: return state
+        val idx = track.items.indexOfFirst { it.id == itemId }
+        if (idx < 0) return state
+        val item = track.items[idx]
+        val localOutOffset = (playheadMs - item.startMs).coerceIn(0L, item.durationMs)
+        val clampedSourceSplit = exactSourceMs.coerceIn(item.trimStartMs, item.trimEndMs)
+        val canSplit = clampedSourceSplit > item.trimStartMs + 200L && clampedSourceSplit < item.trimEndMs - 200L
+
+        val insertStartMs = if (canSplit) {
+            playheadMs.coerceIn(item.startMs, item.endMs)
+        } else if (clampedSourceSplit <= item.trimStartMs + 200L) {
+            item.startMs
+        } else {
+            item.endMs
+        }
+
+        val freezeItem = OverlayItem(
+            type = OverlayType.IMAGE,
+            uriString = freezeUriString,
+            displayName = "Congelado (${item.displayName.take(14)})",
+            startMs = insertStartMs,
+            sourceDurationMs = freezeDurationMs,
+            trimStartMs = 0L,
+            trimEndMs = freezeDurationMs,
+            offsetX = item.offsetX,
+            offsetY = item.offsetY,
+            scale = item.scale,
+            rotationDeg = item.rotationDeg,
+            opacity = item.opacity
+        )
+
+        val updatedTracks = state.overlayTracks.map { t ->
+            if (t.id != trackId) {
+                t
+            } else {
+                val items = t.items.toMutableList()
+                if (canSplit) {
+                    val firstPart = item.copy(
+                        trimEndMs = clampedSourceSplit,
+                        volumeAutomation = item.volumeAutomation.sliceForClip(0L, localOutOffset),
+                        stems = item.stems?.sliceForClip(0L, localOutOffset),
+                        rifeFrames = null
+                    )
+                    val secondDuration = (item.durationMs - localOutOffset).coerceAtLeast(200L)
+                    val secondPart = item.copy(
+                        id = UUID.randomUUID().toString(),
+                        startMs = insertStartMs + freezeDurationMs,
+                        trimStartMs = clampedSourceSplit,
+                        volumeAutomation = item.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
+                        stems = item.stems?.sliceForClip(localOutOffset, secondDuration),
+                        rifeFrames = null
+                    )
+                    items[idx] = firstPart
+                    items.add(idx + 1, freezeItem)
+                    items.add(idx + 2, secondPart)
+                } else if (clampedSourceSplit <= item.trimStartMs + 200L) {
+                    items[idx] = item.copy(startMs = item.startMs + freezeDurationMs)
+                    items.add(idx, freezeItem)
+                } else {
+                    items.add(idx + 1, freezeItem)
+                }
+                t.copy(items = items)
+            }
+        }
+
+        return state.copy(
+            overlayTracks = updatedTracks,
+            selection = SelectionTarget.OverlayItemTarget(trackId, freezeItem.id)
+        )
+    }
+}

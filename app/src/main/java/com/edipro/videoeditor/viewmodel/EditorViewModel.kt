@@ -113,6 +113,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
     private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
+    private val projectRepository = com.edipro.videoeditor.data.ProjectRepository(appContext)
+
+    private val _isInEditor = MutableStateFlow(false)
+    val isInEditor: StateFlow<Boolean> = _isInEditor.asStateFlow()
+
+    private val _savedProjects = MutableStateFlow<List<com.edipro.videoeditor.model.SavedProjectSummary>>(emptyList())
+    val savedProjects: StateFlow<List<com.edipro.videoeditor.model.SavedProjectSummary>> = _savedProjects.asStateFlow()
 
     private val _projectState = MutableStateFlow(ProjectState())
     val projectState: StateFlow<ProjectState> = _projectState.asStateFlow()
@@ -169,6 +176,126 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private var playbackJob: Job? = null
     private var scNetJob: Job? = null
+    private var autoSaveJob: Job? = null
+
+    init {
+        refreshSavedProjects()
+    }
+
+    fun refreshSavedProjects() {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            _savedProjects.value = projectRepository.listProjects()
+        }
+    }
+
+    fun createNewProject() {
+        pausePlayback()
+        playbackController.stopCompareAudio()
+        val nextNum = _savedProjects.value.size + 1
+        val now = System.currentTimeMillis()
+        val fresh = ProjectState(
+            projectId = UUID.randomUUID().toString(),
+            projectName = "Projeto $nextNum",
+            createdAtMs = now,
+            updatedAtMs = now
+        )
+        undoStack.clear()
+        redoStack.clear()
+        updateUndoRedoFlags()
+        _projectState.value = fresh
+        playbackController.syncState(fresh, forceSeek = true)
+        _isInEditor.value = true
+        saveProjectAsync(fresh)
+    }
+
+    fun openSavedProject(projectId: String) {
+        pausePlayback()
+        playbackController.stopCompareAudio()
+        viewModelScope.launch {
+            val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                projectRepository.loadProject(projectId)
+            }
+            if (loaded == null) {
+                showToast("Não foi possível abrir o projeto.")
+                refreshSavedProjects()
+                return@launch
+            }
+            undoStack.clear()
+            redoStack.clear()
+            updateUndoRedoFlags()
+            _projectState.value = loaded.copy(isPlaying = false, activeTool = ActiveToolTab.NONE)
+            playbackController.syncState(_projectState.value, forceSeek = true)
+            _isInEditor.value = true
+        }
+    }
+
+    fun returnToProjectsHome() {
+        pausePlayback()
+        playbackController.stopCompareAudio()
+        val snapshot = _projectState.value.copy(isPlaying = false, activeTool = ActiveToolTab.NONE)
+        _projectState.value = snapshot
+        _isInEditor.value = false
+        saveProjectAsync(snapshot)
+    }
+
+    fun saveCurrentProjectIfOpen() {
+        if (!_isInEditor.value) return
+        saveProjectAsync(_projectState.value)
+    }
+
+    fun renameCurrentProject(newName: String) {
+        val cleaned = newName.trim()
+        if (cleaned.isBlank()) return
+        commitMutation(recordUndo = false) { it.copy(projectName = cleaned) }
+        showToast("Projeto renomeado para \"$cleaned\".")
+    }
+
+    fun renameSavedProject(projectId: String, newName: String) {
+        val cleaned = newName.trim()
+        if (cleaned.isBlank()) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            projectRepository.renameProject(projectId, cleaned)
+            _savedProjects.value = projectRepository.listProjects()
+            if (_projectState.value.projectId == projectId) {
+                _projectState.update { it.copy(projectName = cleaned) }
+            }
+        }
+    }
+
+    fun duplicateSavedProject(projectId: String) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            projectRepository.duplicateProject(projectId)
+            _savedProjects.value = projectRepository.listProjects()
+        }
+        showToast("Projeto duplicado!")
+    }
+
+    fun deleteSavedProject(projectId: String) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            projectRepository.deleteProject(projectId)
+            _savedProjects.value = projectRepository.listProjects()
+        }
+        showToast("Projeto excluído.")
+    }
+
+    private fun scheduleAutoSave() {
+        if (!_isInEditor.value) return
+        autoSaveJob?.cancel()
+        val snapshot = _projectState.value
+        autoSaveJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            delay(550L)
+            projectRepository.saveProject(snapshot)
+            _savedProjects.value = projectRepository.listProjects()
+        }
+    }
+
+    private fun saveProjectAsync(state: ProjectState) {
+        autoSaveJob?.cancel()
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            projectRepository.saveProject(state)
+            _savedProjects.value = projectRepository.listProjects()
+        }
+    }
 
     fun consumeToast() {
         _toastMessage.value = null
@@ -188,8 +315,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             redoStack.clear()
             updateUndoRedoFlags()
         }
-        _projectState.value = next
-        playbackController.syncState(next, forceSeek = false)
+        val stamped = next.copy(updatedAtMs = System.currentTimeMillis())
+        _projectState.value = stamped
+        playbackController.syncState(stamped, forceSeek = false)
+        scheduleAutoSave()
     }
 
     private fun updateUndoRedoFlags() {
@@ -204,6 +333,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _projectState.value = prev
         updateUndoRedoFlags()
         playbackController.syncState(prev, forceSeek = true)
+        scheduleAutoSave()
     }
 
     fun redo() {
@@ -213,6 +343,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _projectState.value = next
         updateUndoRedoFlags()
         playbackController.syncState(next, forceSeek = true)
+        scheduleAutoSave()
     }
 
     // -------------------------------------------------------------------------
@@ -746,6 +877,132 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     selection = SelectionTarget.None
                 )
                 else -> state
+            }
+        }
+    }
+
+    /**
+     * Captures a high-precision photo of the exact video frame at the current playhead moment
+     * and inserts it immediately onto the SAME track (Main Track or Overlay Layer Track).
+     */
+    fun freezeFrameAtPlayhead() {
+        pausePlayback()
+        val state = _projectState.value
+        val playhead = state.playheadMs
+
+        // 1. Resolve target video clip (selected overlay video -> selected main video -> active main video -> active overlay video)
+        val overlayTarget: Pair<OverlayTrack, OverlayItem>? = when (val sel = state.selection) {
+            is SelectionTarget.OverlayItemTarget -> {
+                val pair = state.selectedOverlayItem()
+                if (pair != null && pair.second.type == OverlayType.VIDEO && !pair.second.uriString.isNullOrBlank()) {
+                    pair
+                } else null
+            }
+            else -> null
+        }
+
+        val mainTarget: MainClip? = if (overlayTarget == null) {
+            when (val sel = state.selection) {
+                is SelectionTarget.MainClipTarget -> {
+                    state.mainClips.firstOrNull { it.id == sel.clipId && it.kind == MediaKind.VIDEO }
+                }
+                else -> state.activeMainClipAt(playhead)?.first?.takeIf { it.kind == MediaKind.VIDEO }
+            }
+        } else null
+
+        val fallbackOverlay: Pair<OverlayTrack, OverlayItem>? = if (overlayTarget == null && mainTarget == null) {
+            state.activeOverlaysAt(playhead)
+                .lastOrNull { it.second.type == OverlayType.VIDEO && !it.second.uriString.isNullOrBlank() }
+        } else null
+
+        val finalOverlay = overlayTarget ?: fallbackOverlay
+
+        if (mainTarget == null && finalOverlay == null) {
+            showToast("Pare a agulha sobre um vídeo (faixa principal ou camada) para congelar.")
+            return
+        }
+
+        viewModelScope.launch {
+            if (mainTarget != null) {
+                val clipStart = state.mainClipStartMs(mainTarget.id)
+                val localOutMs = (playhead - clipStart).coerceIn(0L, mainTarget.durationMs)
+                val projMult = state.projectSpeed.evaluateSpeedAtSource(playhead)
+                val srcOffsetMs = mainTarget.speedAutomation.mapOutputToSourceMs(
+                    outputTimeMs = localOutMs,
+                    sourceDurationMs = mainTarget.rawTrimDurationMs,
+                    multiplier = projMult
+                )
+                val exactSourceMs = (mainTarget.trimStartMs + srcOffsetMs)
+                    .coerceIn(mainTarget.trimStartMs, mainTarget.trimEndMs)
+
+                val rifePath = mainTarget.rifeFrames?.resolveFramePath(localOutMs)
+                val freezeFile = if (!rifePath.isNullOrBlank() && File(rifePath).exists()) {
+                    MediaMetadataHelper.copyFrameToFreezeStorage(appContext, rifePath)
+                } else {
+                    MediaMetadataHelper.extractExactFrameToFile(
+                        context = appContext,
+                        uri = mainTarget.uriString.toUri(),
+                        timeMs = exactSourceMs
+                    )
+                }
+
+                if (freezeFile == null) {
+                    showToast("Não foi possível capturar o quadro exato do vídeo.")
+                    return@launch
+                }
+
+                val freezeUriStr = Uri.fromFile(freezeFile).toString()
+                commitMutation { s ->
+                    com.edipro.videoeditor.data.FreezeFrameHelper.insertMainTrackFreeze(
+                        state = s,
+                        clipId = mainTarget.id,
+                        playheadMs = playhead,
+                        exactSourceMs = exactSourceMs,
+                        freezeUriString = freezeUriStr,
+                        freezeThumbPath = freezeFile.absolutePath
+                    )
+                }
+                showToast("Quadro congelado adicionado na faixa principal!")
+            } else if (finalOverlay != null) {
+                val (track, item) = finalOverlay
+                val localOutMs = (playhead - item.startMs).coerceIn(0L, item.durationMs)
+                val projMult = state.projectSpeed.evaluateSpeedAtSource(playhead)
+                val srcOffsetMs = item.speedAutomation.mapOutputToSourceMs(
+                    outputTimeMs = localOutMs,
+                    sourceDurationMs = item.rawTrimDurationMs,
+                    multiplier = projMult
+                )
+                val exactSourceMs = (item.trimStartMs + srcOffsetMs)
+                    .coerceIn(item.trimStartMs, item.trimEndMs)
+
+                val rifePath = item.rifeFrames?.resolveFramePath(localOutMs)
+                val freezeFile = if (!rifePath.isNullOrBlank() && File(rifePath).exists()) {
+                    MediaMetadataHelper.copyFrameToFreezeStorage(appContext, rifePath)
+                } else {
+                    MediaMetadataHelper.extractExactFrameToFile(
+                        context = appContext,
+                        uri = item.uriString!!.toUri(),
+                        timeMs = exactSourceMs
+                    )
+                }
+
+                if (freezeFile == null) {
+                    showToast("Não foi possível capturar o quadro exato do vídeo da camada.")
+                    return@launch
+                }
+
+                val freezeUriStr = Uri.fromFile(freezeFile).toString()
+                commitMutation { s ->
+                    com.edipro.videoeditor.data.FreezeFrameHelper.insertOverlayTrackFreeze(
+                        state = s,
+                        trackId = track.id,
+                        itemId = item.id,
+                        playheadMs = playhead,
+                        exactSourceMs = exactSourceMs,
+                        freezeUriString = freezeUriStr
+                    )
+                }
+                showToast("Quadro congelado adicionado em ${track.name}!")
             }
         }
     }

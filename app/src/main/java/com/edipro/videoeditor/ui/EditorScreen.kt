@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -30,11 +31,17 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Redo
 import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -89,6 +97,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
 
     var isFullscreenPreview by remember { mutableStateOf(false) }
     var targetLayerIdForPicker by remember { mutableStateOf<String?>(null) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameDraft by remember { mutableStateOf("") }
 
     LaunchedEffect(toastMsg) {
         toastMsg?.let { msg ->
@@ -165,10 +175,16 @@ fun EditorScreen(viewModel: EditorViewModel) {
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 1. TOP BAR (CapCut Style: Brand + Aspect + Resolution + Cyan Exportar)
+        // 1. TOP BAR (CapCut Style: Back to Projects + Project Name + Aspect + Resolution + Cyan Exportar)
         TopStudioBar(
+            projectName = state.projectName,
             aspectRatio = state.aspectRatio,
             resolution = state.exportResolution,
+            onBackHome = viewModel::returnToProjectsHome,
+            onRenameClick = {
+                renameDraft = state.projectName
+                showRenameDialog = true
+            },
             onAspectChange = viewModel::setAspectRatio,
             onResolutionChange = viewModel::setExportResolution,
             onExportClick = viewModel::startExport
@@ -224,10 +240,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
                 ActiveToolTab.TRIM -> TrimToolPanel(
                     state = state,
                     onSplit = viewModel::splitSelectedAtPlayhead,
+                    onFreeze = viewModel::freezeFrameAtPlayhead,
                     onDuplicate = viewModel::duplicateSelected,
                     onDelete = viewModel::deleteSelected,
-                    onTrimBounds = viewModel::trimSelectedBounds,
-                    onShiftStart = viewModel::shiftSelectedStartTime,
                     onClose = viewModel::closeActiveTool
                 )
 
@@ -431,12 +446,56 @@ fun EditorScreen(viewModel: EditorViewModel) {
         },
         onDismiss = viewModel::dismissExportDialog
     )
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = EdiColors.BgPanel,
+            title = { Text("Nome do Projeto", color = EdiColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    label = { Text("Nome") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = EdiColors.AccentCyan,
+                        unfocusedBorderColor = EdiColors.BorderSubtle,
+                        focusedTextColor = EdiColors.TextPrimary,
+                        unfocusedTextColor = EdiColors.TextPrimary,
+                        focusedLabelColor = EdiColors.AccentCyan,
+                        unfocusedLabelColor = EdiColors.TextSecondary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.renameCurrentProject(renameDraft)
+                        showRenameDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = EdiColors.AccentCyan)
+                ) {
+                    Text("Salvar", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancelar", color = EdiColors.TextSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun TopStudioBar(
+    projectName: String,
     aspectRatio: AspectRatioPreset,
     resolution: ExportResolution,
+    onBackHome: () -> Unit,
+    onRenameClick: () -> Unit,
     onAspectChange: (AspectRatioPreset) -> Unit,
     onResolutionChange: (ExportResolution) -> Unit,
     onExportClick: () -> Unit
@@ -449,25 +508,40 @@ private fun TopStudioBar(
             .fillMaxWidth()
             .height(50.dp)
             .background(EdiColors.BgCanvas)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Brand & Aspect selector
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // Back to Projects Home + Project Name + Aspect selector
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onBackHome,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Voltar aos Projetos",
+                    tint = EdiColors.TextPrimary,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
             Text(
-                text = "Edi",
+                text = projectName,
                 color = EdiColors.TextPrimary,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.ExtraBold
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onRenameClick)
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
             )
-            Text(
-                text = "PRO",
-                color = EdiColors.AccentCyan,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.ExtraBold
-            )
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(6.dp))
             Box {
                 Row(
                     modifier = Modifier
@@ -475,11 +549,11 @@ private fun TopStudioBar(
                         .background(EdiColors.BgPanel)
                         .border(0.6.dp, EdiColors.BorderSubtle, RoundedCornerShape(7.dp))
                         .clickable { aspectMenuOpen = true }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(aspectRatio.label, color = EdiColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = EdiColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = EdiColors.TextSecondary, modifier = Modifier.size(15.dp))
                 }
                 DropdownMenu(
                     expanded = aspectMenuOpen,
@@ -499,8 +573,10 @@ private fun TopStudioBar(
             }
         }
 
+        Spacer(Modifier.width(6.dp))
+
         // Resolution Selector + Cyan Export Button (CapCut style!)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Box {
                 Row(
                     modifier = Modifier
@@ -508,11 +584,11 @@ private fun TopStudioBar(
                         .background(EdiColors.BgPanel)
                         .border(0.6.dp, EdiColors.BorderSubtle, RoundedCornerShape(8.dp))
                         .clickable { resMenuOpen = true }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(resolution.label, color = EdiColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = EdiColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    Text(resolution.label, color = EdiColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = EdiColors.TextSecondary, modifier = Modifier.size(15.dp))
                 }
                 DropdownMenu(
                     expanded = resMenuOpen,
@@ -536,13 +612,13 @@ private fun TopStudioBar(
                     .clip(RoundedCornerShape(8.dp))
                     .background(EdiColors.AccentCyan)
                     .clickable(onClick = onExportClick)
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "Exportar",
                     color = Color.Black,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
             }

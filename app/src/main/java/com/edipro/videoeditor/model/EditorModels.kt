@@ -577,8 +577,24 @@ data class ExportUiState(
     val errorMessage: String? = null
 )
 
+data class SavedProjectSummary(
+    val projectId: String,
+    val projectName: String,
+    val aspectRatio: AspectRatioPreset,
+    val exportResolution: ExportResolution,
+    val durationMs: Long,
+    val clipCount: Int,
+    val layerCount: Int,
+    val coverThumbPath: String?,
+    val createdAtMs: Long,
+    val updatedAtMs: Long
+)
+
 data class ProjectState(
+    val projectId: String = UUID.randomUUID().toString(),
     val projectName: String = "Novo Projeto",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.PORTRAIT_9_16,
     val exportResolution: ExportResolution = ExportResolution.FHD_1080,
     val mainClips: List<MainClip> = emptyList(),

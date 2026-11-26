@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -87,50 +88,40 @@ import kotlin.math.roundToInt
 fun TrimToolPanel(
     state: ProjectState,
     onSplit: () -> Unit,
+    onFreeze: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
-    onTrimBounds: (Long, Long) -> Unit,
-    onShiftStart: (Long) -> Unit,
     onClose: () -> Unit
 ) {
-    val (title, trimStart, trimEnd, maxDur, startMsOpt) = remember(state.selection, state.mainClips, state.audioClips, state.overlayTracks) {
+    val title = remember(state.selection, state.mainClips, state.audioClips, state.overlayTracks) {
         when (val sel = state.selection) {
-            is SelectionTarget.MainClipTarget -> {
-                val c = state.mainClips.firstOrNull { it.id == sel.clipId }
-                if (c != null) {
-                    val max = if (c.kind == MediaKind.IMAGE) 30_000L else c.sourceDurationMs
-                    TrimMeta(c.displayName, c.trimStartMs, c.trimEndMs, max, null)
-                } else null
-            }
-            is SelectionTarget.AudioClipTarget -> {
-                val c = state.audioClips.firstOrNull { it.id == sel.clipId }
-                c?.let { TrimMeta(it.displayName, it.trimStartMs, it.trimEndMs, it.sourceDurationMs, it.startMs) }
-            }
-            is SelectionTarget.OverlayItemTarget -> {
-                val item = state.selectedOverlayItem()?.second
-                if (item != null) {
-                    val max = if (item.type == OverlayType.VIDEO) item.sourceDurationMs else 30_000L
-                    TrimMeta(item.displayName, item.trimStartMs, item.trimEndMs, max, item.startMs)
-                } else null
-            }
+            is SelectionTarget.MainClipTarget ->
+                state.mainClips.firstOrNull { it.id == sel.clipId }?.displayName
+            is SelectionTarget.AudioClipTarget ->
+                state.audioClips.firstOrNull { it.id == sel.clipId }?.displayName
+            is SelectionTarget.OverlayItemTarget ->
+                state.selectedOverlayItem()?.second?.displayName
             else -> null
-        }
-    } ?: TrimMeta("Nenhum clipe selecionado", 0L, 1000L, 1000L, null)
-
-    val hasSelection = state.selection is SelectionTarget.MainClipTarget ||
-        state.selection is SelectionTarget.AudioClipTarget ||
-        state.selection is SelectionTarget.OverlayItemTarget
+        } ?: "Nenhum clipe selecionado"
+    }
 
     PanelContainer(title = "Recortar & Editar", subtitle = title, onClose = onClose) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ActionChipButton(
                 label = "Dividir",
                 icon = Icons.Default.ContentCut,
                 tint = EdiColors.AccentCyan,
                 onClick = onSplit,
+                modifier = Modifier.weight(1f)
+            )
+            ActionChipButton(
+                label = "Congelar",
+                icon = Icons.Default.AcUnit,
+                tint = EdiColors.AccentBlue,
+                onClick = onFreeze,
                 modifier = Modifier.weight(1f)
             )
             ActionChipButton(
@@ -149,47 +140,14 @@ fun TrimToolPanel(
             )
         }
 
-        if (hasSelection && maxDur > 300L) {
-            Spacer(Modifier.height(10.dp))
-            LabeledSliderRow(
-                label = "Início do corte: ${formatTimecode(trimStart)}",
-                value = trimStart.toFloat(),
-                range = 0f..(trimEnd - 300L).coerceAtLeast(100L).toFloat(),
-                onValueChange = { onTrimBounds(it.toLong(), trimEnd) }
-            )
-            LabeledSliderRow(
-                label = "Fim do corte: ${formatTimecode(trimEnd)}",
-                value = trimEnd.toFloat(),
-                range = (trimStart + 300L).coerceAtMost(maxDur).toFloat()..maxDur.toFloat(),
-                onValueChange = { onTrimBounds(trimStart, it.toLong()) }
-            )
-            if (startMsOpt != null) {
-                val maxPos = (state.totalDurationMs() + 10_000L).coerceAtLeast(20_000L).toFloat()
-                LabeledSliderRow(
-                    label = "Posição na timeline: ${formatTimecode(startMsOpt)}",
-                    value = startMsOpt.toFloat().coerceIn(0f, maxPos),
-                    range = 0f..maxPos,
-                    onValueChange = { onShiftStart(it.toLong()) }
-                )
-            }
-        } else {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "Toque em qualquer clipe na timeline para aparar início/fim ou posicione a agulha branca e toque em Dividir.",
-                color = EdiColors.TextSecondary,
-                fontSize = 11.sp
-            )
-        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Posicione a agulha branca no momento exato e toque em Dividir ou Congelar (gera foto na faixa atual).",
+            color = EdiColors.TextSecondary,
+            fontSize = 11.sp
+        )
     }
 }
-
-private data class TrimMeta(
-    val title: String,
-    val trimStart: Long,
-    val trimEnd: Long,
-    val maxDur: Long,
-    val startMsOpt: Long?
-)
 
 // -----------------------------------------------------------------------------
 // 2. TEXT PANEL (90 PUBLIC FREE FONTS + FULL COLOR PICKER + STYLE)

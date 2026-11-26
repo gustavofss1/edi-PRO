@@ -4,10 +4,11 @@ Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer +
 
 ## Recursos
 
+- **Tela Inicial de Projetos Salvos:** lista todos os seus projetos salvos automaticamente com miniatura, duração, proporção, resolução e opções de **Novo Projeto**, **Abrir**, **Renomear**, **Duplicar** e **Excluir**.
 - **Faixa Principal (topo da timeline):** adicione vídeos e fotos em sequência com miniaturas em strip e botão `+` direto na faixa.
 - **Faixa de Áudio:** importe trilhas sonoras ou narrações com visualização de forma de onda e posicionamento livre na timeline.
 - **Camadas Dinâmicas (`Nova Camada`):** cada camada criada adiciona sua própria linha na timeline com um botão `+` dedicado para inserir **Vídeo**, **Foto** ou **Texto** sobreposto ao vídeo principal, com suporte a arrastar, pinça (escala), rotação, opacidade, reordenação e visibilidade.
-- **Recortar & Editar:** divisão exata na agulha branca (preservando chaves de volume em ambas as metades), aparar início/fim, duplicar e excluir.
+- **Recortar & Editar (`Dividir`, `Congelar`, `Duplicar`, `Excluir`):** divisão exata na agulha branca (preservando chaves de volume em ambas as metades), **Congelar** (captura a foto do momento exato em que o vídeo está parado e insere direto na faixa atual — Principal ou Camada), duplicar e excluir.
 - **Texto com 90 Fontes Públicas e Gratuitas:** 90 fontes Google Fonts (SIL OFL / Apache-2.0) embutidas 100% offline, busca por nome, filtro por 7 categorias, seletor completo de cores (texto, contorno e fundo com paleta + matiz/opacidade), tamanho, alinhamento, negrito, itálico e sombra.
 - **Controle de Volume por Chaves (Keyframes) em 3 Níveis:**
   - **Geral (Projeto como um todo)**

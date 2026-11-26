@@ -619,10 +619,10 @@ class ScNetStemSeparator(
             am.getMemoryInfo(info)
             val availMb = info.availMem / (1024L * 1024L)
             val totalMb = info.totalMem / (1024L * 1024L)
-            if (variant == ScNetModelVariant.SCNET_LARGE && (totalMb < 10_500L || availMb < 3_600L)) {
-                "SCNet-Large 11s exige ~3.3 GB livres (seu aparelho tem ~${availMb} MB livres agora). Use 'SCNet Celular (45 MB)' que usa apenas ~560 MB de RAM!"
-            } else if (variant == ScNetModelVariant.SCNET && availMb < 1_350L) {
-                "Pouca RAM livre (~${availMb} MB) para SCNet 11s. Use 'SCNet Celular (45 MB)' que roda suave com ~560 MB de RAM."
+            if (variant == ScNetModelVariant.SCNET_LARGE && totalMb < 6_500L) {
+                "SCNet-Large 11s exige ~3.3 GB de RAM (este aparelho tem ~${totalMb} MB no total). Use 'SCNet Celular (45 MB)' que usa apenas ~560 MB!"
+            } else if (variant == ScNetModelVariant.SCNET && availMb < 650L) {
+                "RAM muito baixa (~${availMb} MB livres) para SCNet 11s. Feche outros apps ou use 'SCNet Celular (45 MB)'."
             } else {
                 null
             }

@@ -120,4 +120,53 @@ object MediaMetadataHelper {
             v.toFloat().coerceIn(0.12f, 0.98f)
         }
     }
+
+    /**
+     * Extracts the exact video frame at [timeMs] (using OPTION_CLOSEST with OPTION_CLOSEST_SYNC fallback)
+     * and persists it as a high-quality JPEG inside `filesDir/freeze_frames/` so saved projects keep it.
+     */
+    suspend fun extractExactFrameToFile(
+        context: Context,
+        uri: Uri,
+        timeMs: Long
+    ): File? = withContext(Dispatchers.IO) {
+        val outDir = File(context.filesDir, "freeze_frames").apply { if (!exists()) mkdirs() }
+        val outFile = File(outDir, "freeze_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}.jpg")
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            val timeUs = timeMs.coerceAtLeast(0L) * 1000L
+            val bitmap = runCatching {
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            }.getOrNull() ?: runCatching {
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }.getOrNull() ?: return@withContext null
+
+            FileOutputStream(outFile).use { fos ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 94, fos)
+                fos.flush()
+            }
+            bitmap.recycle()
+            outFile
+        } catch (_: Exception) {
+            if (outFile.exists()) outFile.delete()
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /**
+     * Persists an already-rendered frame (e.g. a RIFE interpolated frame) into `filesDir/freeze_frames/`.
+     */
+    suspend fun copyFrameToFreezeStorage(context: Context, sourcePath: String): File? = withContext(Dispatchers.IO) {
+        val src = File(sourcePath)
+        if (!src.exists()) return@withContext null
+        val outDir = File(context.filesDir, "freeze_frames").apply { if (!exists()) mkdirs() }
+        val outFile = File(outDir, "freeze_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}.jpg")
+        runCatching {
+            src.copyTo(outFile, overwrite = true)
+            outFile
+        }.getOrNull()
+    }
 }

@@ -18,6 +18,12 @@ Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer +
   - Modelo neural full-band **48 kHz** (Alibaba ClearerVoice-Studio, Apache-2.0) hospedado em `ipsilondev/MossFormer2-SE-48K-ONNX` (~94 MB).
   - Baixa uma única vez do Hugging Face com barra de progresso e roda **100% offline** no celular via ONNX Runtime Android.
   - Inclui front-end DSP completo (Kaldi 60-mel fbank + deltas + STFT/ISTFT 1920 pontos), controle de intensidade Dry/Wet, realce de fala e comparação instantânea **Original vs Com IA**.
+- **Efeitos de Voz (`Voz FX`):**
+  - **Esquilo (fininho)** e **Gigante (grosso)** com mudança de pitch via WSOLA preservando a duração exata do vídeo (zero dessincronização), além de **Robô** (modulação em anel + ressonador metálico) e **Eco** (multi-tap hall), com controle de intensidade e prévia.
+- **Separação em 4 Faixas com IA SCNet & SCNet-Large (`starrytong` — `4 Faixas`):**
+  - Escolha entre **SCNet** (`audiojs/scnet`, 12.9 MB, rápido) ou **SCNet-Large** (`audiojs/scnet-large`, 45.1 MB, máxima qualidade), ambos MIT no Hugging Face rodando offline via ONNX Runtime.
+  - Separa o arquivo selecionado em **Vocal, Bateria, Baixo e Outros**, permitindo escolher entre **substituir o áudio do arquivo pelas 4 faixas** ou **manter o áudio original + as 4 faixas**.
+  - Mixer individual com volume (`0%–200%`), Mute/Solo e o **mesmo sistema de chaves (keyframes)** para automatizar o volume de cada uma das 4 faixas ao longo do vídeo (no preview e na exportação MP4).
 - **Exportação Real em MP4:** renderização acelerada por hardware via AndroidX Media3 Transformer em `720p`, `1080p` ou `4K` (`9:16`, `16:9`, `1:1`), salvando em `Movies/EdiPRO/`.
 
 ## Como compilar o APK

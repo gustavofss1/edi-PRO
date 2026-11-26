@@ -69,6 +69,103 @@ data class TextStyleConfig(
     val shadowEnabled: Boolean = true
 )
 
+enum class VoiceEffectType(val label: String, val subtitle: String) {
+    NONE("Normal", "Voz original"),
+    CHIPMUNK("Esquilo", "Fininho e agudo"),
+    GIANT("Gigante", "Grosso e grave"),
+    ROBOT("Robô", "Metálico robótico"),
+    ECHO("Eco", "Eco de ambiente")
+}
+
+enum class ScNetModelVariant(
+    val label: String,
+    val shortLabel: String,
+    val repo: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val expectedSizeMb: Float,
+    val minValidBytes: Long
+) {
+    SCNET(
+        label = "SCNet — starrytong (Rápido)",
+        shortLabel = "SCNet (13 MB)",
+        repo = "audiojs/scnet",
+        fileName = "scnet.int8.onnx",
+        downloadUrl = "https://huggingface.co/audiojs/scnet/resolve/main/scnet.int8.onnx?download=true",
+        expectedSizeMb = 12.9f,
+        minValidBytes = 10L * 1024L * 1024L
+    ),
+    SCNET_LARGE(
+        label = "SCNet-Large — starrytong (Máx. Qualidade)",
+        shortLabel = "SCNet-Large (45 MB)",
+        repo = "audiojs/scnet-large",
+        fileName = "scnet-large.int8.onnx",
+        downloadUrl = "https://huggingface.co/audiojs/scnet-large/resolve/main/scnet-large.int8.onnx?download=true",
+        expectedSizeMb = 45.1f,
+        minValidBytes = 35L * 1024L * 1024L
+    )
+}
+
+enum class StemKind(val label: String) {
+    VOCALS("Vocal"),
+    DRUMS("Bateria"),
+    BASS("Baixo"),
+    OTHER("Outros")
+}
+
+data class SeparatedStem(
+    val kind: StemKind,
+    val wavPath: String,
+    val volumeAutomation: VolumeAutomation = VolumeAutomation(),
+    val isSolo: Boolean = false
+)
+
+/**
+ * Holds the 4 separated SCNet stems (Vocal, Bateria, Baixo, Outros) attached to a clip,
+ * each with its own keyframe-capable VolumeAutomation envelope.
+ * [keepOriginalAudio] = false -> the 4 stems replace the clip's audio.
+ * [keepOriginalAudio] = true  -> keeps the clip's original audio AND adds these 4 stems.
+ */
+data class StemSeparationData(
+    val modelVariant: ScNetModelVariant,
+    val keepOriginalAudio: Boolean = false,
+    val vocals: SeparatedStem,
+    val drums: SeparatedStem,
+    val bass: SeparatedStem,
+    val other: SeparatedStem
+) {
+    fun allStems(): List<SeparatedStem> = listOf(vocals, drums, bass, other)
+
+    fun stem(kind: StemKind): SeparatedStem = when (kind) {
+        StemKind.VOCALS -> vocals
+        StemKind.DRUMS -> drums
+        StemKind.BASS -> bass
+        StemKind.OTHER -> other
+    }
+
+    fun updateStem(kind: StemKind, transform: (SeparatedStem) -> SeparatedStem): StemSeparationData =
+        when (kind) {
+            StemKind.VOCALS -> copy(vocals = transform(vocals))
+            StemKind.DRUMS -> copy(drums = transform(drums))
+            StemKind.BASS -> copy(bass = transform(bass))
+            StemKind.OTHER -> copy(other = transform(other))
+        }
+
+    fun effectiveStemGain(kind: StemKind, localTimeMs: Long): Float {
+        val anySolo = allStems().any { it.isSolo }
+        val target = stem(kind)
+        if (anySolo && !target.isSolo) return 0f
+        return target.volumeAutomation.evaluateGain(localTimeMs)
+    }
+
+    fun sliceForClip(offsetMs: Long, durationMs: Long): StemSeparationData = copy(
+        vocals = vocals.copy(volumeAutomation = vocals.volumeAutomation.sliceForClip(offsetMs, durationMs)),
+        drums = drums.copy(volumeAutomation = drums.volumeAutomation.sliceForClip(offsetMs, durationMs)),
+        bass = bass.copy(volumeAutomation = bass.volumeAutomation.sliceForClip(offsetMs, durationMs)),
+        other = other.copy(volumeAutomation = other.volumeAutomation.sliceForClip(offsetMs, durationMs))
+    )
+}
+
 /**
  * Video or photo clip on the top Main Track.
  */
@@ -84,6 +181,10 @@ data class MainClip(
     val enhancedAudioPath: String? = null,
     val aiMixAmount: Float = 1.0f,
     val aiSpeechBoost: Boolean = true,
+    val voiceEffect: VoiceEffectType = VoiceEffectType.NONE,
+    val voiceEffectIntensity: Float = 0.85f,
+    val voiceEffectAudioPath: String? = null,
+    val stems: StemSeparationData? = null,
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val durationMs: Long
@@ -105,6 +206,10 @@ data class AudioClip(
     val enhancedAudioPath: String? = null,
     val aiMixAmount: Float = 1.0f,
     val aiSpeechBoost: Boolean = true,
+    val voiceEffect: VoiceEffectType = VoiceEffectType.NONE,
+    val voiceEffectIntensity: Float = 0.85f,
+    val voiceEffectAudioPath: String? = null,
+    val stems: StemSeparationData? = null,
     val waveformPeaks: List<Float> = emptyList()
 ) {
     val durationMs: Long
@@ -135,7 +240,11 @@ data class OverlayItem(
     val volumeAutomation: VolumeAutomation = VolumeAutomation(),
     val enhancedAudioPath: String? = null,
     val aiMixAmount: Float = 1.0f,
-    val aiSpeechBoost: Boolean = true
+    val aiSpeechBoost: Boolean = true,
+    val voiceEffect: VoiceEffectType = VoiceEffectType.NONE,
+    val voiceEffectIntensity: Float = 0.85f,
+    val voiceEffectAudioPath: String? = null,
+    val stems: StemSeparationData? = null
 ) {
     val durationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
@@ -177,6 +286,8 @@ enum class ActiveToolTab(val label: String) {
     TEXT("Texto"),
     LAYER("Camada"),
     VOLUME("Volume"),
+    VOICE_FX("Voz FX"),
+    STEMS("4 Faixas"),
     AI_VOICE("IA Voz")
 }
 
@@ -198,6 +309,32 @@ data class AiVoiceUiState(
     val lastError: String? = null,
     val lastSuccessMessage: String? = null
 )
+
+data class VoiceFxUiState(
+    val selectedEffect: VoiceEffectType = VoiceEffectType.NONE,
+    val intensity: Float = 0.85f,
+    val isProcessing: Boolean = false,
+    val progress: Float = 0f,
+    val statusText: String = "",
+    val lastError: String? = null
+)
+
+data class StemSeparationUiState(
+    val selectedVariant: ScNetModelVariant = ScNetModelVariant.SCNET_LARGE,
+    val scnetStatus: AiModelStatus = AiModelStatus.NotDownloaded,
+    val scnetLargeStatus: AiModelStatus = AiModelStatus.NotDownloaded,
+    val keepOriginalOption: Boolean = false,
+    val selectedStemForKeyframes: StemKind = StemKind.VOCALS,
+    val isSeparating: Boolean = false,
+    val separationProgress: Float = 0f,
+    val separationStage: String = "",
+    val lastError: String? = null
+) {
+    fun currentModelStatus(): AiModelStatus = when (selectedVariant) {
+        ScNetModelVariant.SCNET -> scnetStatus
+        ScNetModelVariant.SCNET_LARGE -> scnetLargeStatus
+    }
+}
 
 data class ExportUiState(
     val isExporting: Boolean = false,

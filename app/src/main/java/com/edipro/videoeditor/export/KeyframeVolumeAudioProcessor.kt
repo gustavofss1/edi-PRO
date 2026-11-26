@@ -20,7 +20,9 @@ class KeyframeVolumeAudioProcessor(
     private val masterVolume: VolumeAutomation,
     private val trackVolume: VolumeAutomation,
     private val clipVolume: VolumeAutomation,
-    private val clipProjectStartMs: Long
+    private val clipProjectStartMs: Long,
+    private val stemVolume: VolumeAutomation? = null,
+    private val stemMutedBySolo: Boolean = false
 ) : BaseAudioProcessor() {
 
     private var framesProcessed: Long = 0L
@@ -54,13 +56,19 @@ class KeyframeVolumeAudioProcessor(
         for (f in 0 until frameCount) {
             val localMs = (framesProcessed * 1000L) / sampleRate
             val projectMs = clipProjectStartMs + localMs
-            val gain = VolumeAutomation.evaluateCompositeGain(
+            val baseGain = VolumeAutomation.evaluateCompositeGain(
                 master = masterVolume,
                 track = trackVolume,
                 clip = clipVolume,
                 projectTimeMs = projectMs,
                 clipStartMs = clipProjectStartMs
             )
+            val stemGain = when {
+                stemMutedBySolo -> 0f
+                stemVolume != null -> stemVolume.evaluateGain(localMs)
+                else -> 1f
+            }
+            val gain = (baseGain * stemGain).coerceIn(0f, 3.0f)
 
             for (c in 0 until channels) {
                 val sampleShort = inputBuffer.short

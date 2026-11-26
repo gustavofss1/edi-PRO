@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -29,9 +31,11 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Title
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -570,6 +574,8 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.TEXT, "Texto", Icons.Default.Title),
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
         Triple(ActiveToolTab.VOLUME, "Volume", Icons.Default.VolumeUp),
+        Triple(ActiveToolTab.VOICE_FX, "Voz FX", Icons.Default.RecordVoiceOver),
+        Triple(ActiveToolTab.STEMS, "4 Faixas", Icons.Default.Tune),
         Triple(ActiveToolTab.AI_VOICE, "IA Voz", Icons.Default.AutoAwesome)
     )
 
@@ -578,8 +584,9 @@ fun BottomEditorToolbar(
             .fillMaxWidth()
             .background(EdiColors.BgCanvas)
             .border(0.5.dp, EdiColors.BorderSubtle)
-            .padding(vertical = 8.dp, horizontal = 4.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+            .horizontalScroll(rememberScrollState())
+            .padding(vertical = 8.dp, horizontal = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         tools.forEach { (tab, label, icon) ->
@@ -587,6 +594,8 @@ fun BottomEditorToolbar(
             val tint = when {
                 isSelected -> EdiColors.AccentCyan
                 tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
+                tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
+                tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber
                 else -> EdiColors.TextPrimary
             }
 
@@ -600,7 +609,7 @@ fun BottomEditorToolbar(
                             onToolSelected(tab)
                         }
                     }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(

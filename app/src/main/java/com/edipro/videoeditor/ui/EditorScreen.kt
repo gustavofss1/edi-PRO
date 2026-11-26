@@ -62,8 +62,10 @@ import com.edipro.videoeditor.ui.components.LayerAddItemDialog
 import com.edipro.videoeditor.ui.components.LayerToolPanel
 import com.edipro.videoeditor.ui.components.MultiTrackTimeline
 import com.edipro.videoeditor.ui.components.PreviewViewport
+import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
 import com.edipro.videoeditor.ui.components.TrimToolPanel
+import com.edipro.videoeditor.ui.components.VoiceFxToolPanel
 import com.edipro.videoeditor.ui.components.VolumeKeyframePanel
 import com.edipro.videoeditor.ui.theme.EdiColors
 import com.edipro.videoeditor.viewmodel.EditorViewModel
@@ -74,6 +76,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val context = LocalContext.current
     val state by viewModel.projectState.collectAsState()
     val aiState by viewModel.aiState.collectAsState()
+    val voiceFxState by viewModel.voiceFxState.collectAsState()
+    val stemsState by viewModel.stemsState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
     val canRedo by viewModel.canRedo.collectAsState()
@@ -247,6 +251,47 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onSeekLocalTime = { localMs ->
                             val baseOffset = state.playheadMs - volCtx.localTimeMs
                             viewModel.seekTo((baseOffset + localMs).coerceAtLeast(0L))
+                        },
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.VOICE_FX -> {
+                    val (targetName, activeEffect, _) = viewModel.resolveVoiceFxTargetInfo(state)
+                    VoiceFxToolPanel(
+                        fxState = voiceFxState,
+                        targetClipName = targetName,
+                        activeEffectOnClip = activeEffect,
+                        onSelectAndApplyEffect = viewModel::applyVoiceEffectToSelected,
+                        onIntensityChange = viewModel::setVoiceFxIntensity,
+                        onPreviewEffect = viewModel::previewSelectedVoiceEffect,
+                        onStopPreview = viewModel::stopAiPreview,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.STEMS -> {
+                    val stemsCtx = viewModel.resolveActiveStemsContext(state)
+                    ScNetStemsToolPanel(
+                        stemsState = stemsState,
+                        stemsContext = stemsCtx,
+                        playheadProjectMs = state.playheadMs,
+                        onSelectVariant = viewModel::selectScNetVariant,
+                        onToggleKeepOriginal = viewModel::setKeepOriginalAudioWithStems,
+                        onDownloadModel = viewModel::downloadScNetModel,
+                        onRunSeparation = viewModel::separateSelectedClipWithScNet,
+                        onRemoveSeparation = viewModel::removeStemSeparationFromSelected,
+                        onSelectStemForKeyframes = viewModel::selectStemForKeyframes,
+                        onStemVolumeChange = viewModel::setStemVolumeGain,
+                        onToggleStemMute = viewModel::toggleStemMute,
+                        onToggleStemSolo = viewModel::toggleStemSolo,
+                        onAddStemKeyframe = viewModel::addOrUpdateStemKeyframeAtPlayhead,
+                        onRemoveStemKeyframe = viewModel::removeStemKeyframeAtPlayhead,
+                        onClearStemKeyframes = viewModel::clearStemKeyframes,
+                        onPrevStemKeyframe = viewModel::jumpToPreviousStemKeyframe,
+                        onNextStemKeyframe = viewModel::jumpToNextStemKeyframe,
+                        onSeekLocalTime = { localMs ->
+                            viewModel.seekTo((stemsCtx.clipStartMs + localMs).coerceAtLeast(0L))
                         },
                         onClose = viewModel::closeActiveTool
                     )

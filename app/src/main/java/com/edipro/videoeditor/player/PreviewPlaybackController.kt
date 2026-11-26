@@ -40,10 +40,37 @@ class PreviewPlaybackController(private val context: Context) {
     fun syncState(state: ProjectState, forceSeek: Boolean = false) {
         val activeMain = state.activeMainClipAt(state.playheadMs)
 
+        val activeAudioIds = mutableSetOf<String>()
+
+        fun resolveCustomAudioPath(voiceFxPath: String?, enhancedPath: String?): String? {
+            if (!voiceFxPath.isNullOrBlank() && File(voiceFxPath).exists()) return voiceFxPath
+            if (!enhancedPath.isNullOrBlank() && File(enhancedPath).exists()) return enhancedPath
+            return null
+        }
+
+        fun syncStems(
+            clipId: String,
+            stems: com.edipro.videoeditor.model.StemSeparationData,
+            clipLocalTimelineMs: Long,
+            localMediaPosMs: Long,
+            baseCompositeGain: Float
+        ) {
+            for (stem in stems.allStems()) {
+                val f = File(stem.wavPath)
+                if (!f.exists()) continue
+                val key = "${clipId}_stem_${stem.kind.name}"
+                activeAudioIds.add(key)
+                val stemGain = stems.effectiveStemGain(stem.kind, clipLocalTimelineMs)
+                val finalGain = (baseCompositeGain * stemGain).coerceIn(0f, 1f)
+                syncSecondaryAudio(key, Uri.fromFile(f), localMediaPosMs, finalGain, state.isPlaying, forceSeek)
+            }
+        }
+
         // 1. Main Video Track sync
         if (activeMain != null && activeMain.first.kind == MediaKind.VIDEO) {
             val (clip, clipStartMs) = activeMain
-            val localMediaPosMs = (state.playheadMs - clipStartMs + clip.trimStartMs)
+            val clipLocalTimelineMs = (state.playheadMs - clipStartMs).coerceAtLeast(0L)
+            val localMediaPosMs = (clipLocalTimelineMs + clip.trimStartMs)
                 .coerceIn(clip.trimStartMs, clip.trimEndMs)
 
             if (loadedMainClipId != clip.id || loadedMainUri != clip.uriString) {
@@ -64,14 +91,17 @@ class PreviewPlaybackController(private val context: Context) {
                 clipStartMs = clipStartMs
             )
 
-            val hasEnhanced = !clip.enhancedAudioPath.isNullOrBlank() && File(clip.enhancedAudioPath).exists()
-            if (hasEnhanced) {
-                // Mute raw video audio and play MossFormer2 enhanced WAV in sync
+            val customPath = resolveCustomAudioPath(clip.voiceEffectAudioPath, clip.enhancedAudioPath)
+            val replaceOriginalWithStems = clip.stems != null && !clip.stems.keepOriginalAudio
+
+            if (replaceOriginalWithStems) {
                 mainVideoPlayer.volume = 0f
-                val enhancedPath = clip.enhancedAudioPath!!
-                if (loadedEnhancedPath != enhancedPath) {
-                    loadedEnhancedPath = enhancedPath
-                    enhancedAudioPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(enhancedPath))))
+                enhancedAudioPlayer.playWhenReady = false
+            } else if (customPath != null) {
+                mainVideoPlayer.volume = 0f
+                if (loadedEnhancedPath != customPath) {
+                    loadedEnhancedPath = customPath
+                    enhancedAudioPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(customPath))))
                     enhancedAudioPlayer.prepare()
                     enhancedAudioPlayer.seekTo(localMediaPosMs)
                 } else if (forceSeek || abs(enhancedAudioPlayer.currentPosition - localMediaPosMs) > 220L) {
@@ -84,6 +114,10 @@ class PreviewPlaybackController(private val context: Context) {
                 mainVideoPlayer.volume = effectiveGain.coerceIn(0f, 1f)
             }
 
+            if (clip.stems != null) {
+                syncStems(clip.id, clip.stems, clipLocalTimelineMs, localMediaPosMs, effectiveGain)
+            }
+
             mainVideoPlayer.playWhenReady = state.isPlaying
         } else {
             mainVideoPlayer.playWhenReady = false
@@ -91,17 +125,10 @@ class PreviewPlaybackController(private val context: Context) {
         }
 
         // 2. Audio Track & Video Overlay audio sync
-        val activeAudioIds = mutableSetOf<String>()
-
         for (audioClip in state.audioClips) {
             if (state.playheadMs in audioClip.startMs until audioClip.endMs) {
-                activeAudioIds.add(audioClip.id)
-                val uri = if (!audioClip.enhancedAudioPath.isNullOrBlank() && File(audioClip.enhancedAudioPath).exists()) {
-                    Uri.fromFile(File(audioClip.enhancedAudioPath))
-                } else {
-                    audioClip.uriString.toUri()
-                }
-                val localPos = (state.playheadMs - audioClip.startMs + audioClip.trimStartMs)
+                val clipLocalTimelineMs = (state.playheadMs - audioClip.startMs).coerceAtLeast(0L)
+                val localPos = (clipLocalTimelineMs + audioClip.trimStartMs)
                     .coerceIn(audioClip.trimStartMs, audioClip.trimEndMs)
                 val gain = VolumeAutomation.evaluateCompositeGain(
                     master = state.masterVolume,
@@ -110,7 +137,16 @@ class PreviewPlaybackController(private val context: Context) {
                     projectTimeMs = state.playheadMs,
                     clipStartMs = audioClip.startMs
                 )
-                syncSecondaryAudio(audioClip.id, uri, localPos, gain, state.isPlaying, forceSeek)
+                val replaceWithStems = audioClip.stems != null && !audioClip.stems.keepOriginalAudio
+                if (!replaceWithStems) {
+                    activeAudioIds.add(audioClip.id)
+                    val customPath = resolveCustomAudioPath(audioClip.voiceEffectAudioPath, audioClip.enhancedAudioPath)
+                    val uri = if (customPath != null) Uri.fromFile(File(customPath)) else audioClip.uriString.toUri()
+                    syncSecondaryAudio(audioClip.id, uri, localPos, gain, state.isPlaying, forceSeek)
+                }
+                if (audioClip.stems != null) {
+                    syncStems(audioClip.id, audioClip.stems, clipLocalTimelineMs, localPos, gain)
+                }
             }
         }
 
@@ -120,13 +156,8 @@ class PreviewPlaybackController(private val context: Context) {
                 if (item.type == OverlayType.VIDEO && item.uriString != null &&
                     state.playheadMs in item.startMs until item.endMs
                 ) {
-                    activeAudioIds.add(item.id)
-                    val uri = if (!item.enhancedAudioPath.isNullOrBlank() && File(item.enhancedAudioPath).exists()) {
-                        Uri.fromFile(File(item.enhancedAudioPath))
-                    } else {
-                        item.uriString.toUri()
-                    }
-                    val localPos = (state.playheadMs - item.startMs + item.trimStartMs)
+                    val clipLocalTimelineMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
+                    val localPos = (clipLocalTimelineMs + item.trimStartMs)
                         .coerceIn(item.trimStartMs, item.trimEndMs)
                     val gain = VolumeAutomation.evaluateCompositeGain(
                         master = state.masterVolume,
@@ -135,7 +166,16 @@ class PreviewPlaybackController(private val context: Context) {
                         projectTimeMs = state.playheadMs,
                         clipStartMs = item.startMs
                     )
-                    syncSecondaryAudio(item.id, uri, localPos, gain, state.isPlaying, forceSeek)
+                    val replaceWithStems = item.stems != null && !item.stems.keepOriginalAudio
+                    if (!replaceWithStems) {
+                        activeAudioIds.add(item.id)
+                        val customPath = resolveCustomAudioPath(item.voiceEffectAudioPath, item.enhancedAudioPath)
+                        val uri = if (customPath != null) Uri.fromFile(File(customPath)) else item.uriString.toUri()
+                        syncSecondaryAudio(item.id, uri, localPos, gain, state.isPlaying, forceSeek)
+                    }
+                    if (item.stems != null) {
+                        syncStems(item.id, item.stems, clipLocalTimelineMs, localPos, gain)
+                    }
                 }
             }
         }

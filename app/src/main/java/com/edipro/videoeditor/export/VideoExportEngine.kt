@@ -94,14 +94,65 @@ class VideoExportEngine(private val context: Context) {
 
             val sequences = mutableListOf<EditedMediaItemSequence>()
 
+            // Helper to schedule SCNet 4 stems for any clip
+            fun addStemSequences(
+                stems: com.edipro.videoeditor.model.StemSeparationData,
+                clipStartMs: Long,
+                trimStartMs: Long,
+                trimEndMs: Long,
+                trackVol: com.edipro.videoeditor.model.VolumeAutomation,
+                clipVol: com.edipro.videoeditor.model.VolumeAutomation
+            ) {
+                val anySolo = stems.allStems().any { it.isSolo }
+                for (stem in stems.allStems()) {
+                    val f = File(stem.wavPath)
+                    if (!f.exists()) continue
+                    val mutedBySolo = anySolo && !stem.isSolo
+                    if (mutedBySolo || stem.volumeAutomation.isMuted) continue
+                    val stemMedia = MediaItem.Builder()
+                        .setUri(Uri.fromFile(f))
+                        .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(trimStartMs)
+                                .setEndPositionMs(trimEndMs)
+                                .build()
+                        )
+                        .build()
+                    val stemProc = KeyframeVolumeAudioProcessor(
+                        masterVolume = state.masterVolume,
+                        trackVolume = trackVol,
+                        clipVolume = clipVol,
+                        clipProjectStartMs = clipStartMs,
+                        stemVolume = stem.volumeAutomation,
+                        stemMutedBySolo = mutedBySolo
+                    )
+                    val editedStem = EditedMediaItem.Builder(stemMedia)
+                        .setRemoveVideo(true)
+                        .setEffects(Effects(listOf(stemProc), emptyList()))
+                        .build()
+                    val seq = EditedMediaItemSequence.Builder()
+                    if (clipStartMs > 0L) seq.addGap(clipStartMs * 1000L)
+                    seq.addItem(editedStem)
+                    sequences.add(seq.build())
+                }
+            }
+
+            fun resolveCustomAudioPath(voiceFxPath: String?, enhancedPath: String?): String? {
+                if (!voiceFxPath.isNullOrBlank() && File(voiceFxPath).exists()) return voiceFxPath
+                if (!enhancedPath.isNullOrBlank() && File(enhancedPath).exists()) return enhancedPath
+                return null
+            }
+
             // 1. Main Track video/photo sequence
             var mainCursorMs = 0L
             val mainEditedItems = mutableListOf<EditedMediaItem>()
-            val enhancedAudioItems = mutableListOf<Pair<Long, EditedMediaItem>>()
+            val extraAudioItems = mutableListOf<Pair<Long, EditedMediaItem>>()
+            val deferredStems = mutableListOf<() -> Unit>()
 
             for (clip in state.mainClips) {
-                val hasEnhancedAudio = !clip.enhancedAudioPath.isNullOrBlank() &&
-                    File(clip.enhancedAudioPath).exists()
+                val customAudioPath = resolveCustomAudioPath(clip.voiceEffectAudioPath, clip.enhancedAudioPath)
+                val replaceOriginalWithStems = clip.stems != null && !clip.stems.keepOriginalAudio
+                val useInlineMainAudio = clip.kind == MediaKind.VIDEO && customAudioPath == null && !replaceOriginalWithStems
 
                 val mediaItemBuilder = MediaItem.Builder()
                     .setUri(clip.uriString.toUri())
@@ -126,7 +177,7 @@ class VideoExportEngine(private val context: Context) {
                     OverlayEffect(listOf<TextureOverlay>(compositedOverlay))
                 )
 
-                val audioProcessors = if (clip.kind == MediaKind.VIDEO && !hasEnhancedAudio) {
+                val audioProcessors = if (useInlineMainAudio) {
                     listOf(
                         KeyframeVolumeAudioProcessor(
                             masterVolume = state.masterVolume,
@@ -140,7 +191,7 @@ class VideoExportEngine(private val context: Context) {
                 }
 
                 val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(clip.kind == MediaKind.IMAGE || hasEnhancedAudio)
+                    .setRemoveAudio(!useInlineMainAudio)
                     .setDurationUs(clip.durationMs * 1000L)
                     .setFrameRate(30)
                     .setEffects(Effects(audioProcessors, videoEffects))
@@ -148,9 +199,9 @@ class VideoExportEngine(private val context: Context) {
 
                 mainEditedItems.add(editedItem)
 
-                // If AI-enhanced WAV exists for this main clip, add it as a synchronized audio item
-                if (hasEnhancedAudio) {
-                    val wavUri = Uri.fromFile(File(clip.enhancedAudioPath!!))
+                // If voice FX or AI-enhanced WAV exists and original audio is kept, schedule it synced
+                if (customAudioPath != null && !replaceOriginalWithStems) {
+                    val wavUri = Uri.fromFile(File(customAudioPath))
                     val wavMedia = MediaItem.Builder()
                         .setUri(wavUri)
                         .setClippingConfiguration(
@@ -170,7 +221,23 @@ class VideoExportEngine(private val context: Context) {
                         .setRemoveVideo(true)
                         .setEffects(Effects(listOf(wavProcessor), emptyList()))
                         .build()
-                    enhancedAudioItems.add(mainCursorMs to wavEdited)
+                    extraAudioItems.add(mainCursorMs to wavEdited)
+                }
+
+                // If SCNet 4 stems exist, schedule them synced to mainCursorMs
+                if (clip.stems != null) {
+                    val startSnapshot = mainCursorMs
+                    val stemsSnapshot = clip.stems
+                    deferredStems.add {
+                        addStemSequences(
+                            stems = stemsSnapshot,
+                            clipStartMs = startSnapshot,
+                            trimStartMs = clip.trimStartMs,
+                            trimEndMs = clip.trimEndMs,
+                            trackVol = state.mainTrackVolume,
+                            clipVol = clip.volumeAutomation
+                        )
+                    }
                 }
 
                 mainCursorMs += clip.durationMs
@@ -178,83 +245,100 @@ class VideoExportEngine(private val context: Context) {
 
             sequences.add(EditedMediaItemSequence.Builder(mainEditedItems).build())
 
-            // 2. Synchronized AI-enhanced main clip audio tracks
-            for ((startMs, editedAudio) in enhancedAudioItems) {
+            // 2. Synchronized AI-enhanced / Voice FX main clip audio tracks
+            for ((startMs, editedAudio) in extraAudioItems) {
                 val builder = EditedMediaItemSequence.Builder()
                 if (startMs > 0L) builder.addGap(startMs * 1000L)
                 builder.addItem(editedAudio)
                 sequences.add(builder.build())
             }
+            deferredStems.forEach { it() }
 
-            // 3. Audio Track clips (each with Master x AudioTrack x AudioClip keyframe automation)
+            // 3. Audio Track clips (Master x AudioTrack x AudioClip + VoiceFX/AI + SCNet 4 stems)
             for (audioClip in state.audioClips) {
-                val useEnhanced = !audioClip.enhancedAudioPath.isNullOrBlank() &&
-                    File(audioClip.enhancedAudioPath).exists()
-                val uri = if (useEnhanced) {
-                    Uri.fromFile(File(audioClip.enhancedAudioPath!!))
-                } else {
-                    audioClip.uriString.toUri()
-                }
-                val item = MediaItem.Builder()
-                    .setUri(uri)
-                    .setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(audioClip.trimStartMs)
-                            .setEndPositionMs(audioClip.trimEndMs)
-                            .build()
-                    )
-                    .build()
-                val processor = KeyframeVolumeAudioProcessor(
-                    masterVolume = state.masterVolume,
-                    trackVolume = state.audioTrackVolume,
-                    clipVolume = audioClip.volumeAutomation,
-                    clipProjectStartMs = audioClip.startMs
-                )
-                val edited = EditedMediaItem.Builder(item)
-                    .setRemoveVideo(true)
-                    .setEffects(Effects(listOf(processor), emptyList()))
-                    .build()
-                val seqBuilder = EditedMediaItemSequence.Builder()
-                if (audioClip.startMs > 0L) seqBuilder.addGap(audioClip.startMs * 1000L)
-                seqBuilder.addItem(edited)
-                sequences.add(seqBuilder.build())
-            }
-
-            // 4. Overlay Layer Video audio tracks (with Master x LayerTrack x OverlayItem keyframes)
-            for (track in state.overlayTracks) {
-                if (!track.isVisible) continue
-                for (overlay in track.items) {
-                    if (overlay.type != OverlayType.VIDEO || overlay.uriString == null) continue
-                    val useEnhanced = !overlay.enhancedAudioPath.isNullOrBlank() &&
-                        File(overlay.enhancedAudioPath).exists()
-                    val uri = if (useEnhanced) {
-                        Uri.fromFile(File(overlay.enhancedAudioPath!!))
-                    } else {
-                        overlay.uriString.toUri()
-                    }
+                val customPath = resolveCustomAudioPath(audioClip.voiceEffectAudioPath, audioClip.enhancedAudioPath)
+                val replaceWithStems = audioClip.stems != null && !audioClip.stems.keepOriginalAudio
+                if (!replaceWithStems) {
+                    val uri = if (customPath != null) Uri.fromFile(File(customPath)) else audioClip.uriString.toUri()
                     val item = MediaItem.Builder()
                         .setUri(uri)
                         .setClippingConfiguration(
                             MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionMs(overlay.trimStartMs)
-                                .setEndPositionMs(overlay.trimEndMs)
+                                .setStartPositionMs(audioClip.trimStartMs)
+                                .setEndPositionMs(audioClip.trimEndMs)
                                 .build()
                         )
                         .build()
                     val processor = KeyframeVolumeAudioProcessor(
                         masterVolume = state.masterVolume,
-                        trackVolume = track.volumeAutomation,
-                        clipVolume = overlay.volumeAutomation,
-                        clipProjectStartMs = overlay.startMs
+                        trackVolume = state.audioTrackVolume,
+                        clipVolume = audioClip.volumeAutomation,
+                        clipProjectStartMs = audioClip.startMs
                     )
                     val edited = EditedMediaItem.Builder(item)
                         .setRemoveVideo(true)
                         .setEffects(Effects(listOf(processor), emptyList()))
                         .build()
                     val seqBuilder = EditedMediaItemSequence.Builder()
-                    if (overlay.startMs > 0L) seqBuilder.addGap(overlay.startMs * 1000L)
+                    if (audioClip.startMs > 0L) seqBuilder.addGap(audioClip.startMs * 1000L)
                     seqBuilder.addItem(edited)
                     sequences.add(seqBuilder.build())
+                }
+                if (audioClip.stems != null) {
+                    addStemSequences(
+                        stems = audioClip.stems,
+                        clipStartMs = audioClip.startMs,
+                        trimStartMs = audioClip.trimStartMs,
+                        trimEndMs = audioClip.trimEndMs,
+                        trackVol = state.audioTrackVolume,
+                        clipVol = audioClip.volumeAutomation
+                    )
+                }
+            }
+
+            // 4. Overlay Layer Video audio tracks (Master x LayerTrack x OverlayItem + VoiceFX/AI + SCNet 4 stems)
+            for (track in state.overlayTracks) {
+                if (!track.isVisible) continue
+                for (overlay in track.items) {
+                    if (overlay.type != OverlayType.VIDEO || overlay.uriString == null) continue
+                    val customPath = resolveCustomAudioPath(overlay.voiceEffectAudioPath, overlay.enhancedAudioPath)
+                    val replaceWithStems = overlay.stems != null && !overlay.stems.keepOriginalAudio
+                    if (!replaceWithStems) {
+                        val uri = if (customPath != null) Uri.fromFile(File(customPath)) else overlay.uriString.toUri()
+                        val item = MediaItem.Builder()
+                            .setUri(uri)
+                            .setClippingConfiguration(
+                                MediaItem.ClippingConfiguration.Builder()
+                                    .setStartPositionMs(overlay.trimStartMs)
+                                    .setEndPositionMs(overlay.trimEndMs)
+                                    .build()
+                            )
+                            .build()
+                        val processor = KeyframeVolumeAudioProcessor(
+                            masterVolume = state.masterVolume,
+                            trackVolume = track.volumeAutomation,
+                            clipVolume = overlay.volumeAutomation,
+                            clipProjectStartMs = overlay.startMs
+                        )
+                        val edited = EditedMediaItem.Builder(item)
+                            .setRemoveVideo(true)
+                            .setEffects(Effects(listOf(processor), emptyList()))
+                            .build()
+                        val seqBuilder = EditedMediaItemSequence.Builder()
+                        if (overlay.startMs > 0L) seqBuilder.addGap(overlay.startMs * 1000L)
+                        seqBuilder.addItem(edited)
+                        sequences.add(seqBuilder.build())
+                    }
+                    if (overlay.stems != null) {
+                        addStemSequences(
+                            stems = overlay.stems,
+                            clipStartMs = overlay.startMs,
+                            trimStartMs = overlay.trimStartMs,
+                            trimEndMs = overlay.trimEndMs,
+                            trackVol = track.volumeAutomation,
+                            clipVol = overlay.volumeAutomation
+                        )
+                    }
                 }
             }
 

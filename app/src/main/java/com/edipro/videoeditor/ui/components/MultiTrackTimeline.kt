@@ -660,7 +660,29 @@ private fun MainTrackClipBlock(
                         Text("IA", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                     }
                 }
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.voiceEffect != com.edipro.videoeditor.model.VoiceEffectType.NONE) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentAmber)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text(clip.voiceEffect.label, color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.stems != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentPurple)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("4 Faixas", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
             }
             Text(
                 text = clip.displayName,

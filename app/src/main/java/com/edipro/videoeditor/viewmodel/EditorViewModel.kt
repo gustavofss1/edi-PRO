@@ -7,6 +7,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.edipro.videoeditor.ai.HuggingFaceModelManager
 import com.edipro.videoeditor.ai.MossFormer2VoiceEnhancer
+import com.edipro.videoeditor.ai.ScNetModelManager
+import com.edipro.videoeditor.ai.ScNetStemSeparator
+import com.edipro.videoeditor.ai.VoiceEffectsProcessor
 import com.edipro.videoeditor.export.VideoExportEngine
 import com.edipro.videoeditor.media.MediaMetadataHelper
 import com.edipro.videoeditor.model.ActiveToolTab
@@ -22,9 +25,15 @@ import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.ScNetModelVariant
 import com.edipro.videoeditor.model.SelectionTarget
+import com.edipro.videoeditor.model.StemKind
+import com.edipro.videoeditor.model.StemSeparationData
+import com.edipro.videoeditor.model.StemSeparationUiState
 import com.edipro.videoeditor.model.TextStyleConfig
 import com.edipro.videoeditor.model.TrackReference
+import com.edipro.videoeditor.model.VoiceEffectType
+import com.edipro.videoeditor.model.VoiceFxUiState
 import com.edipro.videoeditor.model.VolumeAutomation
 import com.edipro.videoeditor.model.VolumeScope
 import com.edipro.videoeditor.player.PreviewPlaybackController
@@ -49,12 +58,24 @@ data class ActiveVolumeContext(
     val available: Boolean
 )
 
+data class ActiveStemsContext(
+    val targetId: String?,
+    val targetName: String,
+    val stems: StemSeparationData?,
+    val clipStartMs: Long,
+    val localTimeMs: Long,
+    val durationMs: Long
+)
+
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     val playbackController = PreviewPlaybackController(appContext)
     private val modelManager = HuggingFaceModelManager(appContext)
     private val voiceEnhancer = MossFormer2VoiceEnhancer(appContext, modelManager)
+    private val voiceEffectsProcessor = VoiceEffectsProcessor(appContext)
+    private val scNetModelManager = ScNetModelManager(appContext)
+    private val scNetSeparator = ScNetStemSeparator(appContext, scNetModelManager)
     private val exportEngine = VideoExportEngine(appContext)
 
     private val _projectState = MutableStateFlow(ProjectState())
@@ -66,6 +87,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
     )
     val aiState: StateFlow<AiVoiceUiState> = _aiState.asStateFlow()
+
+    private val _voiceFxState = MutableStateFlow(VoiceFxUiState())
+    val voiceFxState: StateFlow<VoiceFxUiState> = _voiceFxState.asStateFlow()
+
+    private val _stemsState = MutableStateFlow(
+        StemSeparationUiState(
+            scnetStatus = if (scNetModelManager.isModelReady(ScNetModelVariant.SCNET)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+            scnetLargeStatus = if (scNetModelManager.isModelReady(ScNetModelVariant.SCNET_LARGE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val stemsState: StateFlow<StemSeparationUiState> = _stemsState.asStateFlow()
 
     private val _exportState = MutableStateFlow(ExportUiState())
     val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
@@ -433,13 +465,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val firstPart = clip.copy(
                     trimEndMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset)
+                    volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset),
+                    stems = clip.stems?.sliceForClip(0L, splitOffset)
                 )
                 val secondDuration = clip.durationMs - splitOffset
                 val secondPart = clip.copy(
                     id = UUID.randomUUID().toString(),
                     trimStartMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration)
+                    volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration),
+                    stems = clip.stems?.sliceForClip(splitOffset, secondDuration)
                 )
                 commitMutation { s ->
                     val mutable = s.mainClips.toMutableList()
@@ -461,14 +495,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val firstPart = clip.copy(
                     trimEndMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset)
+                    volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset),
+                    stems = clip.stems?.sliceForClip(0L, splitOffset)
                 )
                 val secondDuration = clip.durationMs - splitOffset
                 val secondPart = clip.copy(
                     id = UUID.randomUUID().toString(),
                     startMs = playhead,
                     trimStartMs = clip.trimStartMs + splitOffset,
-                    volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration)
+                    volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration),
+                    stems = clip.stems?.sliceForClip(splitOffset, secondDuration)
                 )
                 commitMutation { s ->
                     val mutable = s.audioClips.toMutableList()
@@ -491,14 +527,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val firstPart = item.copy(
                     trimEndMs = item.trimStartMs + splitOffset,
-                    volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffset)
+                    volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffset),
+                    stems = item.stems?.sliceForClip(0L, splitOffset)
                 )
                 val secondDuration = item.durationMs - splitOffset
                 val secondPart = item.copy(
                     id = UUID.randomUUID().toString(),
                     startMs = playhead,
                     trimStartMs = item.trimStartMs + splitOffset,
-                    volumeAutomation = item.volumeAutomation.sliceForClip(splitOffset, secondDuration)
+                    volumeAutomation = item.volumeAutomation.sliceForClip(splitOffset, secondDuration),
+                    stems = item.stems?.sliceForClip(splitOffset, secondDuration)
                 )
                 commitMutation { s ->
                     val updatedTracks = s.overlayTracks.map { t ->
@@ -1188,6 +1226,401 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 overlayTracks = state.overlayTracks.map { t ->
                     t.copy(items = t.items.map { item ->
                         if (item.id == id) item.copy(enhancedAudioPath = wavPath, aiMixAmount = mix, aiSpeechBoost = boost) else item
+                    })
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Voice Effects (Esquilo / Gigante / Robô / Eco)
+    // -------------------------------------------------------------------------
+
+    fun setVoiceFxIntensity(intensity: Float) {
+        _voiceFxState.update { it.copy(intensity = intensity.coerceIn(0.1f, 1.0f)) }
+    }
+
+    fun resolveVoiceFxTargetInfo(state: ProjectState = _projectState.value): Triple<String, VoiceEffectType, String?> {
+        val target = resolveAiTarget(state) ?: return Triple("Nenhum clipe com áudio", VoiceEffectType.NONE, null)
+        val id = target.first
+        state.mainClips.firstOrNull { it.id == id }?.let {
+            return Triple(it.displayName, it.voiceEffect, it.voiceEffectAudioPath)
+        }
+        state.audioClips.firstOrNull { it.id == id }?.let {
+            return Triple(it.displayName, it.voiceEffect, it.voiceEffectAudioPath)
+        }
+        state.overlayTracks.flatMap { it.items }.firstOrNull { it.id == id }?.let {
+            return Triple(it.displayName, it.voiceEffect, it.voiceEffectAudioPath)
+        }
+        return Triple("Clipe", VoiceEffectType.NONE, null)
+    }
+
+    fun applyVoiceEffectToSelected(effect: VoiceEffectType) {
+        val state = _projectState.value
+        val target = resolveAiTarget(state)
+        if (target == null) {
+            showToast("Selecione um vídeo ou áudio na timeline para aplicar o efeito de voz.")
+            return
+        }
+        val (targetId, rawUri) = target
+        val intensity = _voiceFxState.value.intensity
+
+        if (effect == VoiceEffectType.NONE) {
+            applyVoiceFxToTarget(targetId, VoiceEffectType.NONE, intensity, null)
+            _voiceFxState.update { it.copy(selectedEffect = VoiceEffectType.NONE, lastError = null, statusText = "Voz original restaurada.") }
+            showToast("Efeito de voz removido.")
+            return
+        }
+
+        // If AI-enhanced WAV exists for this clip, apply voice effect cleanly on top of denoised voice
+        val enhancedPath = resolveEnhancedPathForId(state, targetId)
+        val sourceUri = if (!enhancedPath.isNullOrBlank() && File(enhancedPath).exists()) {
+            Uri.fromFile(File(enhancedPath))
+        } else {
+            rawUri
+        }
+
+        pausePlayback()
+        viewModelScope.launch {
+            _voiceFxState.update {
+                it.copy(
+                    selectedEffect = effect,
+                    isProcessing = true,
+                    progress = 0.05f,
+                    statusText = "Preparando efeito ${effect.label}...",
+                    lastError = null
+                )
+            }
+            val result = voiceEffectsProcessor.applyVoiceEffect(
+                clipId = targetId,
+                sourceUri = sourceUri,
+                effect = effect,
+                intensity = intensity,
+                onProgress = { p, msg ->
+                    _voiceFxState.update { it.copy(progress = p, statusText = msg) }
+                }
+            )
+            result.fold(
+                onSuccess = { wavFile ->
+                    applyVoiceFxToTarget(targetId, effect, intensity, wavFile?.absolutePath)
+                    _voiceFxState.update {
+                        it.copy(
+                            isProcessing = false,
+                            progress = 1f,
+                            statusText = "Efeito ${effect.label} ativo!"
+                        )
+                    }
+                    showToast("Efeito ${effect.label} aplicado!")
+                },
+                onFailure = { err ->
+                    _voiceFxState.update {
+                        it.copy(
+                            isProcessing = false,
+                            lastError = err.message ?: "Erro ao aplicar efeito de voz."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun previewSelectedVoiceEffect() {
+        val (_, _, wavPath) = resolveVoiceFxTargetInfo(_projectState.value)
+        if (!wavPath.isNullOrBlank() && File(wavPath).exists()) {
+            playbackController.playCompareAudio(Uri.fromFile(File(wavPath)))
+        } else {
+            val target = resolveAiTarget(_projectState.value) ?: return
+            playbackController.playCompareAudio(target.second)
+        }
+    }
+
+    private fun applyVoiceFxToTarget(id: String, effect: VoiceEffectType, intensity: Float, wavPath: String?) {
+        commitMutation { state ->
+            state.copy(
+                mainClips = state.mainClips.map { c ->
+                    if (c.id == id) c.copy(voiceEffect = effect, voiceEffectIntensity = intensity, voiceEffectAudioPath = wavPath) else c
+                },
+                audioClips = state.audioClips.map { c ->
+                    if (c.id == id) c.copy(voiceEffect = effect, voiceEffectIntensity = intensity, voiceEffectAudioPath = wavPath) else c
+                },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { item ->
+                        if (item.id == id) item.copy(voiceEffect = effect, voiceEffectIntensity = intensity, voiceEffectAudioPath = wavPath) else item
+                    })
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // SCNet & SCNet-Large (starrytong) 4-Stem Separation + Per-Stem Keyframes
+    // -------------------------------------------------------------------------
+
+    fun selectScNetVariant(variant: ScNetModelVariant) {
+        _stemsState.update { it.copy(selectedVariant = variant, lastError = null) }
+    }
+
+    fun selectStemForKeyframes(kind: StemKind) {
+        _stemsState.update { it.copy(selectedStemForKeyframes = kind) }
+    }
+
+    fun setKeepOriginalAudioWithStems(keepOriginal: Boolean) {
+        _stemsState.update { it.copy(keepOriginalOption = keepOriginal) }
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val targetId = ctx.targetId
+        if (targetId != null && ctx.stems != null) {
+            mutateTargetStems(targetId, recordUndo = true) { it.copy(keepOriginalAudio = keepOriginal) }
+        }
+    }
+
+    fun downloadScNetModel(variant: ScNetModelVariant = _stemsState.value.selectedVariant) {
+        val currentStatus = when (variant) {
+            ScNetModelVariant.SCNET -> _stemsState.value.scnetStatus
+            ScNetModelVariant.SCNET_LARGE -> _stemsState.value.scnetLargeStatus
+        }
+        if (currentStatus is AiModelStatus.Downloading) return
+
+        viewModelScope.launch {
+            updateScNetModelStatus(variant, AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb))
+            val res = scNetModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                updateScNetModelStatus(variant, AiModelStatus.Downloading(progress, dlMb, totalMb))
+            }
+            res.fold(
+                onSuccess = {
+                    updateScNetModelStatus(variant, AiModelStatus.Ready)
+                    showToast("${variant.shortLabel} pronto para uso offline!")
+                },
+                onFailure = { err ->
+                    updateScNetModelStatus(variant, AiModelStatus.Error(err.message ?: "Erro ao baixar modelo"))
+                    _stemsState.update { it.copy(lastError = err.message) }
+                }
+            )
+        }
+    }
+
+    private fun updateScNetModelStatus(variant: ScNetModelVariant, status: AiModelStatus) {
+        _stemsState.update { s ->
+            when (variant) {
+                ScNetModelVariant.SCNET -> s.copy(scnetStatus = status)
+                ScNetModelVariant.SCNET_LARGE -> s.copy(scnetLargeStatus = status)
+            }
+        }
+    }
+
+    fun separateSelectedClipWithScNet() {
+        val state = _projectState.value
+        val target = resolveAiTarget(state)
+        if (target == null) {
+            showToast("Selecione um vídeo ou áudio na timeline para separar em 4 faixas.")
+            return
+        }
+        val variant = _stemsState.value.selectedVariant
+        if (!scNetModelManager.isModelReady(variant)) {
+            downloadScNetModel(variant)
+            return
+        }
+
+        val (targetId, sourceUri) = target
+        val keepOriginal = _stemsState.value.keepOriginalOption
+        pausePlayback()
+
+        viewModelScope.launch {
+            _stemsState.update {
+                it.copy(
+                    isSeparating = true,
+                    separationProgress = 0.02f,
+                    separationStage = "Iniciando ${variant.shortLabel}...",
+                    lastError = null
+                )
+            }
+            val result = scNetSeparator.separateClipTo4Stems(
+                clipId = targetId,
+                sourceUri = sourceUri,
+                variant = variant,
+                keepOriginalAudio = keepOriginal,
+                onProgress = { p, stage ->
+                    _stemsState.update { it.copy(separationProgress = p, separationStage = stage) }
+                }
+            )
+
+            result.fold(
+                onSuccess = { stemData ->
+                    setTargetStems(targetId, stemData)
+                    _stemsState.update {
+                        it.copy(
+                            isSeparating = false,
+                            separationProgress = 1f,
+                            separationStage = "4 faixas prontas: Vocal, Bateria, Baixo e Outros!"
+                        )
+                    }
+                    showToast("Áudio separado em 4 faixas com ${variant.shortLabel}!")
+                },
+                onFailure = { err ->
+                    _stemsState.update {
+                        it.copy(
+                            isSeparating = false,
+                            lastError = err.message ?: "Erro ao separar faixas com SCNet."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun removeStemSeparationFromSelected() {
+        val targetId = resolveActiveStemsContext(_projectState.value).targetId ?: return
+        setTargetStems(targetId, null)
+        showToast("Separação de 4 faixas removida. Áudio original ativo.")
+    }
+
+    fun resolveActiveStemsContext(state: ProjectState = _projectState.value): ActiveStemsContext {
+        val target = resolveAiTarget(state) ?: return ActiveStemsContext(
+            targetId = null,
+            targetName = "Nenhum arquivo selecionado",
+            stems = null,
+            clipStartMs = 0L,
+            localTimeMs = 0L,
+            durationMs = 1000L
+        )
+        val id = target.first
+        state.mainClips.firstOrNull { it.id == id }?.let { c ->
+            val start = state.mainClipStartMs(c.id)
+            return ActiveStemsContext(
+                targetId = c.id,
+                targetName = c.displayName,
+                stems = c.stems,
+                clipStartMs = start,
+                localTimeMs = (state.playheadMs - start).coerceIn(0L, c.durationMs),
+                durationMs = c.durationMs
+            )
+        }
+        state.audioClips.firstOrNull { it.id == id }?.let { c ->
+            return ActiveStemsContext(
+                targetId = c.id,
+                targetName = c.displayName,
+                stems = c.stems,
+                clipStartMs = c.startMs,
+                localTimeMs = (state.playheadMs - c.startMs).coerceIn(0L, c.durationMs),
+                durationMs = c.durationMs
+            )
+        }
+        state.overlayTracks.flatMap { it.items }.firstOrNull { it.id == id }?.let { item ->
+            return ActiveStemsContext(
+                targetId = item.id,
+                targetName = item.displayName,
+                stems = item.stems,
+                clipStartMs = item.startMs,
+                localTimeMs = (state.playheadMs - item.startMs).coerceIn(0L, item.durationMs),
+                durationMs = item.durationMs
+            )
+        }
+        return ActiveStemsContext(null, "Nenhum arquivo selecionado", null, 0L, 0L, 1000L)
+    }
+
+    fun setStemVolumeGain(kind: StemKind, gain: Float) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        mutateTargetStems(id, recordUndo = false) { data ->
+            data.updateStem(kind) { stem ->
+                val env = stem.volumeAutomation
+                val updatedEnv = if (env.keyframes.isNotEmpty()) {
+                    env.upsertKeyframe(ctx.localTimeMs, gain)
+                } else {
+                    env.copy(baseGain = gain.coerceIn(VolumeAutomation.MIN_GAIN, VolumeAutomation.MAX_GAIN), isMuted = false)
+                }
+                stem.copy(volumeAutomation = updatedEnv)
+            }
+        }
+    }
+
+    fun toggleStemMute(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        mutateTargetStems(id, recordUndo = true) { data ->
+            data.updateStem(kind) { stem ->
+                stem.copy(volumeAutomation = stem.volumeAutomation.copy(isMuted = !stem.volumeAutomation.isMuted))
+            }
+        }
+    }
+
+    fun toggleStemSolo(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        mutateTargetStems(id, recordUndo = true) { data ->
+            data.updateStem(kind) { stem -> stem.copy(isSolo = !stem.isSolo) }
+        }
+    }
+
+    fun addOrUpdateStemKeyframeAtPlayhead(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        mutateTargetStems(id, recordUndo = true) { data ->
+            data.updateStem(kind) { stem ->
+                val curGain = stem.volumeAutomation.evaluateGain(ctx.localTimeMs)
+                stem.copy(volumeAutomation = stem.volumeAutomation.upsertKeyframe(ctx.localTimeMs, curGain))
+            }
+        }
+        showToast("Chave de volume criada em ${kind.label}!")
+    }
+
+    fun removeStemKeyframeAtPlayhead(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        mutateTargetStems(id, recordUndo = true) { data ->
+            data.updateStem(kind) { stem ->
+                stem.copy(volumeAutomation = stem.volumeAutomation.removeKeyframeAt(ctx.localTimeMs))
+            }
+        }
+    }
+
+    fun clearStemKeyframes(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        mutateTargetStems(id, recordUndo = true) { data ->
+            data.updateStem(kind) { stem ->
+                stem.copy(volumeAutomation = stem.volumeAutomation.clearKeyframes())
+            }
+        }
+    }
+
+    fun jumpToPreviousStemKeyframe(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val stems = ctx.stems ?: return
+        val prev = stems.stem(kind).volumeAutomation.previousKeyframe(ctx.localTimeMs) ?: return
+        seekTo(ctx.clipStartMs + prev.timeMs)
+    }
+
+    fun jumpToNextStemKeyframe(kind: StemKind) {
+        val ctx = resolveActiveStemsContext(_projectState.value)
+        val stems = ctx.stems ?: return
+        val next = stems.stem(kind).volumeAutomation.nextKeyframe(ctx.localTimeMs) ?: return
+        seekTo(ctx.clipStartMs + next.timeMs)
+    }
+
+    private fun setTargetStems(id: String, stems: StemSeparationData?) {
+        commitMutation { state ->
+            state.copy(
+                mainClips = state.mainClips.map { if (it.id == id) it.copy(stems = stems) else it },
+                audioClips = state.audioClips.map { if (it.id == id) it.copy(stems = stems) else it },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { if (it.id == id) it.copy(stems = stems) else it })
+                }
+            )
+        }
+    }
+
+    private fun mutateTargetStems(id: String, recordUndo: Boolean, transform: (StemSeparationData) -> StemSeparationData) {
+        commitMutation(recordUndo = recordUndo) { state ->
+            state.copy(
+                mainClips = state.mainClips.map { c ->
+                    if (c.id == id && c.stems != null) c.copy(stems = transform(c.stems)) else c
+                },
+                audioClips = state.audioClips.map { c ->
+                    if (c.id == id && c.stems != null) c.copy(stems = transform(c.stems)) else c
+                },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { item ->
+                        if (item.id == id && item.stems != null) item.copy(stems = transform(item.stems)) else item
                     })
                 }
             )

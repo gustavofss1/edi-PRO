@@ -78,6 +78,25 @@ data class ActiveBgRemovalContext(
     val cutout: com.edipro.videoeditor.model.BackgroundCutoutData?
 )
 
+data class ActiveSpeedContext(
+    val scope: com.edipro.videoeditor.model.SpeedScope,
+    val targetId: String?,
+    val title: String,
+    val subtitle: String,
+    val automation: com.edipro.videoeditor.model.SpeedAutomation,
+    val clipStartMs: Long,
+    val localOutputTimeMs: Long,
+    val localSourceTimeMs: Long,
+    val rawSourceDurationMs: Long,
+    val outputDurationMs: Long,
+    val sourceUri: Uri?,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
+    val rifeFrames: com.edipro.videoeditor.model.RifeInterpolationData?,
+    val hasSlowMotion: Boolean,
+    val available: Boolean
+)
+
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -89,6 +108,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val scNetSeparator = ScNetStemSeparator(appContext, scNetModelManager)
     private val bgRemovalModelManager = com.edipro.videoeditor.ai.BgRemovalModelManager(appContext)
     private val bgRemovalEngine = com.edipro.videoeditor.ai.BackgroundRemovalEngine(appContext, bgRemovalModelManager)
+    private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
+    private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
 
     private val _projectState = MutableStateFlow(ProjectState())
@@ -119,6 +140,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
     )
     val bgRemovalState: StateFlow<com.edipro.videoeditor.model.BgRemovalUiState> = _bgRemovalState.asStateFlow()
+
+    private val _speedState = MutableStateFlow(
+        com.edipro.videoeditor.model.SpeedUiState(
+            rifeLiteStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+            rifeFullStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V426_FULL)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val speedState: StateFlow<com.edipro.videoeditor.model.SpeedUiState> = _speedState.asStateFlow()
 
     private val _exportState = MutableStateFlow(ExportUiState())
     val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
@@ -1895,6 +1924,333 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     t.copy(items = t.items.map { item ->
                         if (item.id == id && item.cutout != null) item.copy(cutout = transform(item.cutout)) else item
                     })
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Speed Control (Geral & Clipe + Chaves / Speed Ramp) + RIFE AI Slow-Mo
+    // -------------------------------------------------------------------------
+
+    fun setSpeedScope(scope: com.edipro.videoeditor.model.SpeedScope) {
+        _projectState.update { it.copy(activeSpeedScope = scope) }
+    }
+
+    fun selectRifeVariant(variant: com.edipro.videoeditor.model.RifeModelVariant) {
+        _speedState.update { it.copy(selectedRifeVariant = variant, lastError = null) }
+    }
+
+    fun setRifeTargetFps(fps: Int) {
+        _speedState.update { it.copy(targetFps = fps.coerceIn(24, 60)) }
+    }
+
+    fun resolveActiveSpeedContext(state: ProjectState = _projectState.value): ActiveSpeedContext {
+        val totalDur = state.totalDurationMs().coerceAtLeast(1000L)
+        if (state.activeSpeedScope == com.edipro.videoeditor.model.SpeedScope.PROJECT) {
+            val activeMain = state.activeMainClipAt(state.playheadMs)?.first
+                ?: state.mainClips.firstOrNull { it.kind == MediaKind.VIDEO }
+            val anySlow = state.projectSpeed.hasSlowMotion() || (activeMain?.speedAutomation?.hasSlowMotion() == true)
+            return ActiveSpeedContext(
+                scope = com.edipro.videoeditor.model.SpeedScope.PROJECT,
+                targetId = activeMain?.id,
+                title = "Velocidade Geral (Projeto)",
+                subtitle = "Aplica a velocidade ao projeto todo (com chaves)",
+                automation = state.projectSpeed,
+                clipStartMs = 0L,
+                localOutputTimeMs = state.playheadMs.coerceIn(0L, totalDur),
+                localSourceTimeMs = state.playheadMs.coerceIn(0L, totalDur),
+                rawSourceDurationMs = totalDur,
+                outputDurationMs = totalDur,
+                sourceUri = activeMain?.uriString?.toUri(),
+                trimStartMs = activeMain?.trimStartMs ?: 0L,
+                trimEndMs = activeMain?.trimEndMs ?: 0L,
+                rifeFrames = activeMain?.rifeFrames,
+                hasSlowMotion = anySlow,
+                available = true
+            )
+        }
+
+        // Object / Clip scope
+        val selOverlay = (state.selection as? SelectionTarget.OverlayItemTarget)
+            ?.let { state.selectedOverlayItem()?.second }
+            ?.takeIf { it.type == OverlayType.VIDEO && it.uriString != null }
+        if (selOverlay != null) {
+            val localOut = (state.playheadMs - selOverlay.startMs).coerceIn(0L, selOverlay.durationMs)
+            val localSrc = selOverlay.speedAutomation.mapOutputToSourceMs(localOut, selOverlay.rawTrimDurationMs)
+            return ActiveSpeedContext(
+                scope = com.edipro.videoeditor.model.SpeedScope.OBJECT,
+                targetId = selOverlay.id,
+                title = selOverlay.displayName,
+                subtitle = "Vídeo de Camada selecionado",
+                automation = selOverlay.speedAutomation,
+                clipStartMs = selOverlay.startMs,
+                localOutputTimeMs = localOut,
+                localSourceTimeMs = localSrc,
+                rawSourceDurationMs = selOverlay.rawTrimDurationMs,
+                outputDurationMs = selOverlay.durationMs,
+                sourceUri = selOverlay.uriString?.toUri(),
+                trimStartMs = selOverlay.trimStartMs,
+                trimEndMs = selOverlay.trimEndMs,
+                rifeFrames = selOverlay.rifeFrames,
+                hasSlowMotion = selOverlay.speedAutomation.hasSlowMotion() || state.projectSpeed.hasSlowMotion(),
+                available = true
+            )
+        }
+
+        val mainClip = (state.selection as? SelectionTarget.MainClipTarget)
+            ?.let { sel -> state.mainClips.firstOrNull { it.id == sel.clipId && it.kind == MediaKind.VIDEO } }
+            ?: state.activeMainClipAt(state.playheadMs)?.first?.takeIf { it.kind == MediaKind.VIDEO }
+            ?: state.mainClips.firstOrNull { it.kind == MediaKind.VIDEO }
+
+        if (mainClip != null) {
+            val clipStart = state.mainClipStartMs(mainClip.id)
+            val localOut = (state.playheadMs - clipStart).coerceIn(0L, mainClip.durationMs)
+            val localSrc = mainClip.speedAutomation.mapOutputToSourceMs(localOut, mainClip.rawTrimDurationMs)
+            return ActiveSpeedContext(
+                scope = com.edipro.videoeditor.model.SpeedScope.OBJECT,
+                targetId = mainClip.id,
+                title = mainClip.displayName,
+                subtitle = "Clipe da Faixa Principal",
+                automation = mainClip.speedAutomation,
+                clipStartMs = clipStart,
+                localOutputTimeMs = localOut,
+                localSourceTimeMs = localSrc,
+                rawSourceDurationMs = mainClip.rawTrimDurationMs,
+                outputDurationMs = mainClip.durationMs,
+                sourceUri = mainClip.uriString.toUri(),
+                trimStartMs = mainClip.trimStartMs,
+                trimEndMs = mainClip.trimEndMs,
+                rifeFrames = mainClip.rifeFrames,
+                hasSlowMotion = mainClip.speedAutomation.hasSlowMotion() || state.projectSpeed.hasSlowMotion(),
+                available = true
+            )
+        }
+
+        return ActiveSpeedContext(
+            scope = com.edipro.videoeditor.model.SpeedScope.OBJECT,
+            targetId = null,
+            title = "Nenhum vídeo selecionado",
+            subtitle = "Adicione ou selecione um vídeo na timeline",
+            automation = com.edipro.videoeditor.model.SpeedAutomation(),
+            clipStartMs = 0L,
+            localOutputTimeMs = 0L,
+            localSourceTimeMs = 0L,
+            rawSourceDurationMs = 1000L,
+            outputDurationMs = 1000L,
+            sourceUri = null,
+            trimStartMs = 0L,
+            trimEndMs = 0L,
+            rifeFrames = null,
+            hasSlowMotion = false,
+            available = false
+        )
+    }
+
+    private fun mutateActiveSpeed(
+        recordUndo: Boolean = true,
+        transform: (com.edipro.videoeditor.model.SpeedAutomation, Long) -> com.edipro.videoeditor.model.SpeedAutomation
+    ) {
+        val ctx = resolveActiveSpeedContext(_projectState.value)
+        commitMutation(recordUndo = recordUndo) { state ->
+            if (state.activeSpeedScope == com.edipro.videoeditor.model.SpeedScope.PROJECT) {
+                state.copy(projectSpeed = transform(state.projectSpeed, state.playheadMs))
+            } else {
+                val id = ctx.targetId ?: return@commitMutation state
+                state.copy(
+                    mainClips = state.mainClips.map { c ->
+                        if (c.id == id) {
+                            val updated = transform(c.speedAutomation, ctx.localSourceTimeMs)
+                            // Invalidate stale RIFE cache when speed curve changes
+                            c.copy(speedAutomation = updated, rifeFrames = null)
+                        } else c
+                    },
+                    overlayTracks = state.overlayTracks.map { t ->
+                        t.copy(items = t.items.map { item ->
+                            if (item.id == id) {
+                                val updated = transform(item.speedAutomation, ctx.localSourceTimeMs)
+                                item.copy(speedAutomation = updated, rifeFrames = null)
+                            } else item
+                        })
+                    }
+                )
+            }
+        }
+    }
+
+    fun setActiveSpeedValue(speed: Float) {
+        mutateActiveSpeed(recordUndo = false) { env, localSrcMs ->
+            if (env.keyframes.isNotEmpty()) {
+                env.upsertKeyframe(localSrcMs, speed)
+            } else {
+                env.copy(baseSpeed = speed.coerceIn(
+                    com.edipro.videoeditor.model.SpeedAutomation.MIN_SPEED,
+                    com.edipro.videoeditor.model.SpeedAutomation.MAX_SPEED
+                ))
+            }
+        }
+    }
+
+    fun addOrUpdateSpeedKeyframeAtPlayhead() {
+        mutateActiveSpeed(recordUndo = true) { env, localSrcMs ->
+            val current = env.evaluateSpeedAtSource(localSrcMs)
+            env.upsertKeyframe(localSrcMs, current)
+        }
+        showToast("Chave de velocidade criada neste ponto!")
+    }
+
+    fun removeSpeedKeyframeAtPlayhead() {
+        mutateActiveSpeed(recordUndo = true) { env, localSrcMs ->
+            env.removeKeyframeAt(localSrcMs)
+        }
+    }
+
+    fun clearSpeedKeyframes() {
+        mutateActiveSpeed(recordUndo = true) { env, _ ->
+            env.clearKeyframes()
+        }
+    }
+
+    fun resetActiveSpeed() {
+        mutateActiveSpeed(recordUndo = true) { _, _ ->
+            com.edipro.videoeditor.model.SpeedAutomation(baseSpeed = 1.0f, keyframes = emptyList())
+        }
+    }
+
+    fun jumpToPreviousSpeedKeyframe() {
+        val ctx = resolveActiveSpeedContext(_projectState.value)
+        val prev = ctx.automation.previousKeyframe(ctx.localSourceTimeMs) ?: return
+        val outMs = ctx.automation.mapSourceToOutputMs(prev.sourceTimeMs, ctx.rawSourceDurationMs)
+        seekTo(ctx.clipStartMs + outMs)
+    }
+
+    fun jumpToNextSpeedKeyframe() {
+        val ctx = resolveActiveSpeedContext(_projectState.value)
+        val next = ctx.automation.nextKeyframe(ctx.localSourceTimeMs) ?: return
+        val outMs = ctx.automation.mapSourceToOutputMs(next.sourceTimeMs, ctx.rawSourceDurationMs)
+        seekTo(ctx.clipStartMs + outMs)
+    }
+
+    fun downloadRifeModel(variant: com.edipro.videoeditor.model.RifeModelVariant = _speedState.value.selectedRifeVariant) {
+        val cur = if (variant == com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE) {
+            _speedState.value.rifeLiteStatus
+        } else {
+            _speedState.value.rifeFullStatus
+        }
+        if (cur is AiModelStatus.Downloading) return
+
+        viewModelScope.launch {
+            updateRifeModelStatus(variant, AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb))
+            val res = rifeModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                updateRifeModelStatus(variant, AiModelStatus.Downloading(progress, dlMb, totalMb))
+            }
+            res.fold(
+                onSuccess = {
+                    updateRifeModelStatus(variant, AiModelStatus.Ready)
+                    showToast("${variant.shortLabel} pronto para câmera lenta suave offline!")
+                },
+                onFailure = { err ->
+                    updateRifeModelStatus(variant, AiModelStatus.Error(err.message ?: "Erro ao baixar RIFE"))
+                    _speedState.update { it.copy(lastError = err.message) }
+                }
+            )
+        }
+    }
+
+    private fun updateRifeModelStatus(
+        variant: com.edipro.videoeditor.model.RifeModelVariant,
+        status: AiModelStatus
+    ) {
+        _speedState.update { s ->
+            when (variant) {
+                com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE -> s.copy(rifeLiteStatus = status)
+                com.edipro.videoeditor.model.RifeModelVariant.RIFE_V426_FULL -> s.copy(rifeFullStatus = status)
+            }
+        }
+    }
+
+    fun runRifeFrameInterpolationOnSelected() {
+        val state = _projectState.value
+        val ctx = resolveActiveSpeedContext(state)
+        val targetId = ctx.targetId
+        val sourceUri = ctx.sourceUri
+        if (targetId == null || sourceUri == null) {
+            showToast("Selecione um vídeo na timeline para gerar quadros com IA.")
+            return
+        }
+        val variant = _speedState.value.selectedRifeVariant
+        if (!rifeModelManager.isModelReady(variant)) {
+            downloadRifeModel(variant)
+            return
+        }
+
+        val targetFps = _speedState.value.targetFps
+        val clipSpeed = state.mainClips.firstOrNull { it.id == targetId }?.speedAutomation
+            ?: state.overlayTracks.flatMap { it.items }.firstOrNull { it.id == targetId }?.speedAutomation
+            ?: com.edipro.videoeditor.model.SpeedAutomation()
+        val projectMult = state.projectSpeed.evaluateSpeedAtSource(ctx.clipStartMs)
+
+        pausePlayback()
+        viewModelScope.launch {
+            _speedState.update {
+                it.copy(
+                    isInterpolating = true,
+                    progress = 0.02f,
+                    stageText = "Iniciando ${variant.shortLabel}...",
+                    lastError = null
+                )
+            }
+
+            val result = rifeInterpolator.interpolateSlowMotionClip(
+                clipId = targetId,
+                sourceUri = sourceUri,
+                trimStartMs = ctx.trimStartMs,
+                trimEndMs = ctx.trimEndMs,
+                speedAutomation = clipSpeed,
+                projectSpeedMultiplier = projectMult,
+                variant = variant,
+                outputFps = targetFps,
+                onProgress = { p, stage ->
+                    _speedState.update { it.copy(progress = p, stageText = stage) }
+                }
+            )
+
+            result.fold(
+                onSuccess = { rifeData ->
+                    setTargetRifeFrames(targetId, rifeData)
+                    _speedState.update {
+                        it.copy(
+                            isInterpolating = false,
+                            progress = 1f,
+                            stageText = "Quadros gerados com ${variant.shortLabel} (${rifeData.outputFps} fps)!"
+                        )
+                    }
+                    showToast("Câmera lenta suave gerada com IA RIFE!")
+                },
+                onFailure = { err ->
+                    _speedState.update {
+                        it.copy(
+                            isInterpolating = false,
+                            lastError = err.message ?: "Erro ao gerar quadros com RIFE."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun removeRifeFromSelected() {
+        val targetId = resolveActiveSpeedContext(_projectState.value).targetId ?: return
+        setTargetRifeFrames(targetId, null)
+        showToast("Quadros interpolados removidos.")
+    }
+
+    private fun setTargetRifeFrames(id: String, data: com.edipro.videoeditor.model.RifeInterpolationData?) {
+        commitMutation { state ->
+            state.copy(
+                mainClips = state.mainClips.map { if (it.id == id) it.copy(rifeFrames = data) else it },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { if (it.id == id) it.copy(rifeFrames = data) else it })
                 }
             )
         }

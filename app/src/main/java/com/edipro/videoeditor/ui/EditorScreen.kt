@@ -64,6 +64,7 @@ import com.edipro.videoeditor.ui.components.LayerToolPanel
 import com.edipro.videoeditor.ui.components.MultiTrackTimeline
 import com.edipro.videoeditor.ui.components.PreviewViewport
 import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
+import com.edipro.videoeditor.ui.components.SpeedToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
 import com.edipro.videoeditor.ui.components.TrimToolPanel
 import com.edipro.videoeditor.ui.components.VoiceFxToolPanel
@@ -80,6 +81,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val voiceFxState by viewModel.voiceFxState.collectAsState()
     val stemsState by viewModel.stemsState.collectAsState()
     val bgRemovalState by viewModel.bgRemovalState.collectAsState()
+    val speedState by viewModel.speedState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
     val canRedo by viewModel.canRedo.collectAsState()
@@ -228,6 +230,32 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onShiftStart = viewModel::shiftSelectedStartTime,
                     onClose = viewModel::closeActiveTool
                 )
+
+                ActiveToolTab.SPEED -> {
+                    val speedCtx = viewModel.resolveActiveSpeedContext(state)
+                    SpeedToolPanel(
+                        speedState = speedState,
+                        speedContext = speedCtx,
+                        playheadProjectMs = state.playheadMs,
+                        onSelectScope = viewModel::setSpeedScope,
+                        onSpeedValueChange = viewModel::setActiveSpeedValue,
+                        onAddOrUpdateKeyframe = viewModel::addOrUpdateSpeedKeyframeAtPlayhead,
+                        onRemoveKeyframe = viewModel::removeSpeedKeyframeAtPlayhead,
+                        onClearKeyframes = viewModel::clearSpeedKeyframes,
+                        onResetSpeed = viewModel::resetActiveSpeed,
+                        onPrevKeyframe = viewModel::jumpToPreviousSpeedKeyframe,
+                        onNextKeyframe = viewModel::jumpToNextSpeedKeyframe,
+                        onSeekLocalOutputTime = { localOutMs ->
+                            viewModel.seekTo((speedCtx.clipStartMs + localOutMs).coerceAtLeast(0L))
+                        },
+                        onSelectRifeVariant = viewModel::selectRifeVariant,
+                        onSelectTargetFps = viewModel::setRifeTargetFps,
+                        onDownloadRifeModel = viewModel::downloadRifeModel,
+                        onRunRifeInterpolation = viewModel::runRifeFrameInterpolationOnSelected,
+                        onRemoveRife = viewModel::removeRifeFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
 
                 ActiveToolTab.TEXT -> TextToolPanel(
                     state = state,

@@ -152,6 +152,17 @@ fun PreviewViewport(
                         )
                     }
                 }
+                activeMain.rifeFrames != null -> {
+                    val rifePath = activeMain.rifeFrames.resolveFramePath(activeMainLocalMs)
+                    if (!rifePath.isNullOrBlank()) {
+                        AsyncImage(
+                            model = java.io.File(rifePath),
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
                 activeMain.kind == MediaKind.VIDEO -> {
                     AndroidView(
                         factory = { ctx ->

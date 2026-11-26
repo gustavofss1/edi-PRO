@@ -177,8 +177,9 @@ class VideoExportEngine(private val context: Context) {
                     OverlayEffect(listOf<TextureOverlay>(compositedOverlay))
                 )
 
-                val audioProcessors = if (useInlineMainAudio) {
-                    listOf(
+                val audioProcessors = mutableListOf<androidx.media3.common.audio.AudioProcessor>()
+                if (useInlineMainAudio) {
+                    audioProcessors.add(
                         KeyframeVolumeAudioProcessor(
                             masterVolume = state.masterVolume,
                             trackVolume = state.mainTrackVolume,
@@ -186,8 +187,35 @@ class VideoExportEngine(private val context: Context) {
                             clipProjectStartMs = mainCursorMs
                         )
                     )
-                } else {
-                    emptyList()
+                }
+
+                // Apply constant speed or keyframe speed ramp via Media3 SpeedProvider
+                val needsSpeedEffect = clip.kind == MediaKind.VIDEO &&
+                    (!clip.speedAutomation.isIdentity() || !state.projectSpeed.isIdentity())
+                if (needsSpeedEffect) {
+                    val clipSpeedEnv = clip.speedAutomation
+                    val projSpeedEnv = state.projectSpeed
+                    val clipStartSnapshot = mainCursorMs
+                    val speedProvider = object : androidx.media3.common.audio.SpeedProvider {
+                        override fun getSpeed(timeUs: Long): Float {
+                            val srcMs = (timeUs / 1000L).coerceAtLeast(0L)
+                            val cSpeed = clipSpeedEnv.evaluateSpeedAtSource(srcMs)
+                            val pSpeed = projSpeedEnv.evaluateSpeedAtSource(clipStartSnapshot + srcMs)
+                            return (cSpeed * pSpeed).coerceIn(0.1f, 4.0f)
+                        }
+
+                        override fun getNextSpeedChangeTimeUs(timeUs: Long): Long {
+                            // Sample speed ramp smoothly every 50 ms when keyframes exist
+                            return if (clipSpeedEnv.keyframes.isEmpty() && projSpeedEnv.keyframes.isEmpty()) {
+                                androidx.media3.common.C.TIME_UNSET
+                            } else {
+                                timeUs + 50_000L
+                            }
+                        }
+                    }
+                    val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
+                    if (useInlineMainAudio) audioProcessors.add(speedPair.first)
+                    videoEffects.add(0, speedPair.second)
                 }
 
                 val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
@@ -479,12 +507,24 @@ private class TimelineCompositeBitmapOverlay(
         val timeMs = presentationTimeUs / 1000L
         reusableBitmap.eraseColor(Color.TRANSPARENT)
 
-        // 1. If active Main Track clip has AI Background Cutout, composite replacement BG + cutout foreground
+        // 1. If active Main Track clip has AI Background Cutout or RIFE interpolated slow-mo frames
         val activeMain = state.activeMainClipAt(timeMs)
-        val mainCutout = activeMain?.first?.cutout
-        if (activeMain != null && mainCutout != null) {
+        if (activeMain != null) {
             val localMs = (timeMs - activeMain.second).coerceAtLeast(0L)
-            drawMainClipCutout(reusableCanvas, mainCutout, localMs)
+            val mainCutout = activeMain.first.cutout
+            val mainRife = activeMain.first.rifeFrames
+            if (mainCutout != null) {
+                drawMainClipCutout(reusableCanvas, mainCutout, localMs)
+            } else if (mainRife != null) {
+                val rifePath = mainRife.resolveFramePath(localMs)
+                val rifeBmp = rifePath?.let { BitmapFactory.decodeFile(it) }
+                if (rifeBmp != null) {
+                    val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    drawCenterCropBitmap(reusableCanvas, rifeBmp, fullDest, paint)
+                    rifeBmp.recycle()
+                }
+            }
         }
 
         // 2. Active Layer Track items (including transparent cutout overlays)

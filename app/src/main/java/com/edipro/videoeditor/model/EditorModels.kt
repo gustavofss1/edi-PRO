@@ -250,6 +250,61 @@ data class BackgroundCutoutData(
     }
 }
 
+enum class RifeModelVariant(
+    val label: String,
+    val shortLabel: String,
+    val repo: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val expectedSizeMb: Float,
+    val minValidBytes: Long,
+    val padAlign: Int,
+    val supportsArbitraryTimestep: Boolean
+) {
+    RIFE_V417_LITE(
+        label = "RIFE v4.17 Lite (Tempo Livre • Rápido)",
+        shortLabel = "RIFE 4.17 Lite (11 MB)",
+        repo = "archgod94/tellcue-models",
+        fileName = "rife_v417_lite.onnx",
+        downloadUrl = "https://huggingface.co/archgod94/tellcue-models/resolve/main/rife-v4.17-lite.onnx?download=true",
+        expectedSizeMb = 10.6f,
+        minValidBytes = 8L * 1024L * 1024L,
+        padAlign = 32,
+        supportsArbitraryTimestep = true
+    ),
+    RIFE_V426_FULL(
+        label = "RIFE v4.26 Full (Máx. Fluidez • MIT)",
+        shortLabel = "RIFE 4.26 Full (23 MB)",
+        repo = "Gaurox/frameshift-models",
+        fileName = "rife_v426_x2.onnx",
+        downloadUrl = "https://huggingface.co/Gaurox/frameshift-models/resolve/main/rife/rife_v426_x2.onnx?download=true",
+        expectedSizeMb = 22.8f,
+        minValidBytes = 18L * 1024L * 1024L,
+        padAlign = 64,
+        supportsArbitraryTimestep = false
+    )
+}
+
+/**
+ * Cached AI-interpolated video frame sequence synthesized by RIFE ONNX
+ * for ultra-smooth slow motion and speed ramps.
+ */
+data class RifeInterpolationData(
+    val modelVariant: RifeModelVariant,
+    val frameDir: String,
+    val outputFps: Int,
+    val frameCount: Int,
+    val outputDurationMs: Long
+) {
+    fun resolveFramePath(localOutputTimeMs: Long): String? {
+        if (frameCount <= 0) return null
+        val idx = ((localOutputTimeMs.coerceAtLeast(0L) * outputFps) / 1000L)
+            .toInt()
+            .coerceIn(0, frameCount - 1)
+        return "$frameDir/rife_${String.format("%05d", idx)}.jpg"
+    }
+}
+
 /**
  * Video or photo clip on the top Main Track.
  */
@@ -262,6 +317,8 @@ data class MainClip(
     val trimStartMs: Long = 0L,
     val trimEndMs: Long = sourceDurationMs,
     val volumeAutomation: VolumeAutomation = VolumeAutomation(),
+    val speedAutomation: SpeedAutomation = SpeedAutomation(),
+    val rifeFrames: RifeInterpolationData? = null,
     val enhancedAudioPath: String? = null,
     val aiMixAmount: Float = 1.0f,
     val aiSpeechBoost: Boolean = true,
@@ -272,8 +329,15 @@ data class MainClip(
     val cutout: BackgroundCutoutData? = null,
     val thumbnailPaths: List<String> = emptyList()
 ) {
-    val durationMs: Long
+    val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
+
+    val durationMs: Long
+        get() = if (kind == MediaKind.VIDEO) {
+            speedAutomation.computeOutputDurationMs(rawTrimDurationMs)
+        } else {
+            rawTrimDurationMs
+        }
 }
 
 /**
@@ -323,6 +387,8 @@ data class OverlayItem(
     val opacity: Float = 1.0f,
     val textStyle: TextStyleConfig? = null,
     val volumeAutomation: VolumeAutomation = VolumeAutomation(),
+    val speedAutomation: SpeedAutomation = SpeedAutomation(),
+    val rifeFrames: RifeInterpolationData? = null,
     val enhancedAudioPath: String? = null,
     val aiMixAmount: Float = 1.0f,
     val aiSpeechBoost: Boolean = true,
@@ -332,8 +398,16 @@ data class OverlayItem(
     val stems: StemSeparationData? = null,
     val cutout: BackgroundCutoutData? = null
 ) {
-    val durationMs: Long
+    val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(200L)
+
+    val durationMs: Long
+        get() = if (type == OverlayType.VIDEO) {
+            speedAutomation.computeOutputDurationMs(rawTrimDurationMs)
+        } else {
+            rawTrimDurationMs
+        }
+
     val endMs: Long
         get() = startMs + durationMs
 }
@@ -368,6 +442,7 @@ sealed interface TrackReference {
 enum class ActiveToolTab(val label: String) {
     NONE(""),
     TRIM("Recortar"),
+    SPEED("Velocidade"),
     AUDIO("Áudio"),
     TEXT("Texto"),
     LAYER("Camada"),
@@ -440,6 +515,22 @@ data class BgRemovalUiState(
     }
 }
 
+data class SpeedUiState(
+    val selectedRifeVariant: RifeModelVariant = RifeModelVariant.RIFE_V417_LITE,
+    val rifeLiteStatus: AiModelStatus = AiModelStatus.NotDownloaded,
+    val rifeFullStatus: AiModelStatus = AiModelStatus.NotDownloaded,
+    val targetFps: Int = 30,
+    val isInterpolating: Boolean = false,
+    val progress: Float = 0f,
+    val stageText: String = "",
+    val lastError: String? = null
+) {
+    fun currentModelStatus(): AiModelStatus = when (selectedRifeVariant) {
+        RifeModelVariant.RIFE_V417_LITE -> rifeLiteStatus
+        RifeModelVariant.RIFE_V426_FULL -> rifeFullStatus
+    }
+}
+
 data class ExportUiState(
     val isExporting: Boolean = false,
     val progress: Float = 0f,
@@ -461,12 +552,14 @@ data class ProjectState(
     val masterVolume: VolumeAutomation = VolumeAutomation(),
     val mainTrackVolume: VolumeAutomation = VolumeAutomation(),
     val audioTrackVolume: VolumeAutomation = VolumeAutomation(),
+    val projectSpeed: SpeedAutomation = SpeedAutomation(),
     val playheadMs: Long = 0L,
     val isPlaying: Boolean = false,
     val zoomPxPerSec: Float = 68f,
     val selection: SelectionTarget = SelectionTarget.None,
     val activeTool: ActiveToolTab = ActiveToolTab.NONE,
     val activeVolumeScope: VolumeScope = VolumeScope.OBJECT,
+    val activeSpeedScope: SpeedScope = SpeedScope.OBJECT,
     val pendingLayerTrackIdForAdd: String? = null
 ) {
     /**

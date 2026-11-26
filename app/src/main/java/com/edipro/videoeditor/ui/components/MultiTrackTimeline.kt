@@ -695,6 +695,33 @@ private fun MainTrackClipBlock(
                 }
                 Spacer(Modifier.width(3.dp))
             }
+            if (!clip.speedAutomation.isIdentity()) {
+                val speedLabel = if (clip.speedAutomation.keyframes.isNotEmpty()) {
+                    "Curva ${clip.speedAutomation.keyframes.size}◆"
+                } else {
+                    String.format("%.2fx", clip.speedAutomation.baseSpeed)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentTeal)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text(speedLabel, color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.rifeFrames != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.White)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("RIFE ${clip.rifeFrames.outputFps}fps", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
             Text(
                 text = clip.displayName,
                 color = Color.White,

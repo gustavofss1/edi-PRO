@@ -66,12 +66,23 @@ class PreviewPlaybackController(private val context: Context) {
             }
         }
 
-        // 1. Main Video Track sync
+        // 1. Main Video Track sync (with live Constant / Keyframe Speed Ramp mapping)
         if (activeMain != null && activeMain.first.kind == MediaKind.VIDEO) {
             val (clip, clipStartMs) = activeMain
-            val clipLocalTimelineMs = (state.playheadMs - clipStartMs).coerceAtLeast(0L)
-            val localMediaPosMs = (clipLocalTimelineMs + clip.trimStartMs)
+            val clipLocalOutputMs = (state.playheadMs - clipStartMs).coerceAtLeast(0L)
+            val projectSpeedAtPlayhead = state.projectSpeed.evaluateSpeedAtSource(state.playheadMs)
+            val sourceLocalOffsetMs = clip.speedAutomation.mapOutputToSourceMs(
+                outputTimeMs = clipLocalOutputMs,
+                sourceDurationMs = clip.rawTrimDurationMs,
+                multiplier = projectSpeedAtPlayhead
+            )
+            val localMediaPosMs = (clip.trimStartMs + sourceLocalOffsetMs)
                 .coerceIn(clip.trimStartMs, clip.trimEndMs)
+            val instantSpeed = clip.speedAutomation.evaluateSpeedAtOutput(
+                outputTimeMs = clipLocalOutputMs,
+                sourceDurationMs = clip.rawTrimDurationMs,
+                multiplier = projectSpeedAtPlayhead
+            ).coerceIn(0.1f, 4.0f)
 
             if (loadedMainClipId != clip.id || loadedMainUri != clip.uriString) {
                 loadedMainClipId = clip.id
@@ -79,8 +90,11 @@ class PreviewPlaybackController(private val context: Context) {
                 mainVideoPlayer.setMediaItem(MediaItem.fromUri(clip.uriString.toUri()))
                 mainVideoPlayer.prepare()
                 mainVideoPlayer.seekTo(localMediaPosMs)
-            } else if (forceSeek || abs(mainVideoPlayer.currentPosition - localMediaPosMs) > 220L) {
+            } else if (forceSeek || abs(mainVideoPlayer.currentPosition - localMediaPosMs) > 260L) {
                 mainVideoPlayer.seekTo(localMediaPosMs)
+            }
+            if (abs(mainVideoPlayer.playbackParameters.speed - instantSpeed) > 0.03f) {
+                mainVideoPlayer.setPlaybackParameters(androidx.media3.common.PlaybackParameters(instantSpeed))
             }
 
             val effectiveGain = VolumeAutomation.evaluateCompositeGain(
@@ -104,8 +118,11 @@ class PreviewPlaybackController(private val context: Context) {
                     enhancedAudioPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(customPath))))
                     enhancedAudioPlayer.prepare()
                     enhancedAudioPlayer.seekTo(localMediaPosMs)
-                } else if (forceSeek || abs(enhancedAudioPlayer.currentPosition - localMediaPosMs) > 220L) {
+                } else if (forceSeek || abs(enhancedAudioPlayer.currentPosition - localMediaPosMs) > 260L) {
                     enhancedAudioPlayer.seekTo(localMediaPosMs)
+                }
+                if (abs(enhancedAudioPlayer.playbackParameters.speed - instantSpeed) > 0.03f) {
+                    enhancedAudioPlayer.setPlaybackParameters(androidx.media3.common.PlaybackParameters(instantSpeed))
                 }
                 enhancedAudioPlayer.volume = effectiveGain.coerceIn(0f, 1f)
                 enhancedAudioPlayer.playWhenReady = state.isPlaying
@@ -115,7 +132,7 @@ class PreviewPlaybackController(private val context: Context) {
             }
 
             if (clip.stems != null) {
-                syncStems(clip.id, clip.stems, clipLocalTimelineMs, localMediaPosMs, effectiveGain)
+                syncStems(clip.id, clip.stems, clipLocalOutputMs, localMediaPosMs, effectiveGain)
             }
 
             mainVideoPlayer.playWhenReady = state.isPlaying

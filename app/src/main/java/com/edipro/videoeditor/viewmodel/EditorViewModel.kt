@@ -112,6 +112,16 @@ data class ActiveRelightContext(
     val relight: com.edipro.videoeditor.model.RelightData?
 )
 
+data class ActiveCaptionContext(
+    val targetId: String?,
+    val targetName: String,
+    val sourceUri: Uri?,
+    val clipStartMs: Long,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
+    val speedAutomation: com.edipro.videoeditor.model.SpeedAutomation = com.edipro.videoeditor.model.SpeedAutomation()
+)
+
 enum class UniversalKeyframeTarget {
     NONE,
     VOLUME,
@@ -134,6 +144,11 @@ data class UniversalKeyframeState(
 
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
+    companion object {
+        const val AUTO_CAPTIONS_TRACK_ID = "layer-auto-captions"
+        const val AUTO_CAPTIONS_TRACK_NAME = "Legendas IA"
+    }
+
     private val appContext = application.applicationContext
     val playbackController = PreviewPlaybackController(appContext)
     private val modelManager = HuggingFaceModelManager(appContext)
@@ -145,6 +160,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val bgRemovalEngine = com.edipro.videoeditor.ai.BackgroundRemovalEngine(appContext, bgRemovalModelManager)
     private val relightModelManager = com.edipro.videoeditor.ai.RelightDepthModelManager(appContext)
     private val relightEngine = com.edipro.videoeditor.ai.Relight3DEngine(appContext, relightModelManager)
+    private val whisperModelManager = com.edipro.videoeditor.ai.WhisperModelManager(appContext)
+    private val whisperEngine = com.edipro.videoeditor.ai.WhisperAutoCaptionEngine(appContext, whisperModelManager)
     private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
     private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
@@ -194,6 +211,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
     val relightState: StateFlow<com.edipro.videoeditor.model.RelightUiState> = _relightState.asStateFlow()
 
+    private val _captionState = MutableStateFlow(
+        com.edipro.videoeditor.model.AutoCaptionUiState(
+            tinyStatus = if (whisperModelManager.isModelReady(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_TINY_INT8)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+            baseStatus = if (whisperModelManager.isModelReady(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_BASE_INT8)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val captionState: StateFlow<com.edipro.videoeditor.model.AutoCaptionUiState> = _captionState.asStateFlow()
+
     private val _speedState = MutableStateFlow(
         com.edipro.videoeditor.model.SpeedUiState(
             rifeLiteStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
@@ -221,6 +246,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var scNetJob: Job? = null
     private var bgRemovalJob: Job? = null
     private var relightJob: Job? = null
+    private var captionJob: Job? = null
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
 
@@ -3233,6 +3259,400 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // AI Auto Captions (Hugging Face Whisper Tiny & Base INT8 ONNX — Offline PT-BR)
+    // -------------------------------------------------------------------------
+
+    fun selectWhisperVariant(variant: com.edipro.videoeditor.model.WhisperModelVariant) {
+        _captionState.update {
+            it.copy(
+                selectedVariant = variant,
+                lastError = null
+            )
+        }
+    }
+
+    fun setCaptionLanguage(language: com.edipro.videoeditor.model.CaptionLanguage) {
+        _captionState.update { it.copy(language = language, lastError = null) }
+    }
+
+    fun setCaptionStylePreset(preset: com.edipro.videoeditor.model.CaptionStylePreset) {
+        _captionState.update {
+            it.copy(
+                stylePreset = preset,
+                uppercase = preset.defaultUppercase,
+                lastError = null
+            )
+        }
+    }
+
+    fun setCaptionMaxWords(maxWords: Int) {
+        _captionState.update { it.copy(maxWordsPerCaption = maxWords.coerceIn(2, 16)) }
+    }
+
+    fun setCaptionUppercase(uppercase: Boolean) {
+        _captionState.update { it.copy(uppercase = uppercase) }
+    }
+
+    fun existingAutoCaptionCount(state: ProjectState = _projectState.value): Int {
+        return state.overlayTracks
+            .firstOrNull { it.id == AUTO_CAPTIONS_TRACK_ID }
+            ?.items
+            ?.count { it.type == OverlayType.TEXT }
+            ?: 0
+    }
+
+    fun resolveActiveCaptionContext(state: ProjectState = _projectState.value): ActiveCaptionContext {
+        when (val sel = state.selection) {
+            is SelectionTarget.AudioClipTarget -> {
+                val ac = state.audioClips.firstOrNull { it.id == sel.clipId }
+                if (ac != null) {
+                    return ActiveCaptionContext(
+                        targetId = ac.id,
+                        targetName = ac.displayName,
+                        sourceUri = Uri.parse(ac.uriString),
+                        clipStartMs = ac.startMs,
+                        trimStartMs = ac.trimStartMs,
+                        trimEndMs = ac.trimEndMs
+                    )
+                }
+            }
+            is SelectionTarget.OverlayItemTarget -> {
+                val item = state.overlayTracks
+                    .firstOrNull { it.id == sel.trackId }
+                    ?.items
+                    ?.firstOrNull { it.id == sel.itemId }
+                if (item != null && item.type == OverlayType.VIDEO && !item.uriString.isNullOrBlank()) {
+                    return ActiveCaptionContext(
+                        targetId = item.id,
+                        targetName = item.displayName,
+                        sourceUri = Uri.parse(item.uriString),
+                        clipStartMs = item.startMs,
+                        trimStartMs = item.trimStartMs,
+                        trimEndMs = item.trimEndMs,
+                        speedAutomation = item.speedAutomation
+                    )
+                }
+            }
+            is SelectionTarget.MainClipTarget -> {
+                val clip = state.mainClips.firstOrNull { it.id == sel.clipId }
+                if (clip != null && clip.kind == MediaKind.VIDEO) {
+                    return ActiveCaptionContext(
+                        targetId = clip.id,
+                        targetName = clip.displayName,
+                        sourceUri = Uri.parse(clip.uriString),
+                        clipStartMs = state.mainClipStartMs(clip.id),
+                        trimStartMs = clip.trimStartMs,
+                        trimEndMs = clip.trimEndMs,
+                        speedAutomation = clip.speedAutomation
+                    )
+                }
+            }
+            else -> Unit
+        }
+
+        // Fallback: active main VIDEO clip under playhead -> first main VIDEO -> first Audio clip -> first layer VIDEO
+        val activeMain = state.activeMainClipAt(state.playheadMs)?.first
+        val fallbackMain = activeMain?.takeIf { it.kind == MediaKind.VIDEO }
+            ?: state.mainClips.firstOrNull { it.kind == MediaKind.VIDEO }
+        if (fallbackMain != null) {
+            return ActiveCaptionContext(
+                targetId = fallbackMain.id,
+                targetName = fallbackMain.displayName,
+                sourceUri = Uri.parse(fallbackMain.uriString),
+                clipStartMs = state.mainClipStartMs(fallbackMain.id),
+                trimStartMs = fallbackMain.trimStartMs,
+                trimEndMs = fallbackMain.trimEndMs,
+                speedAutomation = fallbackMain.speedAutomation
+            )
+        }
+
+        val fallbackAudio = state.audioClips.firstOrNull()
+        if (fallbackAudio != null) {
+            return ActiveCaptionContext(
+                targetId = fallbackAudio.id,
+                targetName = fallbackAudio.displayName,
+                sourceUri = Uri.parse(fallbackAudio.uriString),
+                clipStartMs = fallbackAudio.startMs,
+                trimStartMs = fallbackAudio.trimStartMs,
+                trimEndMs = fallbackAudio.trimEndMs
+            )
+        }
+
+        val fallbackLayerVideo = state.overlayTracks
+            .flatMap { it.items }
+            .firstOrNull { it.type == OverlayType.VIDEO && !it.uriString.isNullOrBlank() }
+        if (fallbackLayerVideo != null) {
+            return ActiveCaptionContext(
+                targetId = fallbackLayerVideo.id,
+                targetName = fallbackLayerVideo.displayName,
+                sourceUri = Uri.parse(fallbackLayerVideo.uriString),
+                clipStartMs = fallbackLayerVideo.startMs,
+                trimStartMs = fallbackLayerVideo.trimStartMs,
+                trimEndMs = fallbackLayerVideo.trimEndMs,
+                speedAutomation = fallbackLayerVideo.speedAutomation
+            )
+        }
+
+        return ActiveCaptionContext(
+            targetId = null,
+            targetName = "Nenhum vídeo ou áudio",
+            sourceUri = null,
+            clipStartMs = 0L,
+            trimStartMs = 0L,
+            trimEndMs = 0L
+        )
+    }
+
+    private fun updateWhisperVariantStatus(
+        variant: com.edipro.videoeditor.model.WhisperModelVariant,
+        status: AiModelStatus
+    ) {
+        _captionState.update {
+            when (variant) {
+                com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_TINY_INT8 -> it.copy(tinyStatus = status)
+                com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_BASE_INT8 -> it.copy(baseStatus = status)
+            }
+        }
+    }
+
+    fun downloadWhisperModel(
+        variant: com.edipro.videoeditor.model.WhisperModelVariant = _captionState.value.selectedVariant
+    ) {
+        if (_captionState.value.statusFor(variant) is AiModelStatus.Downloading) return
+        viewModelScope.launch {
+            updateWhisperVariantStatus(
+                variant,
+                AiModelStatus.Downloading(0f, 0f, variant.expectedTotalMb)
+            )
+            _captionState.update { it.copy(lastError = null) }
+            val result = whisperModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                updateWhisperVariantStatus(variant, AiModelStatus.Downloading(progress, dlMb, totalMb))
+            }
+            result.fold(
+                onSuccess = {
+                    updateWhisperVariantStatus(variant, AiModelStatus.Ready)
+                    showToast("${variant.shortLabel} pronto para legendar offline!")
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Erro ao baixar ${variant.shortLabel}."
+                    updateWhisperVariantStatus(variant, AiModelStatus.Error(msg))
+                    _captionState.update { it.copy(lastError = msg) }
+                }
+            )
+        }
+    }
+
+    fun generateAutoCaptionsOnSelected() {
+        val state = _projectState.value
+        val ctx = resolveActiveCaptionContext(state)
+        val uri = ctx.sourceUri
+        if (ctx.targetId == null || uri == null) {
+            showToast("Adicione um vídeo ou áudio na timeline primeiro.")
+            return
+        }
+        val capUi = _captionState.value
+        if (capUi.isTranscribing) return
+        val variant = capUi.selectedVariant
+        if (!whisperModelManager.isModelReady(variant)) {
+            showToast("Baixe o modelo ${variant.shortLabel} antes de legendar.")
+            return
+        }
+
+        pausePlayback()
+        playbackController.stopCompareAudio()
+        val rawSrcDur = (ctx.trimEndMs - ctx.trimStartMs).coerceAtLeast(40L)
+        val projSpeedMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
+        val speedAuto = ctx.speedAutomation
+        val preset = capUi.stylePreset
+        val uppercase = capUi.uppercase
+        val language = capUi.language
+        val maxWords = capUi.maxWordsPerCaption
+
+        captionJob?.cancel()
+        captionJob = viewModelScope.launch {
+            _captionState.update {
+                it.copy(
+                    isTranscribing = true,
+                    progress = 0.02f,
+                    stageText = "Liberando memória para ${variant.shortLabel}...",
+                    lastError = null
+                )
+            }
+            try {
+                playbackController.trimMemoryForHeavyAi()
+                runCatching { coil.Coil.imageLoader(appContext).memoryCache?.clear() }
+                System.gc()
+
+                val result = whisperEngine.transcribeClip(
+                    sourceUri = uri,
+                    trimStartMs = ctx.trimStartMs,
+                    trimEndMs = ctx.trimEndMs,
+                    variant = variant,
+                    language = language,
+                    maxWordsPerCaption = maxWords,
+                    mapSourceToTimelineMs = { srcOffsetMs ->
+                        speedAuto.mapSourceToOutputMs(srcOffsetMs, rawSrcDur, projSpeedMult)
+                    },
+                    onProgress = { p, stage ->
+                        _captionState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
+
+                result.fold(
+                    onSuccess = { segments ->
+                        if (segments.isEmpty()) {
+                            _captionState.update {
+                                it.copy(
+                                    isTranscribing = false,
+                                    progress = 0f,
+                                    stageText = "",
+                                    lastError = "Nenhuma fala reconhecida neste clipe."
+                                )
+                            }
+                            return@fold
+                        }
+
+                        val newCaptionItems = segments.map { seg ->
+                            val startOnTimeline = (ctx.clipStartMs + seg.startMs).coerceAtLeast(0L)
+                            val durMs = (seg.endMs - seg.startMs).coerceAtLeast(250L)
+                            val styled = preset.toTextStyle(seg.text, uppercase)
+                            OverlayItem(
+                                type = OverlayType.TEXT,
+                                displayName = styled.text.take(26),
+                                startMs = startOnTimeline,
+                                sourceDurationMs = durMs,
+                                trimStartMs = 0L,
+                                trimEndMs = durMs,
+                                offsetX = 0f,
+                                offsetY = preset.defaultOffsetY,
+                                scale = 1.0f,
+                                rotationDeg = 0f,
+                                opacity = 1.0f,
+                                textStyle = styled
+                            )
+                        }
+
+                        val rangeStart = ctx.clipStartMs
+                        val rangeEnd = newCaptionItems.maxOf { it.endMs }
+                        commitMutation(recordUndo = true) { cur ->
+                            val existingTrack = cur.overlayTracks.firstOrNull { it.id == AUTO_CAPTIONS_TRACK_ID }
+                            val updatedTracks = if (existingTrack != null) {
+                                cur.overlayTracks.map { t ->
+                                    if (t.id == AUTO_CAPTIONS_TRACK_ID) {
+                                        // Keep captions belonging to other timeline regions, replace overlapping ones for this clip
+                                        val kept = t.items.filter { it.endMs <= rangeStart || it.startMs >= rangeEnd }
+                                        val merged = (kept + newCaptionItems).sortedBy { it.startMs }
+                                        t.copy(items = merged, isVisible = true)
+                                    } else t
+                                }
+                            } else {
+                                cur.overlayTracks + OverlayTrack(
+                                    id = AUTO_CAPTIONS_TRACK_ID,
+                                    name = AUTO_CAPTIONS_TRACK_NAME,
+                                    items = newCaptionItems,
+                                    isVisible = true
+                                )
+                            }
+                            cur.copy(
+                                overlayTracks = updatedTracks,
+                                playheadMs = newCaptionItems.first().startMs
+                            )
+                        }
+
+                        _captionState.update {
+                            it.copy(
+                                isTranscribing = false,
+                                progress = 1f,
+                                stageText = "${newCaptionItems.size} legendas criadas na camada '$AUTO_CAPTIONS_TRACK_NAME'!",
+                                lastGeneratedCount = newCaptionItems.size,
+                                lastError = null
+                            )
+                        }
+                        showToast("${newCaptionItems.size} legendas sincronizadas criadas!")
+                    },
+                    onFailure = { err ->
+                        _captionState.update {
+                            it.copy(
+                                isTranscribing = false,
+                                progress = 0f,
+                                lastError = err.message ?: "Erro ao transcrever o áudio."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _captionState.update {
+                    it.copy(isTranscribing = false, progress = 0f, stageText = "Legendagem cancelada.")
+                }
+            } finally {
+                captionJob = null
+                playbackController.syncState(_projectState.value, forceSeek = true)
+            }
+        }
+    }
+
+    fun cancelAutoCaptionTranscription() {
+        val job = captionJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Legendagem IA cancelada.")
+        } else {
+            _captionState.update { it.copy(isTranscribing = false) }
+        }
+    }
+
+    fun applyCaptionStyleToExisting() {
+        val count = existingAutoCaptionCount(_projectState.value)
+        if (count == 0) {
+            showToast("Nenhuma legenda IA encontrada para estilizar.")
+            return
+        }
+        val preset = _captionState.value.stylePreset
+        val uppercase = _captionState.value.uppercase
+        commitMutation(recordUndo = true) { state ->
+            state.copy(
+                overlayTracks = state.overlayTracks.map { t ->
+                    if (t.id == AUTO_CAPTIONS_TRACK_ID) {
+                        t.copy(
+                            items = t.items.map { item ->
+                                if (item.type == OverlayType.TEXT && item.textStyle != null) {
+                                    val baseText = item.textStyle.text
+                                    val newText = if (uppercase) baseText.uppercase() else {
+                                        if (baseText == baseText.uppercase() && baseText.length > 1) {
+                                            baseText.lowercase().replaceFirstChar { it.titlecase() }
+                                        } else baseText
+                                    }
+                                    val styled = preset.toTextStyle(newText, forceUppercase = uppercase)
+                                    item.copy(
+                                        displayName = styled.text.take(26),
+                                        offsetY = preset.defaultOffsetY,
+                                        textStyle = styled
+                                    )
+                                } else item
+                            }
+                        )
+                    } else t
+                }
+            )
+        }
+        showToast("Estilo '${preset.label}' aplicado em $count legendas!")
+    }
+
+    fun clearAllAutoCaptions() {
+        val count = existingAutoCaptionCount(_projectState.value)
+        if (count == 0) return
+        commitMutation(recordUndo = true) { state ->
+            val clearSelection = (state.selection as? SelectionTarget.OverlayItemTarget)?.trackId == AUTO_CAPTIONS_TRACK_ID
+            state.copy(
+                overlayTracks = state.overlayTracks.filterNot { it.id == AUTO_CAPTIONS_TRACK_ID },
+                selection = if (clearSelection) SelectionTarget.None else state.selection
+            )
+        }
+        _captionState.update { it.copy(lastGeneratedCount = 0, stageText = "") }
+        showToast("$count legendas automáticas removidas.")
+    }
+
+    // -------------------------------------------------------------------------
     // Export MP4
     // -------------------------------------------------------------------------
 
@@ -3281,6 +3701,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         scNetJob?.cancel()
         bgRemovalJob?.cancel()
         relightJob?.cancel()
+        captionJob?.cancel()
         rifeJob?.cancel()
         playbackController.release()
     }

@@ -503,6 +503,7 @@ enum class ActiveToolTab(val label: String) {
     FPS_BOOST("FPS IA"),
     AUDIO("Áudio"),
     TEXT("Texto"),
+    CAPTIONS("Legendas"),
     LAYER("Camada"),
     BG_REMOVE("Fundo IA"),
     RELIGHT("Luz 3D IA"),

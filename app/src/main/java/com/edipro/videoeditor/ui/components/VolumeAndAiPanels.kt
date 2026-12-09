@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -496,6 +497,7 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.FPS_BOOST, "FPS IA", Icons.Default.SlowMotionVideo),
         Triple(ActiveToolTab.AUDIO, "Áudio", Icons.Default.MusicNote),
         Triple(ActiveToolTab.TEXT, "Texto", Icons.Default.Title),
+        Triple(ActiveToolTab.CAPTIONS, "Legendas", Icons.Default.ClosedCaption),
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
         Triple(ActiveToolTab.BG_REMOVE, "Fundo IA", Icons.Default.AutoFixHigh),
         Triple(ActiveToolTab.RELIGHT, "Luz 3D IA", Icons.Default.LightMode),
@@ -521,6 +523,7 @@ fun BottomEditorToolbar(
                 isSelected -> EdiColors.AccentCyan
                 tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
                 tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan
+                tab == ActiveToolTab.CAPTIONS -> EdiColors.AccentCyan
                 tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
                 tab == ActiveToolTab.RELIGHT -> EdiColors.AccentAmber
                 tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal

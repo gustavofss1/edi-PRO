@@ -73,6 +73,7 @@ import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
+import com.edipro.videoeditor.ui.components.AutoCaptionToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
 import com.edipro.videoeditor.ui.components.ExportProgressDialog
@@ -102,6 +103,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val stemsState by viewModel.stemsState.collectAsState()
     val bgRemovalState by viewModel.bgRemovalState.collectAsState()
     val relightState by viewModel.relightState.collectAsState()
+    val captionState by viewModel.captionState.collectAsState()
     val speedState by viewModel.speedState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
@@ -311,6 +313,26 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onUpdateTextStyle = viewModel::updateSelectedTextStyle,
                     onClose = viewModel::closeActiveTool
                 )
+
+                ActiveToolTab.CAPTIONS -> {
+                    val captionCtx = viewModel.resolveActiveCaptionContext(state)
+                    AutoCaptionToolPanel(
+                        captionState = captionState,
+                        captionContext = captionCtx,
+                        existingCaptionCount = viewModel.existingAutoCaptionCount(state),
+                        onSelectVariant = viewModel::selectWhisperVariant,
+                        onSelectLanguage = viewModel::setCaptionLanguage,
+                        onSelectStylePreset = viewModel::setCaptionStylePreset,
+                        onSelectMaxWords = viewModel::setCaptionMaxWords,
+                        onToggleUppercase = viewModel::setCaptionUppercase,
+                        onDownloadModel = viewModel::downloadWhisperModel,
+                        onGenerateCaptions = viewModel::generateAutoCaptionsOnSelected,
+                        onCancelTranscription = viewModel::cancelAutoCaptionTranscription,
+                        onApplyStyleToExistingCaptions = viewModel::applyCaptionStyleToExisting,
+                        onClearAllCaptions = viewModel::clearAllAutoCaptions,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
 
                 ActiveToolTab.LAYER -> LayerToolPanel(
                     state = state,

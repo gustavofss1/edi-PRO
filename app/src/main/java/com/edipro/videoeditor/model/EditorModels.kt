@@ -499,6 +499,7 @@ sealed interface TrackReference {
 enum class ActiveToolTab(val label: String) {
     NONE(""),
     TRIM("Recortar"),
+    SMART_CUT("Corte IA"),
     SPEED("Velocidade"),
     FPS_BOOST("FPS IA"),
     AUDIO("Áudio"),
@@ -635,6 +636,7 @@ data class ProjectState(
     val mainTrackVolume: VolumeAutomation = VolumeAutomation(),
     val audioTrackVolume: VolumeAutomation = VolumeAutomation(),
     val projectSpeed: SpeedAutomation = SpeedAutomation(),
+    val beatMarkersMs: List<Long> = emptyList(),
     val playheadMs: Long = 0L,
     val isPlaying: Boolean = false,
     val zoomPxPerSec: Float = 68f,

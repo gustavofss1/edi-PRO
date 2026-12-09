@@ -162,6 +162,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val relightEngine = com.edipro.videoeditor.ai.Relight3DEngine(appContext, relightModelManager)
     private val whisperModelManager = com.edipro.videoeditor.ai.WhisperModelManager(appContext)
     private val whisperEngine = com.edipro.videoeditor.ai.WhisperAutoCaptionEngine(appContext, whisperModelManager)
+    private val sileroVadModelManager = com.edipro.videoeditor.ai.SileroVadModelManager(appContext)
+    private val smartCutEngine = com.edipro.videoeditor.ai.SileroVadAndBeatEngine(appContext, sileroVadModelManager)
     private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
     private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
@@ -219,6 +221,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
     val captionState: StateFlow<com.edipro.videoeditor.model.AutoCaptionUiState> = _captionState.asStateFlow()
 
+    private val _smartCutState = MutableStateFlow(
+        com.edipro.videoeditor.model.SmartCutUiState(
+            vadModelStatus = if (sileroVadModelManager.isModelReady()) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val smartCutState: StateFlow<com.edipro.videoeditor.model.SmartCutUiState> = _smartCutState.asStateFlow()
+
     private val _speedState = MutableStateFlow(
         com.edipro.videoeditor.model.SpeedUiState(
             rifeLiteStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
@@ -247,6 +256,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var bgRemovalJob: Job? = null
     private var relightJob: Job? = null
     private var captionJob: Job? = null
+    private var smartCutJob: Job? = null
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
 
@@ -3653,6 +3663,304 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // AI Smart Cut: Silero VAD v5 Silence Jump-Cut + Auto-Beat Marker & Sync Cut
+    // -------------------------------------------------------------------------
+
+    fun setSmartCutMode(mode: com.edipro.videoeditor.model.SmartCutMode) {
+        _smartCutState.update { it.copy(mode = mode, lastError = null) }
+    }
+
+    fun setSmartCutThreshold(threshold: Float) {
+        _smartCutState.update { it.copy(speechThreshold = threshold.coerceIn(0.20f, 0.80f), lastError = null) }
+    }
+
+    fun setSmartCutMinSilenceMs(minSilenceMs: Long) {
+        _smartCutState.update { it.copy(minSilenceMs = minSilenceMs.coerceIn(150L, 4000L), lastError = null) }
+    }
+
+    fun setSmartCutPaddingMs(paddingMs: Long) {
+        _smartCutState.update { it.copy(paddingMs = paddingMs.coerceIn(0L, 400L), lastError = null) }
+    }
+
+    fun setSmartCutBeatDensity(density: com.edipro.videoeditor.model.BeatDensityMode) {
+        _smartCutState.update { it.copy(beatDensity = density, lastError = null) }
+    }
+
+    fun downloadSileroVadModel() {
+        if (_smartCutState.value.vadModelStatus is AiModelStatus.Downloading) return
+        val variant = com.edipro.videoeditor.model.SileroVadModelVariant.SILERO_VAD_V5
+        viewModelScope.launch {
+            _smartCutState.update {
+                it.copy(
+                    vadModelStatus = AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb),
+                    lastError = null
+                )
+            }
+            val result = sileroVadModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                _smartCutState.update {
+                    it.copy(vadModelStatus = AiModelStatus.Downloading(progress, dlMb, totalMb))
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    _smartCutState.update { it.copy(vadModelStatus = AiModelStatus.Ready) }
+                    showToast("Silero VAD v5 pronto para cortar silêncios!")
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Erro ao baixar Silero VAD v5."
+                    _smartCutState.update {
+                        it.copy(vadModelStatus = AiModelStatus.Error(msg), lastError = msg)
+                    }
+                }
+            )
+        }
+    }
+
+    fun analyzeSilencesOnSelected() {
+        val state = _projectState.value
+        val ctx = resolveActiveCaptionContext(state)
+        val targetId = ctx.targetId
+        val uri = ctx.sourceUri
+        if (targetId == null || uri == null) {
+            showToast("Adicione um vídeo ou áudio na timeline primeiro.")
+            return
+        }
+        val ui = _smartCutState.value
+        if (ui.isAnalyzing) return
+        if (!sileroVadModelManager.isModelReady()) {
+            showToast("Baixe o modelo Silero VAD v5 (2,2 MB) primeiro.")
+            return
+        }
+
+        pausePlayback()
+        smartCutJob?.cancel()
+        smartCutJob = viewModelScope.launch {
+            _smartCutState.update {
+                it.copy(
+                    isAnalyzing = true,
+                    progress = 0.05f,
+                    stageText = "Iniciando Silero VAD v5...",
+                    lastError = null
+                )
+            }
+            try {
+                val res = smartCutEngine.analyzeSilencesWithVad(
+                    targetId = targetId,
+                    sourceUri = uri,
+                    trimStartMs = ctx.trimStartMs,
+                    trimEndMs = ctx.trimEndMs,
+                    threshold = ui.speechThreshold,
+                    minSilenceMs = ui.minSilenceMs,
+                    paddingMs = ui.paddingMs,
+                    onProgress = { p, stage ->
+                        _smartCutState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
+                res.fold(
+                    onSuccess = { analysis ->
+                        _smartCutState.update {
+                            it.copy(
+                                isAnalyzing = false,
+                                progress = 1f,
+                                stageText = "Análise concluída!",
+                                lastSilenceResult = analysis,
+                                lastError = null
+                            )
+                        }
+                        if (analysis.silenceCount > 0) {
+                            val sec = analysis.removedDurationMs / 1000f
+                            showToast("${analysis.silenceCount} pausas detectadas (-${String.format("%.1fs", sec)})!")
+                        } else {
+                            showToast("Nenhuma pausa longa detectada neste clipe.")
+                        }
+                    },
+                    onFailure = { err ->
+                        _smartCutState.update {
+                            it.copy(
+                                isAnalyzing = false,
+                                progress = 0f,
+                                lastError = err.message ?: "Erro ao detectar silêncios."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _smartCutState.update {
+                    it.copy(isAnalyzing = false, progress = 0f, stageText = "Análise cancelada.")
+                }
+            } finally {
+                smartCutJob = null
+            }
+        }
+    }
+
+    fun applySmartCutSilenceRemoval(removeSilences: Boolean) {
+        val analysis = _smartCutState.value.lastSilenceResult
+        if (analysis == null || analysis.keepIntervals.isEmpty()) {
+            showToast("Analise os silêncios primeiro com Silero VAD.")
+            return
+        }
+        pausePlayback()
+        var toastMsg: String? = null
+        var succeeded = false
+        commitMutation(recordUndo = true) { state ->
+            when (
+                val outcome = com.edipro.videoeditor.model.ClipSplitHelper.applyJumpCutKeepRanges(
+                    state = state,
+                    targetId = analysis.targetId,
+                    keepSourceRanges = analysis.keepIntervals,
+                    removeSilences = removeSilences
+                )
+            ) {
+                is com.edipro.videoeditor.model.SplitOutcome.Success -> {
+                    toastMsg = outcome.message
+                    succeeded = true
+                    outcome.updatedState
+                }
+                is com.edipro.videoeditor.model.SplitOutcome.Rejected -> {
+                    toastMsg = outcome.message
+                    state
+                }
+            }
+        }
+        if (succeeded) {
+            _smartCutState.update { it.copy(lastSilenceResult = null) }
+            playbackController.syncState(_projectState.value, forceSeek = true)
+        }
+        toastMsg?.let { showToast(it) }
+    }
+
+    fun detectBeatsOnSelected() {
+        val state = _projectState.value
+        val ctx = resolveActiveCaptionContext(state)
+        val targetId = ctx.targetId
+        val uri = ctx.sourceUri
+        if (targetId == null || uri == null) {
+            showToast("Adicione um áudio ou vídeo na timeline primeiro.")
+            return
+        }
+        val ui = _smartCutState.value
+        if (ui.isAnalyzing) return
+
+        pausePlayback()
+        val rawSrcDur = (ctx.trimEndMs - ctx.trimStartMs).coerceAtLeast(40L)
+        val projSpeedMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
+        val speedAuto = ctx.speedAutomation
+
+        smartCutJob?.cancel()
+        smartCutJob = viewModelScope.launch {
+            _smartCutState.update {
+                it.copy(
+                    isAnalyzing = true,
+                    progress = 0.05f,
+                    stageText = "Extraindo ritmo e batidas...",
+                    lastError = null
+                )
+            }
+            try {
+                val res = smartCutEngine.analyzeBeats(
+                    targetId = targetId,
+                    sourceUri = uri,
+                    trimStartMs = ctx.trimStartMs,
+                    trimEndMs = ctx.trimEndMs,
+                    clipStartMs = ctx.clipStartMs,
+                    density = ui.beatDensity,
+                    mapSourceToTimelineMs = { srcOff ->
+                        speedAuto.mapSourceToOutputMs(srcOff, rawSrcDur, projSpeedMult)
+                    },
+                    onProgress = { p, stage ->
+                        _smartCutState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
+                res.fold(
+                    onSuccess = { beats ->
+                        if (beats.timelineBeatsMs.isEmpty()) {
+                            _smartCutState.update {
+                                it.copy(
+                                    isAnalyzing = false,
+                                    progress = 0f,
+                                    lastError = "Nenhuma batida rítmica forte encontrada neste clipe."
+                                )
+                            }
+                            return@fold
+                        }
+                        commitMutation(recordUndo = true) { cur ->
+                            cur.copy(beatMarkersMs = beats.timelineBeatsMs)
+                        }
+                        _smartCutState.update {
+                            it.copy(
+                                isAnalyzing = false,
+                                progress = 1f,
+                                stageText = "${beats.timelineBeatsMs.size} batidas marcadas (${beats.estimatedBpm} BPM)!",
+                                lastBeatResult = beats,
+                                lastError = null
+                            )
+                        }
+                        val bpmInfo = if (beats.estimatedBpm > 0) " (${beats.estimatedBpm} BPM)" else ""
+                        showToast("${beats.timelineBeatsMs.size} marcadores dourados de batida adicionados$bpmInfo!")
+                    },
+                    onFailure = { err ->
+                        _smartCutState.update {
+                            it.copy(
+                                isAnalyzing = false,
+                                progress = 0f,
+                                lastError = err.message ?: "Erro ao detectar batidas."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _smartCutState.update {
+                    it.copy(isAnalyzing = false, progress = 0f, stageText = "Detecção cancelada.")
+                }
+            } finally {
+                smartCutJob = null
+            }
+        }
+    }
+
+    fun cutMainVideoOnBeats() {
+        val beats = _projectState.value.beatMarkersMs
+        if (beats.isEmpty()) {
+            showToast("Detecte as batidas primeiro.")
+            return
+        }
+        pausePlayback()
+        var msg: String? = null
+        commitMutation(recordUndo = true) { state ->
+            when (val outcome = com.edipro.videoeditor.model.ClipSplitHelper.splitMainTrackAtTimelinePoints(state, beats)) {
+                is com.edipro.videoeditor.model.SplitOutcome.Success -> {
+                    msg = outcome.message
+                    outcome.updatedState
+                }
+                is com.edipro.videoeditor.model.SplitOutcome.Rejected -> {
+                    msg = outcome.message
+                    state
+                }
+            }
+        }
+        playbackController.syncState(_projectState.value, forceSeek = true)
+        msg?.let { showToast(it) }
+    }
+
+    fun clearBeatMarkers() {
+        if (_projectState.value.beatMarkersMs.isEmpty()) return
+        commitMutation(recordUndo = true) { it.copy(beatMarkersMs = emptyList()) }
+        _smartCutState.update { it.copy(lastBeatResult = null, stageText = "") }
+        showToast("Marcadores de batida removidos.")
+    }
+
+    fun cancelSmartCutAnalysis() {
+        val job = smartCutJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Análise de Corte IA cancelada.")
+        } else {
+            _smartCutState.update { it.copy(isAnalyzing = false) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Export MP4
     // -------------------------------------------------------------------------
 
@@ -3702,6 +4010,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         bgRemovalJob?.cancel()
         relightJob?.cancel()
         captionJob?.cancel()
+        smartCutJob?.cancel()
         rifeJob?.cancel()
         playbackController.release()
     }

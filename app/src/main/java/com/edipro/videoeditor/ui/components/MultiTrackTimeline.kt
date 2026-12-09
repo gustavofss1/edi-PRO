@@ -217,12 +217,13 @@ fun MultiTrackTimeline(
                     .horizontalScroll(horizontalScroll)
                     .padding(bottom = 18.dp)
             ) {
-                // 0. Ruler
+                // 0. Ruler + Musical Beat Markers
                 TimelineRuler(
                     totalSeconds = timelineSeconds,
                     dpPerSec = dpPerSec,
                     leadingPad = halfViewportDp,
                     trailingPad = halfViewportDp,
+                    beatMarkersMs = state.beatMarkersMs,
                     onTapTimeMs = onSeekTo
                 )
 
@@ -509,36 +510,62 @@ private fun TimelineRuler(
     dpPerSec: Dp,
     leadingPad: Dp,
     trailingPad: Dp,
+    beatMarkersMs: List<Long>,
     onTapTimeMs: (Long) -> Unit
 ) {
-    Row(
+    Box(
         modifier = Modifier
-            .height(22.dp)
-            .padding(start = leadingPad, end = trailingPad),
-        verticalAlignment = Alignment.Bottom
+            .height(24.dp)
+            .width(leadingPad + trailingPad + dpPerSec * (totalSeconds + 1))
     ) {
-        for (sec in 0..totalSeconds) {
-            Box(
-                modifier = Modifier
-                    .width(dpPerSec)
-                    .fillMaxHeight()
-                    .clickable { onTapTimeMs(sec * 1000L) },
-                contentAlignment = Alignment.BottomStart
-            ) {
-                if (sec % 2 == 0) {
-                    Text(
-                        text = formatTimecode(sec * 1000L),
-                        color = EdiColors.TextMuted,
-                        fontSize = 9.sp,
-                        modifier = Modifier.padding(bottom = 3.dp)
-                    )
-                } else {
+        Row(
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(start = leadingPad, end = trailingPad),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            for (sec in 0..totalSeconds) {
+                Box(
+                    modifier = Modifier
+                        .width(dpPerSec)
+                        .fillMaxHeight()
+                        .clickable { onTapTimeMs(sec * 1000L) },
+                    contentAlignment = Alignment.BottomStart
+                ) {
+                    if (sec % 2 == 0) {
+                        Text(
+                            text = formatTimecode(sec * 1000L),
+                            color = EdiColors.TextMuted,
+                            fontSize = 9.sp,
+                            modifier = Modifier.padding(bottom = 5.dp)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .padding(bottom = 7.dp)
+                                .size(3.dp)
+                                .clip(CircleShape)
+                                .background(EdiColors.TextMuted.copy(alpha = 0.6f))
+                        )
+                    }
+                }
+            }
+        }
+
+        // Golden CapCut-style beat markers along the ruler (tap to jump playhead to exact beat)
+        if (beatMarkersMs.isNotEmpty()) {
+            val maxRulerMs = (totalSeconds + 1) * 1000L
+            beatMarkersMs.forEach { beatMs ->
+                if (beatMs in 0L..maxRulerMs) {
+                    val xDp = leadingPad + dpPerSec * (beatMs / 1000f) - 4.dp
                     Box(
                         modifier = Modifier
-                            .padding(bottom = 5.dp)
-                            .size(3.dp)
+                            .offset(x = xDp, y = 14.dp)
+                            .size(8.dp)
                             .clip(CircleShape)
-                            .background(EdiColors.TextMuted.copy(alpha = 0.6f))
+                            .background(EdiColors.AccentAmber)
+                            .border(1.dp, Color.Black.copy(alpha = 0.65f), CircleShape)
+                            .clickable { onTapTimeMs(beatMs) }
                     )
                 }
             }

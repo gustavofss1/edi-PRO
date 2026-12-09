@@ -84,6 +84,7 @@ import com.edipro.videoeditor.ui.components.MultiTrackTimeline
 import com.edipro.videoeditor.ui.components.PreviewViewport
 import com.edipro.videoeditor.ui.components.RelightToolPanel
 import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
+import com.edipro.videoeditor.ui.components.SmartCutToolPanel
 import com.edipro.videoeditor.ui.components.SpeedToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
 import com.edipro.videoeditor.ui.components.TrimToolPanel
@@ -104,6 +105,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val bgRemovalState by viewModel.bgRemovalState.collectAsState()
     val relightState by viewModel.relightState.collectAsState()
     val captionState by viewModel.captionState.collectAsState()
+    val smartCutState by viewModel.smartCutState.collectAsState()
     val speedState by viewModel.speedState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
@@ -270,6 +272,28 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onDelete = viewModel::deleteSelected,
                     onClose = viewModel::closeActiveTool
                 )
+
+                ActiveToolTab.SMART_CUT -> {
+                    val audioCtx = viewModel.resolveActiveCaptionContext(state)
+                    SmartCutToolPanel(
+                        smartCutState = smartCutState,
+                        audioContext = audioCtx,
+                        beatMarkersCount = state.beatMarkersMs.size,
+                        onSelectMode = viewModel::setSmartCutMode,
+                        onThresholdChange = viewModel::setSmartCutThreshold,
+                        onMinSilenceChange = viewModel::setSmartCutMinSilenceMs,
+                        onPaddingChange = viewModel::setSmartCutPaddingMs,
+                        onSelectBeatDensity = viewModel::setSmartCutBeatDensity,
+                        onDownloadVadModel = viewModel::downloadSileroVadModel,
+                        onAnalyzeSilences = viewModel::analyzeSilencesOnSelected,
+                        onApplySilenceCut = viewModel::applySmartCutSilenceRemoval,
+                        onDetectBeats = viewModel::detectBeatsOnSelected,
+                        onCutVideoOnBeats = viewModel::cutMainVideoOnBeats,
+                        onClearBeatMarkers = viewModel::clearBeatMarkers,
+                        onCancelAnalysis = viewModel::cancelSmartCutAnalysis,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
 
                 ActiveToolTab.SPEED -> {
                     val speedCtx = viewModel.resolveActiveSpeedContext(state)

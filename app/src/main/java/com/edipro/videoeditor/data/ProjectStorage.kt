@@ -71,6 +71,9 @@ object ProjectSerializer {
         root.put("overlayTracks", JSONArray().apply {
             state.overlayTracks.forEach { put(encodeOverlayTrack(it)) }
         })
+        root.put("beatMarkersMs", JSONArray().apply {
+            state.beatMarkersMs.forEach { put(it) }
+        })
         return root.toString(2)
     }
 
@@ -113,6 +116,14 @@ object ProjectSerializer {
             overlayTracks.add(OverlayTrack(id = "layer-default-1", name = "Camada 1"))
         }
 
+        val beatMarkers = mutableListOf<Long>()
+        val beatsArr = root.optJSONArray("beatMarkersMs")
+        if (beatsArr != null) {
+            for (i in 0 until beatsArr.length()) {
+                beatMarkers.add(beatsArr.optLong(i, 0L).coerceAtLeast(0L))
+            }
+        }
+
         return ProjectState(
             projectId = projectId,
             projectName = projectName,
@@ -127,6 +138,7 @@ object ProjectSerializer {
             mainTrackVolume = root.optJSONObject("mainTrackVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
             audioTrackVolume = root.optJSONObject("audioTrackVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
             projectSpeed = root.optJSONObject("projectSpeed")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            beatMarkersMs = beatMarkers.distinct().sorted(),
             playheadMs = playheadMs,
             isPlaying = false,
             zoomPxPerSec = zoomPxPerSec,

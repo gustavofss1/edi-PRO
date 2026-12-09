@@ -289,4 +289,297 @@ object ClipSplitHelper {
             message = "Camada dividida!"
         )
     }
+
+    /**
+     * Slices a target clip ([MainClip], [AudioClip], or video [OverlayItem]) according to Silero VAD
+     * [keepSourceRanges] (offsets in ms relative to `clip.trimStartMs`).
+     *
+     * - When [removeSilences] is `true`, silent gaps are removed and kept speech segments are packed
+     *   back-to-back (automatic YouTube/Reels jump-cut).
+     * - When [removeSilences] is `false`, cuts are inserted at every speech/silence boundary while
+     *   preserving all segments so the user can review pauses manually.
+     */
+    fun applyJumpCutKeepRanges(
+        state: ProjectState,
+        targetId: String,
+        keepSourceRanges: List<SpeechInterval>,
+        removeSilences: Boolean = true
+    ): SplitOutcome {
+        val mainIdx = state.mainClips.indexOfFirst { it.id == targetId }
+        if (mainIdx >= 0) {
+            return sliceMainClipByRanges(state, mainIdx, keepSourceRanges, removeSilences)
+        }
+        val audioIdx = state.audioClips.indexOfFirst { it.id == targetId }
+        if (audioIdx >= 0) {
+            return sliceAudioClipByRanges(state, audioIdx, keepSourceRanges, removeSilences)
+        }
+        for (track in state.overlayTracks) {
+            val itemIdx = track.items.indexOfFirst { it.id == targetId }
+            if (itemIdx >= 0) {
+                return sliceOverlayItemByRanges(state, track, itemIdx, keepSourceRanges, removeSilences)
+            }
+        }
+        return SplitOutcome.Rejected("Clipe alvo não encontrado na timeline.")
+    }
+
+    /**
+     * Batch-splits Main Track clips at every beat timestamp in [timelinePointsMs],
+     * automatically skipping beats too close to clip boundaries or previous cuts.
+     */
+    fun splitMainTrackAtTimelinePoints(
+        state: ProjectState,
+        timelinePointsMs: List<Long>
+    ): SplitOutcome {
+        if (state.mainClips.isEmpty()) {
+            return SplitOutcome.Rejected("Adicione um vídeo na faixa principal para cortar nas batidas.")
+        }
+        val sortedPoints = timelinePointsMs.filter { it > 0L }.distinct().sorted()
+        if (sortedPoints.isEmpty()) {
+            return SplitOutcome.Rejected("Nenhuma batida detectada para realizar cortes.")
+        }
+
+        var working = state
+        var cutsMade = 0
+        for (pt in sortedPoints) {
+            when (val res = splitActiveMainClip(working, pt)) {
+                is SplitOutcome.Success -> {
+                    working = res.updatedState
+                    cutsMade++
+                }
+                is SplitOutcome.Rejected -> Unit
+            }
+        }
+        return if (cutsMade > 0) {
+            SplitOutcome.Success(
+                updatedState = working,
+                message = "$cutsMade cortes criados no ritmo das batidas!"
+            )
+        } else {
+            SplitOutcome.Rejected("As batidas ficaram muito próximas das bordas do clipe para cortar.")
+        }
+    }
+
+    private fun buildNormalizedSourceSlices(
+        rawDuration: Long,
+        keepSourceRanges: List<SpeechInterval>,
+        removeSilences: Boolean
+    ): List<SpeechInterval> {
+        val clampedKeep = keepSourceRanges
+            .map { seg ->
+                SpeechInterval(
+                    startMs = seg.startMs.coerceIn(0L, rawDuration),
+                    endMs = seg.endMs.coerceIn(0L, rawDuration)
+                )
+            }
+            .filter { it.endMs - it.startMs >= MIN_SOURCE_SLICE_MS }
+            .sortedBy { it.startMs }
+
+        if (clampedKeep.isEmpty()) return emptyList()
+        if (removeSilences) return clampedKeep
+
+        // Keep all segments (insert cuts at every boundary without deleting silences)
+        val cuts = sortedSetOf(0L, rawDuration)
+        for (seg in clampedKeep) {
+            if (seg.startMs > MIN_SOURCE_SLICE_MS && seg.startMs < rawDuration - MIN_SOURCE_SLICE_MS) {
+                cuts.add(seg.startMs)
+            }
+            if (seg.endMs > MIN_SOURCE_SLICE_MS && seg.endMs < rawDuration - MIN_SOURCE_SLICE_MS) {
+                cuts.add(seg.endMs)
+            }
+        }
+        val list = cuts.toList()
+        val out = mutableListOf<SpeechInterval>()
+        for (i in 0 until list.lastIndex) {
+            val s = list[i]
+            val e = list[i + 1]
+            if (e - s >= MIN_SOURCE_SLICE_MS) out.add(SpeechInterval(s, e))
+        }
+        return out
+    }
+
+    private fun sliceMainClipByRanges(
+        state: ProjectState,
+        idx: Int,
+        keepSourceRanges: List<SpeechInterval>,
+        removeSilences: Boolean
+    ): SplitOutcome {
+        val clip = state.mainClips[idx]
+        val safeTrimStart = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+        val safeTrimEnd = maxOf(clip.trimStartMs, clip.trimEndMs)
+        val rawDuration = (safeTrimEnd - safeTrimStart).coerceAtLeast(40L)
+        val slices = buildNormalizedSourceSlices(rawDuration, keepSourceRanges, removeSilences)
+        if (slices.isEmpty()) {
+            return SplitOutcome.Rejected("Nenhuma fala válida encontrada para manter neste clipe.")
+        }
+        if (slices.size == 1 && slices[0].startMs == 0L && slices[0].endMs == rawDuration) {
+            return SplitOutcome.Rejected("Nenhum silêncio acima do mínimo foi encontrado neste clipe.")
+        }
+
+        val projMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
+        val newParts = slices.mapIndexed { partIdx, seg ->
+            val partTrimStart = safeTrimStart + seg.startMs
+            val partTrimEnd = safeTrimStart + seg.endMs
+            val partSrcDur = (partTrimEnd - partTrimStart).coerceAtLeast(40L)
+            val outStart = if (clip.kind == MediaKind.VIDEO) {
+                clip.speedAutomation.mapSourceToOutputMs(seg.startMs, rawDuration, projMult)
+            } else seg.startMs
+            val outEnd = if (clip.kind == MediaKind.VIDEO) {
+                clip.speedAutomation.mapSourceToOutputMs(seg.endMs, rawDuration, projMult)
+            } else seg.endMs
+            val outDur = (outEnd - outStart).coerceAtLeast(40L)
+
+            clip.copy(
+                id = if (partIdx == 0) clip.id else UUID.randomUUID().toString(),
+                trimStartMs = partTrimStart,
+                trimEndMs = partTrimEnd,
+                speedAutomation = if (clip.kind == MediaKind.VIDEO) {
+                    clip.speedAutomation.sliceForSourceRange(seg.startMs, partSrcDur)
+                } else clip.speedAutomation,
+                volumeAutomation = clip.volumeAutomation.sliceForClip(outStart, outDur),
+                stems = clip.stems?.sliceForClip(outStart, outDur),
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(outStart, outDur),
+                relight = clip.relight?.sliceForClip(outStart, outDur)
+            )
+        }
+
+        val mutable = state.mainClips.toMutableList()
+        mutable.removeAt(idx)
+        mutable.addAll(idx, newParts)
+
+        val msg = if (removeSilences) {
+            "Silêncios removidos! Clipe dividido em ${newParts.size} trechos de fala."
+        } else {
+            "Clipe fatiado em ${newParts.size} partes nos silêncios."
+        }
+        return SplitOutcome.Success(
+            updatedState = state.copy(
+                mainClips = mutable,
+                selection = SelectionTarget.MainClipTarget(newParts.first().id)
+            ),
+            message = msg
+        )
+    }
+
+    private fun sliceAudioClipByRanges(
+        state: ProjectState,
+        idx: Int,
+        keepSourceRanges: List<SpeechInterval>,
+        removeSilences: Boolean
+    ): SplitOutcome {
+        val clip = state.audioClips[idx]
+        val safeTrimStart = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+        val safeTrimEnd = maxOf(clip.trimStartMs, clip.trimEndMs)
+        val rawDuration = (safeTrimEnd - safeTrimStart).coerceAtLeast(40L)
+        val slices = buildNormalizedSourceSlices(rawDuration, keepSourceRanges, removeSilences)
+        if (slices.isEmpty()) {
+            return SplitOutcome.Rejected("Nenhuma fala válida encontrada neste áudio.")
+        }
+        if (slices.size == 1 && slices[0].startMs == 0L && slices[0].endMs == rawDuration) {
+            return SplitOutcome.Rejected("Nenhum silêncio acima do mínimo foi encontrado neste áudio.")
+        }
+
+        var cursorTimelineMs = clip.startMs
+        val newParts = slices.mapIndexed { partIdx, seg ->
+            val partDur = (seg.endMs - seg.startMs).coerceAtLeast(40L)
+            val partStartOnTimeline = if (removeSilences) cursorTimelineMs else (clip.startMs + seg.startMs)
+            cursorTimelineMs += partDur
+            clip.copy(
+                id = if (partIdx == 0) clip.id else UUID.randomUUID().toString(),
+                startMs = partStartOnTimeline,
+                trimStartMs = safeTrimStart + seg.startMs,
+                trimEndMs = safeTrimStart + seg.endMs,
+                volumeAutomation = clip.volumeAutomation.sliceForClip(seg.startMs, partDur),
+                stems = clip.stems?.sliceForClip(seg.startMs, partDur)
+            )
+        }
+
+        val mutable = state.audioClips.toMutableList()
+        mutable.removeAt(idx)
+        mutable.addAll(idx, newParts)
+
+        val msg = if (removeSilences) {
+            "Silêncios removidos do áudio (${newParts.size} trechos)."
+        } else {
+            "Áudio fatiado em ${newParts.size} trechos nos silêncios."
+        }
+        return SplitOutcome.Success(
+            updatedState = state.copy(
+                audioClips = mutable,
+                selection = SelectionTarget.AudioClipTarget(newParts.first().id)
+            ),
+            message = msg
+        )
+    }
+
+    private fun sliceOverlayItemByRanges(
+        state: ProjectState,
+        track: OverlayTrack,
+        idx: Int,
+        keepSourceRanges: List<SpeechInterval>,
+        removeSilences: Boolean
+    ): SplitOutcome {
+        val item = track.items[idx]
+        val safeTrimStart = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
+        val safeTrimEnd = maxOf(item.trimStartMs, item.trimEndMs)
+        val rawDuration = (safeTrimEnd - safeTrimStart).coerceAtLeast(40L)
+        val slices = buildNormalizedSourceSlices(rawDuration, keepSourceRanges, removeSilences)
+        if (slices.isEmpty()) {
+            return SplitOutcome.Rejected("Nenhuma fala válida encontrada nesta camada.")
+        }
+        if (slices.size == 1 && slices[0].startMs == 0L && slices[0].endMs == rawDuration) {
+            return SplitOutcome.Rejected("Nenhum silêncio acima do mínimo foi encontrado nesta camada.")
+        }
+
+        val projMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
+        var cursorTimelineMs = item.startMs
+        val newParts = slices.mapIndexed { partIdx, seg ->
+            val partTrimStart = safeTrimStart + seg.startMs
+            val partTrimEnd = safeTrimStart + seg.endMs
+            val partSrcDur = (partTrimEnd - partTrimStart).coerceAtLeast(40L)
+            val outStart = if (item.type == OverlayType.VIDEO) {
+                item.speedAutomation.mapSourceToOutputMs(seg.startMs, rawDuration, projMult)
+            } else seg.startMs
+            val outEnd = if (item.type == OverlayType.VIDEO) {
+                item.speedAutomation.mapSourceToOutputMs(seg.endMs, rawDuration, projMult)
+            } else seg.endMs
+            val outDur = (outEnd - outStart).coerceAtLeast(40L)
+            val partTimelineStart = if (removeSilences) cursorTimelineMs else (item.startMs + outStart)
+            cursorTimelineMs += outDur
+
+            item.copy(
+                id = if (partIdx == 0) item.id else UUID.randomUUID().toString(),
+                startMs = partTimelineStart,
+                trimStartMs = partTrimStart,
+                trimEndMs = partTrimEnd,
+                speedAutomation = if (item.type == OverlayType.VIDEO) {
+                    item.speedAutomation.sliceForSourceRange(seg.startMs, partSrcDur)
+                } else item.speedAutomation,
+                volumeAutomation = item.volumeAutomation.sliceForClip(outStart, outDur),
+                stems = item.stems?.sliceForClip(outStart, outDur),
+                rifeFrames = item.rifeFrames?.sliceForOutputRange(outStart, outDur),
+                relight = item.relight?.sliceForClip(outStart, outDur)
+            )
+        }
+
+        val updatedTracks = state.overlayTracks.map { t ->
+            if (t.id == track.id) {
+                val items = t.items.toMutableList()
+                items.removeAt(idx)
+                items.addAll(idx, newParts)
+                t.copy(items = items)
+            } else t
+        }
+        val msg = if (removeSilences) {
+            "Silêncios removidos da camada (${newParts.size} trechos)."
+        } else {
+            "Camada fatiada em ${newParts.size} trechos nos silêncios."
+        }
+        return SplitOutcome.Success(
+            updatedState = state.copy(
+                overlayTracks = updatedTracks,
+                selection = SelectionTarget.OverlayItemTarget(track.id, newParts.first().id)
+            ),
+            message = msg
+        )
+    }
 }

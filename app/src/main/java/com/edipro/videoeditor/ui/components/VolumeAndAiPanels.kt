@@ -493,6 +493,7 @@ fun BottomEditorToolbar(
 ) {
     val tools = listOf(
         Triple(ActiveToolTab.TRIM, "Recortar", Icons.Default.ContentCut),
+        Triple(ActiveToolTab.SMART_CUT, "Corte IA", Icons.Default.GraphicEq),
         Triple(ActiveToolTab.SPEED, "Velocidade", Icons.Default.Speed),
         Triple(ActiveToolTab.FPS_BOOST, "FPS IA", Icons.Default.SlowMotionVideo),
         Triple(ActiveToolTab.AUDIO, "Áudio", Icons.Default.MusicNote),
@@ -521,6 +522,7 @@ fun BottomEditorToolbar(
             val isSelected = activeTool == tab
             val tint = when {
                 isSelected -> EdiColors.AccentCyan
+                tab == ActiveToolTab.SMART_CUT -> EdiColors.AccentAmber
                 tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
                 tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan
                 tab == ActiveToolTab.CAPTIONS -> EdiColors.AccentCyan

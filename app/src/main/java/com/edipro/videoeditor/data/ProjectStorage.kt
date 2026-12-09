@@ -13,6 +13,11 @@ import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.RelightDepthModelVariant
+import com.edipro.videoeditor.model.RelightLightKeyframe
+import com.edipro.videoeditor.model.RelightLightType
+import com.edipro.videoeditor.model.RelightTargetZone
 import com.edipro.videoeditor.model.RifeInterpolationData
 import com.edipro.videoeditor.model.RifeModelVariant
 import com.edipro.videoeditor.model.SavedProjectSummary
@@ -25,6 +30,7 @@ import com.edipro.videoeditor.model.StemKind
 import com.edipro.videoeditor.model.StemSeparationData
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VirtualLight3D
 import com.edipro.videoeditor.model.VoiceEffectType
 import com.edipro.videoeditor.model.VolumeAutomation
 import com.edipro.videoeditor.model.VolumeKeyframe
@@ -336,6 +342,114 @@ object ProjectSerializer {
         return s to e
     }
 
+    private fun encodeRelight(r: RelightData): JSONObject = JSONObject().apply {
+        put("enabled", r.enabled)
+        put("hasAiDepthMap", r.hasAiDepthMap)
+        put("modelVariant", r.modelVariant.name)
+        put("isVideoSequence", r.isVideoSequence)
+        r.depthImagePath?.let { put("depthImagePath", it) }
+        r.frameDir?.let { put("frameDir", it) }
+        put("frameFps", r.frameFps)
+        put("frameCount", r.frameCount)
+        put("startFrameIndex", r.startFrameIndex)
+        put("sourceTrimStartMs", r.sourceTrimStartMs)
+        put("ambientLevel", r.ambientLevel.toDouble())
+        put("depthSplit", r.depthSplit.toDouble())
+        put("reliefStrength", r.reliefStrength.toDouble())
+        put("portraitBlur", r.portraitBlur.toDouble())
+        put("lights", JSONArray().apply {
+            r.lights.forEach { light ->
+                put(JSONObject().apply {
+                    put("id", light.id)
+                    put("name", light.name)
+                    put("type", light.type.name)
+                    put("targetZone", light.targetZone.name)
+                    put("colorArgb", light.colorArgb)
+                    put("x", light.x.toDouble())
+                    put("y", light.y.toDouble())
+                    put("z", light.z.toDouble())
+                    put("intensity", light.intensity.toDouble())
+                    put("radius", light.radius.toDouble())
+                    put("softness", light.softness.toDouble())
+                    put("enabled", light.enabled)
+                    put("keyframes", JSONArray().apply {
+                        light.keyframes.forEach { kf ->
+                            put(JSONObject().apply {
+                                put("timeMs", kf.timeMs)
+                                put("x", kf.x.toDouble())
+                                put("y", kf.y.toDouble())
+                                put("z", kf.z.toDouble())
+                                put("intensity", kf.intensity.toDouble())
+                                put("radius", kf.radius.toDouble())
+                            })
+                        }
+                    })
+                })
+            }
+        })
+    }
+
+    private fun decodeRelight(obj: JSONObject): RelightData {
+        val lights = mutableListOf<VirtualLight3D>()
+        val lArr = obj.optJSONArray("lights")
+        if (lArr != null) {
+            for (i in 0 until lArr.length()) {
+                val lo = lArr.optJSONObject(i) ?: continue
+                val kfs = mutableListOf<RelightLightKeyframe>()
+                val kArr = lo.optJSONArray("keyframes")
+                if (kArr != null) {
+                    for (j in 0 until kArr.length()) {
+                        val ko = kArr.optJSONObject(j) ?: continue
+                        kfs.add(
+                            RelightLightKeyframe(
+                                timeMs = ko.optLong("timeMs", 0L).coerceAtLeast(0L),
+                                x = ko.optDouble("x", 0.35).toFloat().coerceIn(0f, 1f),
+                                y = ko.optDouble("y", 0.30).toFloat().coerceIn(0f, 1f),
+                                z = ko.optDouble("z", 0.80).toFloat().coerceIn(0.05f, 1.45f),
+                                intensity = ko.optDouble("intensity", 1.2).toFloat().coerceIn(0f, 2.5f),
+                                radius = ko.optDouble("radius", 0.75).toFloat().coerceIn(0.12f, 1.6f)
+                            )
+                        )
+                    }
+                }
+                lights.add(
+                    VirtualLight3D(
+                        id = lo.optString("id").ifBlank { UUID.randomUUID().toString() },
+                        name = lo.optString("name", "Luz ${i + 1}"),
+                        type = enumOrDefault(lo.optString("type"), RelightLightType.POINT_3D),
+                        targetZone = enumOrDefault(lo.optString("targetZone"), RelightTargetZone.FULL_SCENE),
+                        colorArgb = lo.optLong("colorArgb", 0xFFFFDFB8L),
+                        x = lo.optDouble("x", 0.35).toFloat().coerceIn(0f, 1f),
+                        y = lo.optDouble("y", 0.30).toFloat().coerceIn(0f, 1f),
+                        z = lo.optDouble("z", 0.80).toFloat().coerceIn(0.05f, 1.45f),
+                        intensity = lo.optDouble("intensity", 1.2).toFloat().coerceIn(0f, 2.5f),
+                        radius = lo.optDouble("radius", 0.75).toFloat().coerceIn(0.12f, 1.6f),
+                        softness = lo.optDouble("softness", 0.48).toFloat().coerceIn(0.05f, 1.0f),
+                        enabled = lo.optBoolean("enabled", true),
+                        keyframes = kfs.sortedBy { it.timeMs }
+                    )
+                )
+            }
+        }
+        return RelightData(
+            enabled = obj.optBoolean("enabled", true),
+            hasAiDepthMap = obj.optBoolean("hasAiDepthMap", false),
+            modelVariant = enumOrDefault(obj.optString("modelVariant"), RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8),
+            isVideoSequence = obj.optBoolean("isVideoSequence", false),
+            depthImagePath = obj.optStringOrNull("depthImagePath"),
+            frameDir = obj.optStringOrNull("frameDir"),
+            frameFps = obj.optInt("frameFps", 20).coerceIn(12, 30),
+            frameCount = obj.optInt("frameCount", 0).coerceAtLeast(0),
+            startFrameIndex = obj.optInt("startFrameIndex", 0).coerceAtLeast(0),
+            sourceTrimStartMs = obj.optLong("sourceTrimStartMs", 0L).coerceAtLeast(0L),
+            ambientLevel = obj.optDouble("ambientLevel", 0.72).toFloat().coerceIn(0.15f, 1.45f),
+            depthSplit = obj.optDouble("depthSplit", 0.46).toFloat().coerceIn(0.10f, 0.90f),
+            reliefStrength = obj.optDouble("reliefStrength", 1.05).toFloat().coerceIn(0.15f, 3.0f),
+            portraitBlur = obj.optDouble("portraitBlur", 0.0).toFloat().coerceIn(0f, 1f),
+            lights = lights.ifEmpty { listOf(VirtualLight3D()) }
+        )
+    }
+
     private fun encodeMainClip(c: MainClip): JSONObject = JSONObject().apply {
         put("id", c.id)
         put("uriString", c.uriString)
@@ -355,6 +469,7 @@ object ProjectSerializer {
         c.voiceEffectAudioPath?.let { put("voiceEffectAudioPath", it) }
         c.stems?.let { put("stems", encodeStems(it)) }
         c.cutout?.let { put("cutout", encodeCutout(it)) }
+        c.relight?.let { put("relight", encodeRelight(it)) }
         put("thumbnailPaths", JSONArray(c.thumbnailPaths))
     }
 
@@ -394,6 +509,7 @@ object ProjectSerializer {
             voiceEffectAudioPath = obj.optStringOrNull("voiceEffectAudioPath"),
             stems = obj.optJSONObject("stems")?.let(::decodeStems),
             cutout = obj.optJSONObject("cutout")?.let(::decodeCutout),
+            relight = obj.optJSONObject("relight")?.let(::decodeRelight),
             thumbnailPaths = thumbs
         )
     }
@@ -502,6 +618,7 @@ object ProjectSerializer {
         item.voiceEffectAudioPath?.let { put("voiceEffectAudioPath", it) }
         item.stems?.let { put("stems", encodeStems(it)) }
         item.cutout?.let { put("cutout", encodeCutout(it)) }
+        item.relight?.let { put("relight", encodeRelight(it)) }
     }
 
     private fun decodeOverlayItem(obj: JSONObject): OverlayItem {
@@ -538,7 +655,8 @@ object ProjectSerializer {
             voiceEffectIntensity = obj.optDouble("voiceEffectIntensity", 0.85).toFloat(),
             voiceEffectAudioPath = obj.optStringOrNull("voiceEffectAudioPath"),
             stems = obj.optJSONObject("stems")?.let(::decodeStems),
-            cutout = obj.optJSONObject("cutout")?.let(::decodeCutout)
+            cutout = obj.optJSONObject("cutout")?.let(::decodeCutout),
+            relight = obj.optJSONObject("relight")?.let(::decodeRelight)
         )
     }
 
@@ -672,7 +790,8 @@ object FreezeFrameHelper {
                 speedAutomation = clip.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                 volumeAutomation = clip.volumeAutomation.sliceForClip(0L, localOutOffset),
                 stems = clip.stems?.sliceForClip(0L, localOutOffset),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, localOutOffset)
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, localOutOffset),
+                relight = clip.relight?.sliceForClip(0L, localOutOffset)
             )
             val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
             val secondPart = clip.copy(
@@ -682,7 +801,8 @@ object FreezeFrameHelper {
                 speedAutomation = clip.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                 volumeAutomation = clip.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                 stems = clip.stems?.sliceForClip(localOutOffset, secondDuration),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration)
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration),
+                relight = clip.relight?.sliceForClip(localOutOffset, secondDuration)
             )
             mutable[idx] = firstPart
             mutable.add(idx + 1, freezeClip)
@@ -761,7 +881,8 @@ object FreezeFrameHelper {
                         speedAutomation = item.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(0L, localOutOffset),
                         stems = item.stems?.sliceForClip(0L, localOutOffset),
-                        rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, localOutOffset)
+                        rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, localOutOffset),
+                        relight = item.relight?.sliceForClip(0L, localOutOffset)
                     )
                     val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
                     val secondPart = item.copy(
@@ -772,7 +893,8 @@ object FreezeFrameHelper {
                         speedAutomation = item.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                         stems = item.stems?.sliceForClip(localOutOffset, secondDuration),
-                        rifeFrames = item.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration)
+                        rifeFrames = item.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration),
+                        relight = item.relight?.sliceForClip(localOutOffset, secondDuration)
                     )
                     items[idx] = firstPart
                     items.add(idx + 1, freezeItem)

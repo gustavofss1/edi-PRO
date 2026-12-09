@@ -733,6 +733,22 @@ private fun MainTrackClipBlock(
                 }
                 Spacer(Modifier.width(3.dp))
             }
+            if (clip.relight?.enabled == true) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentAmber)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = if (clip.relight.hasAiDepthMap) "Luz 3D" else "Luz",
+                        color = Color.Black,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.width(3.dp))
+            }
             Text(
                 text = clip.displayName,
                 color = Color.White,

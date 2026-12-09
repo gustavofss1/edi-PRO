@@ -1,7 +1,9 @@
 package com.edipro.videoeditor.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.net.Uri
 import android.util.LruCache
 import android.view.ViewGroup
 import androidx.annotation.OptIn
@@ -10,6 +12,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentSize
@@ -27,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -41,10 +46,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -54,28 +62,37 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.edipro.videoeditor.ai.Relight3DEngine
 import com.edipro.videoeditor.fonts.FontCatalog
+import com.edipro.videoeditor.model.ActiveToolTab
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
 import com.edipro.videoeditor.ui.theme.EdiColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 private val previewFrameCache = object : LruCache<String, ImageBitmap>(20) {}
+private val relightSourceBitmapCache = object : LruCache<String, Bitmap>(10) {}
+private val relightLitFrameCache = object : LruCache<String, ImageBitmap>(18) {}
 
 /**
  * Flicker-free frame-sequence renderer for RIFE (30/60/120fps) and AI video cutouts.
@@ -121,11 +138,261 @@ private fun SmoothFrameSequenceImage(
     }
 }
 
+/**
+ * Flicker-free live 3D Relighting preview renderer.
+ * Caches decoded source frames (~540px max dim) in memory so dragging 3D light bulbs on screen
+ * updates lighting in ~15ms with zero disk reload and zero black flashes.
+ */
+@Composable
+private fun RelitPreviewImage(
+    sourcePath: String?,
+    sourceUriString: String?,
+    depthPath: String?,
+    relight: RelightData,
+    localOutputTimeMs: Long,
+    contentDescription: String?,
+    contentScale: ContentScale,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val srcKey = sourcePath ?: sourceUriString ?: return
+    val sig = relight.visualSignature(localOutputTimeMs)
+    val cacheKey = "$srcKey|${depthPath ?: "proxy"}|$sig"
+
+    var displayed by remember { mutableStateOf<ImageBitmap?>(relightLitFrameCache.get(cacheKey)) }
+
+    LaunchedEffect(cacheKey) {
+        val cached = relightLitFrameCache.get(cacheKey)
+        if (cached != null) {
+            displayed = cached
+            return@LaunchedEffect
+        }
+        val rendered = withContext(Dispatchers.Default) {
+            runCatching {
+                val srcBmp = relightSourceBitmapCache.get(srcKey)?.takeIf { !it.isRecycled } ?: run {
+                    val loaded = if (!sourcePath.isNullOrBlank()) {
+                        decodePreviewFileBitmap(sourcePath, maxDim = 540)
+                    } else if (!sourceUriString.isNullOrBlank()) {
+                        decodePreviewUriBitmap(context, sourceUriString.toUri(), maxDim = 540)
+                    } else null
+                    if (loaded != null) {
+                        relightSourceBitmapCache.put(srcKey, loaded)
+                    }
+                    loaded
+                } ?: return@runCatching null
+
+                val litBmp = Relight3DEngine.renderRelitBitmap(
+                    sourceBitmap = srcBmp,
+                    depthPngPath = depthPath,
+                    config = relight,
+                    localOutputTimeMs = localOutputTimeMs
+                )
+                litBmp.asImageBitmap()
+            }.getOrNull()
+        }
+        if (rendered != null) {
+            relightLitFrameCache.put(cacheKey, rendered)
+            displayed = rendered
+        }
+    }
+
+    val img = displayed
+    if (img != null) {
+        Image(
+            bitmap = img,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            modifier = modifier
+        )
+    }
+}
+
+private fun decodePreviewFileBitmap(path: String, maxDim: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (max(bounds.outWidth, bounds.outHeight) / sample > maxDim * 2) sample *= 2
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val bmp = BitmapFactory.decodeFile(path, opts) ?: return null
+    val m = max(bmp.width, bmp.height)
+    if (m <= maxDim) return bmp
+    val s = maxDim.toFloat() / m.toFloat()
+    val scaled = Bitmap.createScaledBitmap(bmp, (bmp.width * s).roundToInt().coerceAtLeast(16), (bmp.height * s).roundToInt().coerceAtLeast(16), true)
+    bmp.recycle()
+    return scaled
+}
+
+private fun decodePreviewUriBitmap(context: android.content.Context, uri: Uri, maxDim: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (max(bounds.outWidth, bounds.outHeight) / sample > maxDim * 2) sample *= 2
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
+    val m = max(bmp.width, bmp.height)
+    if (m <= maxDim) return bmp
+    val s = maxDim.toFloat() / m.toFloat()
+    val scaled = Bitmap.createScaledBitmap(bmp, (bmp.width * s).roundToInt().coerceAtLeast(16), (bmp.height * s).roundToInt().coerceAtLeast(16), true)
+    bmp.recycle()
+    return scaled
+}
+
+/**
+ * Instant translucent lighting preview drawn over live ExoPlayer video BEFORE running the 3D AI depth pass,
+ * so the user immediately sees lights, colors, and ambient mood react as they drag bulbs.
+ */
+@Composable
+private fun InstantVideoRelightGlowOverlay(
+    relight: RelightData,
+    localOutputTimeMs: Long,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        // Dim unlit scene when ambient < 1.0
+        val dimAlpha = (1f - relight.ambientLevel).coerceIn(0f, 0.72f)
+        if (dimAlpha > 0.01f) {
+            drawRect(color = Color.Black.copy(alpha = dimAlpha))
+        }
+        val liftAlpha = (relight.ambientLevel - 1f).coerceIn(0f, 0.35f)
+        if (liftAlpha > 0.01f) {
+            drawRect(color = Color.White.copy(alpha = liftAlpha * 0.45f), blendMode = BlendMode.Screen)
+        }
+        for (light in relight.lights) {
+            if (!light.enabled || light.intensity <= 0.02f) continue
+            val pose = light.evaluateAt(localOutputTimeMs)
+            val center = Offset(pose.x * size.width, pose.y * size.height)
+            val radiusPx = (pose.radius * max(size.width, size.height) * 0.72f).coerceAtLeast(40f)
+            val baseColor = Color(light.colorArgb)
+            val peakAlpha = (pose.intensity * 0.34f).coerceIn(0.05f, 0.75f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        baseColor.copy(alpha = peakAlpha),
+                        baseColor.copy(alpha = peakAlpha * 0.38f),
+                        Color.Transparent
+                    ),
+                    center = center,
+                    radius = radiusPx
+                ),
+                radius = radiusPx,
+                center = center,
+                blendMode = BlendMode.Screen
+            )
+        }
+    }
+}
+
+/**
+ * Interactive draggable 3D Light Bulb handles floating directly over the preview canvas
+ * when the user has the "Luz 3D IA" panel open (CapCut Relight experience!).
+ */
+@Composable
+private fun RelightHandlesCanvasOverlay(
+    relight: RelightData,
+    localOutputTimeMs: Long,
+    selectedLightId: String?,
+    canvasWidthPx: Float,
+    canvasHeightPx: Float,
+    onSelectLight: (String) -> Unit,
+    onMoveLight: (lightId: String, newX: Float, newY: Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeSelectedId = relight.lights.firstOrNull { it.id == selectedLightId }?.id
+        ?: relight.lights.firstOrNull()?.id
+
+    Box(modifier = modifier) {
+        // Draw subtle dashed radius circle for the selected light
+        val selLight = relight.lights.firstOrNull { it.id == activeSelectedId }
+        if (selLight != null && selLight.enabled) {
+            val pose = selLight.evaluateAt(localOutputTimeMs)
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(pose.x * size.width, pose.y * size.height)
+                val r = (pose.radius * max(size.width, size.height) * 0.42f).coerceIn(28f, max(size.width, size.height) * 0.75f)
+                drawCircle(
+                    color = Color(selLight.colorArgb).copy(alpha = 0.55f),
+                    radius = r,
+                    center = center,
+                    style = Stroke(width = 2.2f)
+                )
+            }
+        }
+
+        val handleSizePx = with(LocalDensity.current) { 36.dp.toPx() }
+        relight.lights.forEachIndexed { idx, light ->
+            val pose = light.evaluateAt(localOutputTimeMs)
+            val isSel = light.id == activeSelectedId
+            val cxPx = (pose.x * canvasWidthPx - handleSizePx * 0.5f).roundToInt()
+            val cyPx = (pose.y * canvasHeightPx - handleSizePx * 0.5f).roundToInt()
+            val bulbColor = if (light.enabled) Color(light.colorArgb) else EdiColors.TextMuted
+
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(cxPx, cyPx) }
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(bulbColor.copy(alpha = if (isSel) 0.92f else 0.72f))
+                    .border(
+                        width = if (isSel) 2.5.dp else 1.2.dp,
+                        color = if (isSel) Color.White else Color.Black.copy(alpha = 0.7f),
+                        shape = CircleShape
+                    )
+                    .clickable { onSelectLight(light.id) }
+                    .pointerInput(light.id, canvasWidthPx, canvasHeightPx, localOutputTimeMs) {
+                        var curX = pose.x
+                        var curY = pose.y
+                        detectDragGestures(
+                            onDragStart = {
+                                onSelectLight(light.id)
+                                curX = pose.x
+                                curY = pose.y
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                curX = (curX + dragAmount.x / canvasWidthPx).coerceIn(0.02f, 0.98f)
+                                curY = (curY + dragAmount.y / canvasHeightPx).coerceIn(0.02f, 0.98f)
+                                onMoveLight(light.id, curX, curY)
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.LightMode,
+                    contentDescription = light.name,
+                    tint = Color.Black,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "${idx + 1}",
+                    color = Color.Black,
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 5.dp, bottom = 2.dp)
+                )
+            }
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun PreviewViewport(
     state: ProjectState,
     exoPlayer: ExoPlayer,
+    selectedRelightLightId: String? = null,
+    showRelightHandles: Boolean = true,
+    onSelectRelightLight: (String) -> Unit = {},
+    onMoveRelightHandle: (lightId: String, newX: Float, newY: Float) -> Unit = { _, _, _ -> },
     onAddMainMediaClick: () -> Unit,
     onSelectOverlay: (trackId: String, itemId: String) -> Unit,
     onTransformOverlay: (trackId: String, itemId: String, dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit,
@@ -157,6 +424,7 @@ fun PreviewViewport(
             val canvasHeightPx = with(LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
 
             // 1. Main Track layer (bottom z-order)
+            val activeMainRelight = activeMain?.relight?.takeIf { it.enabled }
             when {
                 activeMain == null -> {
                     EmptyPreviewPlaceholder(onAddMainMediaClick = onAddMainMediaClick)
@@ -211,25 +479,86 @@ fun PreviewViewport(
                         }
                     }
 
-                    // Cutout foreground (person + held object) — flicker-free!
+                    // Cutout foreground (optionally relit in 3D!) — flicker-free!
                     if (!cutoutPath.isNullOrBlank()) {
-                        SmoothFrameSequenceImage(
-                            framePath = cutoutPath,
-                            contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        if (activeMainRelight != null) {
+                            val depthLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainRelight.isVideoSequence) {
+                                val srcOff = state.mapOutputToSourceOffsetMs(
+                                    clipSpeed = activeMain.speedAutomation,
+                                    rawSourceDurationMs = activeMain.rawTrimDurationMs,
+                                    clipStartMs = activeMainPair.second,
+                                    localOutputMs = activeMainLocalMs
+                                )
+                                (activeMain.trimStartMs + srcOff - activeMainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                            } else 0L
+                            RelitPreviewImage(
+                                sourcePath = cutoutPath,
+                                sourceUriString = null,
+                                depthPath = activeMainRelight.resolveDepthFramePath(depthLookupMs),
+                                relight = activeMainRelight,
+                                localOutputTimeMs = activeMainLocalMs,
+                                contentDescription = activeMain.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            SmoothFrameSequenceImage(
+                                framePath = cutoutPath,
+                                contentDescription = activeMain.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
+                }
+                activeMainRelight != null && (activeMain.kind == MediaKind.IMAGE || (activeMainRelight.isVideoSequence && activeMainRelight.frameCount > 0)) -> {
+                    val relightLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainRelight.isVideoSequence) {
+                        val srcOff = state.mapOutputToSourceOffsetMs(
+                            clipSpeed = activeMain.speedAutomation,
+                            rawSourceDurationMs = activeMain.rawTrimDurationMs,
+                            clipStartMs = activeMainPair.second,
+                            localOutputMs = activeMainLocalMs
+                        )
+                        (activeMain.trimStartMs + srcOff - activeMainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else 0L
+                    val srcFramePath = if (activeMain.kind == MediaKind.VIDEO) {
+                        activeMain.rifeFrames?.resolveFramePath(activeMainLocalMs)
+                            ?: activeMainRelight.resolveSourceFramePath(relightLookupMs)
+                    } else null
+                    val depthPath = activeMainRelight.resolveDepthFramePath(relightLookupMs)
+                    RelitPreviewImage(
+                        sourcePath = srcFramePath,
+                        sourceUriString = if (srcFramePath == null) activeMain.uriString else null,
+                        depthPath = depthPath,
+                        relight = activeMainRelight,
+                        localOutputTimeMs = activeMainLocalMs,
+                        contentDescription = activeMain.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
                 activeMain.rifeFrames != null -> {
                     val rifePath = activeMain.rifeFrames.resolveFramePath(activeMainLocalMs)
                     if (!rifePath.isNullOrBlank()) {
-                        SmoothFrameSequenceImage(
-                            framePath = rifePath,
-                            contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        if (activeMainRelight != null) {
+                            RelitPreviewImage(
+                                sourcePath = rifePath,
+                                sourceUriString = null,
+                                depthPath = null,
+                                relight = activeMainRelight,
+                                localOutputTimeMs = activeMainLocalMs,
+                                contentDescription = activeMain.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            SmoothFrameSequenceImage(
+                                framePath = rifePath,
+                                contentDescription = activeMain.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
                 activeMain.kind == MediaKind.VIDEO -> {
@@ -250,6 +579,13 @@ fun PreviewViewport(
                         },
                         modifier = Modifier.fillMaxSize()
                     )
+                    if (activeMainRelight != null) {
+                        InstantVideoRelightGlowOverlay(
+                            relight = activeMainRelight,
+                            localOutputTimeMs = activeMainLocalMs,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
                 activeMain.kind == MediaKind.IMAGE -> {
                     AsyncImage(
@@ -266,16 +602,25 @@ fun PreviewViewport(
                 val isSelected = (state.selection as? SelectionTarget.OverlayItemTarget)
                     ?.let { it.trackId == track.id && it.itemId == item.id } == true
                 val itemLocalMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
-                val itemCutoutLookupMs = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
-                    val srcOff = state.mapOutputToSourceOffsetMs(
+                val itemSrcOff = if (item.type == OverlayType.VIDEO) {
+                    state.mapOutputToSourceOffsetMs(
                         clipSpeed = item.speedAutomation,
                         rawSourceDurationMs = item.rawTrimDurationMs,
                         clipStartMs = item.startMs,
                         localOutputMs = itemLocalMs
                     )
-                    (item.trimStartMs + srcOff - item.cutout.sourceTrimStartMs).coerceAtLeast(0L)
                 } else {
                     itemLocalMs
+                }
+                val itemCutoutLookupMs = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
+                    (item.trimStartMs + itemSrcOff - item.cutout.sourceTrimStartMs).coerceAtLeast(0L)
+                } else {
+                    itemLocalMs
+                }
+                val itemRelightLookupMs = if (item.type == OverlayType.VIDEO && item.relight?.isVideoSequence == true) {
+                    (item.trimStartMs + itemSrcOff - item.relight.sourceTrimStartMs).coerceAtLeast(0L)
+                } else {
+                    0L
                 }
 
                 OverlayCanvasItem(
@@ -283,6 +628,7 @@ fun PreviewViewport(
                     item = item,
                     itemLocalMs = itemLocalMs,
                     itemCutoutLookupMs = itemCutoutLookupMs,
+                    itemRelightLookupMs = itemRelightLookupMs,
                     isSelected = isSelected,
                     canvasWidthPx = canvasWidthPx,
                     canvasHeightPx = canvasHeightPx,
@@ -291,6 +637,32 @@ fun PreviewViewport(
                         onTransformOverlay(track.id, item.id, dx, dy, zoom, rot)
                     }
                 )
+            }
+
+            // 3. Interactive Draggable 3D Light Bulb Handles (CapCut Relight on-canvas controls!)
+            if (state.activeTool == ActiveToolTab.RELIGHT && showRelightHandles) {
+                val selOverlayPair = (state.selection as? SelectionTarget.OverlayItemTarget)
+                    ?.let { state.selectedOverlayItem() }
+                val handleTargetRelight: Pair<RelightData, Long>? = when {
+                    selOverlayPair?.second?.relight?.enabled == true -> {
+                        val ov = selOverlayPair.second
+                        ov.relight!! to (state.playheadMs - ov.startMs).coerceAtLeast(0L)
+                    }
+                    activeMainRelight != null -> activeMainRelight to activeMainLocalMs
+                    else -> null
+                }
+                if (handleTargetRelight != null) {
+                    RelightHandlesCanvasOverlay(
+                        relight = handleTargetRelight.first,
+                        localOutputTimeMs = handleTargetRelight.second,
+                        selectedLightId = selectedRelightLightId,
+                        canvasWidthPx = canvasWidthPx,
+                        canvasHeightPx = canvasHeightPx,
+                        onSelectLight = onSelectRelightLight,
+                        onMoveLight = onMoveRelightHandle,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }
@@ -365,6 +737,7 @@ private fun OverlayCanvasItem(
     item: OverlayItem,
     itemLocalMs: Long,
     itemCutoutLookupMs: Long,
+    itemRelightLookupMs: Long,
     isSelected: Boolean,
     canvasWidthPx: Float,
     canvasHeightPx: Float,
@@ -405,30 +778,73 @@ private fun OverlayCanvasItem(
             .padding(4.dp)
     ) {
         val cutoutPath = item.cutout?.resolveCutoutFramePath(itemCutoutLookupMs)
+        val activeRelight = item.relight?.takeIf { it.enabled }
         when (item.type) {
             OverlayType.TEXT -> {
                 StyledOverlayText(style = item.textStyle ?: TextStyleConfig())
             }
             OverlayType.IMAGE -> {
-                val model: Any? = if (!cutoutPath.isNullOrBlank()) java.io.File(cutoutPath) else item.uriString
-                AsyncImage(
-                    model = model,
-                    contentDescription = item.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .size(148.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                )
+                if (activeRelight != null) {
+                    RelitPreviewImage(
+                        sourcePath = cutoutPath,
+                        sourceUriString = if (cutoutPath.isNullOrBlank()) item.uriString else null,
+                        depthPath = activeRelight.resolveDepthFramePath(0L),
+                        relight = activeRelight,
+                        localOutputTimeMs = itemLocalMs,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(148.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                } else {
+                    val model: Any? = if (!cutoutPath.isNullOrBlank()) java.io.File(cutoutPath) else item.uriString
+                    AsyncImage(
+                        model = model,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(148.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                }
             }
             OverlayType.VIDEO -> {
                 val rifePath = item.rifeFrames?.resolveFramePath(itemLocalMs)
+                val relightSrcPath = activeRelight?.resolveSourceFramePath(itemRelightLookupMs)
+                val relightDepthPath = activeRelight?.resolveDepthFramePath(itemRelightLookupMs)
                 if (!cutoutPath.isNullOrBlank()) {
-                    // Transparent AI cutout floating cleanly over the main video — flicker-free!
-                    SmoothFrameSequenceImage(
-                        framePath = cutoutPath,
+                    if (activeRelight != null) {
+                        RelitPreviewImage(
+                            sourcePath = cutoutPath,
+                            sourceUriString = null,
+                            depthPath = relightDepthPath,
+                            relight = activeRelight,
+                            localOutputTimeMs = itemLocalMs,
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(width = 148.dp, height = 180.dp)
+                        )
+                    } else {
+                        SmoothFrameSequenceImage(
+                            framePath = cutoutPath,
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(width = 148.dp, height = 180.dp)
+                        )
+                    }
+                } else if (activeRelight != null && (!relightSrcPath.isNullOrBlank() || !rifePath.isNullOrBlank())) {
+                    RelitPreviewImage(
+                        sourcePath = rifePath ?: relightSrcPath,
+                        sourceUriString = null,
+                        depthPath = relightDepthPath,
+                        relight = activeRelight,
+                        localOutputTimeMs = itemLocalMs,
                         contentDescription = item.displayName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.size(width = 148.dp, height = 180.dp)
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(width = 128.dp, height = 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
                     )
                 } else if (!rifePath.isNullOrBlank()) {
                     SmoothFrameSequenceImage(

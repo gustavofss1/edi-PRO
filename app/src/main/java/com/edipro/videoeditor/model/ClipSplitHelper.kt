@@ -122,7 +122,8 @@ object ClipSplitHelper {
             speedAutomation = firstSpeed,
             volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = clip.stems?.sliceForClip(0L, splitOffsetOut),
-            rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut)
+            rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
+            relight = clip.relight?.sliceForClip(0L, splitOffsetOut)
         )
 
         val secondPart = clip.copy(
@@ -132,7 +133,8 @@ object ClipSplitHelper {
             speedAutomation = secondSpeed,
             volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = clip.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
-            rifeFrames = clip.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration)
+            rifeFrames = clip.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
+            relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration)
         )
 
         val mutable = state.mainClips.toMutableList()
@@ -253,7 +255,8 @@ object ClipSplitHelper {
             speedAutomation = firstSpeed,
             volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = item.stems?.sliceForClip(0L, splitOffsetOut),
-            rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut)
+            rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
+            relight = item.relight?.sliceForClip(0L, splitOffsetOut)
         )
         val secondPart = item.copy(
             id = UUID.randomUUID().toString(),
@@ -263,7 +266,8 @@ object ClipSplitHelper {
             speedAutomation = secondSpeed,
             volumeAutomation = item.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = item.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
-            rifeFrames = item.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration)
+            rifeFrames = item.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
+            relight = item.relight?.sliceForClip(splitOffsetOut, secondOutDuration)
         )
 
         val updatedTracks = state.overlayTracks.map { t ->

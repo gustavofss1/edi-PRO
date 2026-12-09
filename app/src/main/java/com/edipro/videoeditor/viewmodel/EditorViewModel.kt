@@ -99,11 +99,25 @@ data class ActiveSpeedContext(
     val available: Boolean
 )
 
+data class ActiveRelightContext(
+    val targetId: String?,
+    val targetName: String,
+    val isVideo: Boolean,
+    val isOverlayLayer: Boolean,
+    val sourceUri: Uri?,
+    val clipStartMs: Long,
+    val localOutputTimeMs: Long,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
+    val relight: com.edipro.videoeditor.model.RelightData?
+)
+
 enum class UniversalKeyframeTarget {
     NONE,
     VOLUME,
     SPEED,
-    STEM
+    STEM,
+    RELIGHT
 }
 
 data class UniversalKeyframeState(
@@ -129,6 +143,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val scNetSeparator = ScNetStemSeparator(appContext, scNetModelManager)
     private val bgRemovalModelManager = com.edipro.videoeditor.ai.BgRemovalModelManager(appContext)
     private val bgRemovalEngine = com.edipro.videoeditor.ai.BackgroundRemovalEngine(appContext, bgRemovalModelManager)
+    private val relightModelManager = com.edipro.videoeditor.ai.RelightDepthModelManager(appContext)
+    private val relightEngine = com.edipro.videoeditor.ai.Relight3DEngine(appContext, relightModelManager)
     private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
     private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
@@ -170,6 +186,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
     val bgRemovalState: StateFlow<com.edipro.videoeditor.model.BgRemovalUiState> = _bgRemovalState.asStateFlow()
 
+    private val _relightState = MutableStateFlow(
+        com.edipro.videoeditor.model.RelightUiState(
+            int8Status = if (relightModelManager.isModelReady(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+            fp16Status = if (relightModelManager.isModelReady(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val relightState: StateFlow<com.edipro.videoeditor.model.RelightUiState> = _relightState.asStateFlow()
+
     private val _speedState = MutableStateFlow(
         com.edipro.videoeditor.model.SpeedUiState(
             rifeLiteStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
@@ -196,6 +220,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var playbackJob: Job? = null
     private var scNetJob: Job? = null
     private var bgRemovalJob: Job? = null
+    private var relightJob: Job? = null
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
 
@@ -1277,7 +1302,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resolveUniversalKeyframeState(
         state: ProjectState = _projectState.value,
-        stemsUi: StemSeparationUiState = _stemsState.value
+        stemsUi: StemSeparationUiState = _stemsState.value,
+        relightUi: com.edipro.videoeditor.model.RelightUiState = _relightState.value
     ): UniversalKeyframeState {
         return when (state.activeTool) {
             ActiveToolTab.VOLUME, ActiveToolTab.NONE -> {
@@ -1329,6 +1355,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            ActiveToolTab.RELIGHT -> {
+                val ctx = resolveActiveRelightContext(state)
+                val relight = ctx.relight ?: return UniversalKeyframeState()
+                val light = relight.lights.firstOrNull { it.id == relightUi.selectedLightId }
+                    ?: relight.lights.firstOrNull()
+                    ?: return UniversalKeyframeState()
+                UniversalKeyframeState(
+                    target = UniversalKeyframeTarget.RELIGHT,
+                    label = light.name,
+                    hasKeyframeAtPlayhead = light.hasKeyframeAt(ctx.localOutputTimeMs),
+                    hasPrevious = light.previousKeyframe(ctx.localOutputTimeMs) != null,
+                    hasNext = light.nextKeyframe(ctx.localOutputTimeMs) != null,
+                    keyframeCount = light.keyframes.size
+                )
+            }
+
             else -> UniversalKeyframeState()
         }
     }
@@ -1357,8 +1399,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     addOrUpdateStemKeyframeAtPlayhead(kind)
                 }
             }
+            UniversalKeyframeTarget.RELIGHT -> {
+                if (ukf.hasKeyframeAtPlayhead) {
+                    removeRelightKeyframeAtPlayhead()
+                    showToast("Chave removida de ${ukf.label}!")
+                } else {
+                    addOrUpdateRelightKeyframeAtPlayhead()
+                }
+            }
             UniversalKeyframeTarget.NONE -> {
-                showToast("Abra Volume, Velocidade ou 4 Faixas (com um clipe compatível) para usar chaves.")
+                showToast("Abra Volume, Velocidade, 4 Faixas ou Luz 3D IA para usar chaves.")
             }
         }
     }
@@ -1368,6 +1418,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             UniversalKeyframeTarget.VOLUME -> jumpToPreviousVolumeKeyframe()
             UniversalKeyframeTarget.SPEED -> jumpToPreviousSpeedKeyframe()
             UniversalKeyframeTarget.STEM -> jumpToPreviousStemKeyframe(_stemsState.value.selectedStemForKeyframes)
+            UniversalKeyframeTarget.RELIGHT -> jumpToPreviousRelightKeyframe()
             UniversalKeyframeTarget.NONE -> Unit
         }
     }
@@ -1377,6 +1428,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             UniversalKeyframeTarget.VOLUME -> jumpToNextVolumeKeyframe()
             UniversalKeyframeTarget.SPEED -> jumpToNextSpeedKeyframe()
             UniversalKeyframeTarget.STEM -> jumpToNextStemKeyframe(_stemsState.value.selectedStemForKeyframes)
+            UniversalKeyframeTarget.RELIGHT -> jumpToNextRelightKeyframe()
             UniversalKeyframeTarget.NONE -> Unit
         }
     }
@@ -1397,6 +1449,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 val kind = _stemsState.value.selectedStemForKeyframes
                 clearStemKeyframes(kind)
                 showToast("Todas as chaves de ${kind.label} foram limpas.")
+            }
+            UniversalKeyframeTarget.RELIGHT -> {
+                clearRelightKeyframes()
+                showToast("Todas as chaves de ${ukf.label} foram limpas.")
             }
             UniversalKeyframeTarget.NONE -> Unit
         }
@@ -2285,7 +2341,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 voiceEffectIntensity = clip.voiceEffectIntensity,
                 voiceEffectAudioPath = clip.voiceEffectAudioPath,
                 stems = clip.stems,
-                cutout = transparentCutout
+                cutout = transparentCutout,
+                relight = clip.relight
             )
             val updatedTracks = tracks.map { t ->
                 if (t.id == targetTrack.id) t.copy(items = t.items + overlayItem) else t
@@ -2749,6 +2806,433 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // AI Relight 3D (Iluminação Artificial 3D — Depth Anything V2 Small ONNX)
+    // -------------------------------------------------------------------------
+
+    fun selectRelightVariant(variant: com.edipro.videoeditor.model.RelightDepthModelVariant) {
+        _relightState.update { it.copy(selectedVariant = variant, lastError = null) }
+    }
+
+    fun setRelightVideoFps(fps: Int) {
+        _relightState.update { it.copy(videoFps = fps.coerceIn(12, 30)) }
+    }
+
+    fun selectRelightLight(lightId: String) {
+        _relightState.update { it.copy(selectedLightId = lightId) }
+    }
+
+    fun toggleRelightHandlesVisibility() {
+        _relightState.update { it.copy(showLightHandlesOnPreview = !it.showLightHandlesOnPreview) }
+    }
+
+    fun resolveActiveRelightContext(state: ProjectState = _projectState.value): ActiveRelightContext {
+        val selOverlay = (state.selection as? SelectionTarget.OverlayItemTarget)
+            ?.let { state.selectedOverlayItem()?.second }
+            ?.takeIf { (it.type == OverlayType.VIDEO || it.type == OverlayType.IMAGE) && !it.uriString.isNullOrBlank() }
+        if (selOverlay != null) {
+            val effDur = state.effectiveDurationMs(selOverlay)
+            val localOut = (state.playheadMs - selOverlay.startMs).coerceIn(0L, effDur)
+            return ActiveRelightContext(
+                targetId = selOverlay.id,
+                targetName = selOverlay.displayName,
+                isVideo = selOverlay.type == OverlayType.VIDEO,
+                isOverlayLayer = true,
+                sourceUri = selOverlay.uriString?.toUri(),
+                clipStartMs = selOverlay.startMs,
+                localOutputTimeMs = localOut,
+                trimStartMs = selOverlay.trimStartMs,
+                trimEndMs = selOverlay.trimEndMs,
+                relight = selOverlay.relight
+            )
+        }
+
+        val mainClip = (state.selection as? SelectionTarget.MainClipTarget)
+            ?.let { sel -> state.mainClips.firstOrNull { it.id == sel.clipId } }
+            ?: state.activeMainClipAt(state.playheadMs)?.first
+            ?: state.mainClips.firstOrNull()
+        if (mainClip != null) {
+            val clipStart = state.mainClipStartMs(mainClip.id)
+            val effDur = state.effectiveDurationMs(mainClip, clipStart)
+            val localOut = (state.playheadMs - clipStart).coerceIn(0L, effDur)
+            return ActiveRelightContext(
+                targetId = mainClip.id,
+                targetName = mainClip.displayName,
+                isVideo = mainClip.kind == MediaKind.VIDEO,
+                isOverlayLayer = false,
+                sourceUri = mainClip.uriString.toUri(),
+                clipStartMs = clipStart,
+                localOutputTimeMs = localOut,
+                trimStartMs = mainClip.trimStartMs,
+                trimEndMs = mainClip.trimEndMs,
+                relight = mainClip.relight
+            )
+        }
+
+        return ActiveRelightContext(
+            targetId = null,
+            targetName = "Nenhum vídeo ou foto",
+            isVideo = false,
+            isOverlayLayer = false,
+            sourceUri = null,
+            clipStartMs = 0L,
+            localOutputTimeMs = 0L,
+            trimStartMs = 0L,
+            trimEndMs = 0L,
+            relight = null
+        )
+    }
+
+    fun applyRelightPreset(preset: com.edipro.videoeditor.model.RelightPreset) {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val id = ctx.targetId ?: run {
+            showToast("Adicione ou selecione um vídeo ou foto para iluminar.")
+            return
+        }
+        val newLights = preset.createLights()
+        val existing = ctx.relight
+        val updated = (existing ?: com.edipro.videoeditor.model.RelightData()).copy(
+            enabled = true,
+            ambientLevel = preset.ambientLevel,
+            depthSplit = preset.depthSplit,
+            reliefStrength = preset.reliefStrength,
+            portraitBlur = preset.portraitBlur,
+            lights = newLights
+        )
+        setTargetRelight(id, updated, recordUndo = true)
+        _relightState.update { it.copy(selectedLightId = newLights.firstOrNull()?.id) }
+        showToast("Preset '${preset.label}' aplicado!")
+    }
+
+    fun addVirtualLight() {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val current = ctx.relight ?: com.edipro.videoeditor.model.RelightData()
+        if (current.lights.size >= com.edipro.videoeditor.model.RelightData.MAX_LIGHTS) {
+            showToast("Máximo de ${com.edipro.videoeditor.model.RelightData.MAX_LIGHTS} luzes 3D por clipe.")
+            return
+        }
+        val palette = listOf(0xFFFFDFB8L, 0xFF00F0FFL, 0xFFFF2EA8L, 0xFFFFA53BL)
+        val positions = listOf(0.30f to 0.28f, 0.72f to 0.34f, 0.24f to 0.68f, 0.76f to 0.66f)
+        val idx = current.lights.size
+        val (nx, ny) = positions[idx % positions.size]
+        val newLight = com.edipro.videoeditor.model.VirtualLight3D(
+            name = "Luz ${idx + 1}",
+            type = if (idx == 0) com.edipro.videoeditor.model.RelightLightType.POINT_3D else com.edipro.videoeditor.model.RelightLightType.RIM,
+            targetZone = com.edipro.videoeditor.model.RelightTargetZone.FULL_SCENE,
+            colorArgb = palette[idx % palette.size],
+            x = nx,
+            y = ny,
+            z = 0.78f,
+            intensity = 1.25f,
+            radius = 0.75f
+        )
+        setTargetRelight(id, current.copy(enabled = true, lights = current.lights + newLight), recordUndo = true)
+        _relightState.update { it.copy(selectedLightId = newLight.id) }
+    }
+
+    fun deleteVirtualLight(lightId: String) {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val current = ctx.relight ?: return
+        val remaining = current.lights.filterNot { it.id == lightId }
+        if (remaining.isEmpty()) {
+            setTargetRelight(id, current.copy(enabled = false, lights = listOf(com.edipro.videoeditor.model.VirtualLight3D())), recordUndo = true)
+            showToast("Última luz desativada.")
+            return
+        }
+        setTargetRelight(id, current.copy(lights = remaining), recordUndo = true)
+        _relightState.update { it.copy(selectedLightId = remaining.first().id) }
+    }
+
+    fun toggleVirtualLightEnabled(lightId: String) {
+        mutateRelightLight(lightId, recordUndo = true) { light, _ ->
+            light.copy(enabled = !light.enabled)
+        }
+    }
+
+    fun updateSelectedRelightLight(
+        lightId: String,
+        type: com.edipro.videoeditor.model.RelightLightType? = null,
+        targetZone: com.edipro.videoeditor.model.RelightTargetZone? = null,
+        colorArgb: Long? = null,
+        x: Float? = null,
+        y: Float? = null,
+        z: Float? = null,
+        intensity: Float? = null,
+        radius: Float? = null,
+        softness: Float? = null,
+        recordUndo: Boolean = false
+    ) {
+        mutateRelightLight(lightId, recordUndo = recordUndo) { light, localMs ->
+            val pose = light.evaluateAt(localMs)
+            val nx = (x ?: pose.x).coerceIn(0f, 1f)
+            val ny = (y ?: pose.y).coerceIn(0f, 1f)
+            val nz = (z ?: pose.z).coerceIn(0.05f, 1.45f)
+            val nInt = (intensity ?: pose.intensity).coerceIn(0f, 2.5f)
+            val nRad = (radius ?: pose.radius).coerceIn(0.12f, 1.6f)
+            val updatedBase = light.copy(
+                type = type ?: light.type,
+                targetZone = targetZone ?: light.targetZone,
+                colorArgb = colorArgb ?: light.colorArgb,
+                x = nx,
+                y = ny,
+                z = nz,
+                intensity = nInt,
+                radius = nRad,
+                softness = (softness ?: light.softness).coerceIn(0.05f, 1.0f)
+            )
+            val animatedChange = x != null || y != null || z != null || intensity != null || radius != null
+            if (light.keyframes.isNotEmpty() && animatedChange) {
+                updatedBase.upsertKeyframe(localMs, nx, ny, nz, nInt, nRad)
+            } else {
+                updatedBase
+            }
+        }
+    }
+
+    fun moveRelightHandle(lightId: String, newX: Float, newY: Float) {
+        _relightState.update { it.copy(selectedLightId = lightId) }
+        updateSelectedRelightLight(
+            lightId = lightId,
+            x = newX.coerceIn(0.02f, 0.98f),
+            y = newY.coerceIn(0.02f, 0.98f),
+            recordUndo = false
+        )
+    }
+
+    fun updateRelightSceneSettings(
+        ambientLevel: Float? = null,
+        depthSplit: Float? = null,
+        reliefStrength: Float? = null,
+        portraitBlur: Float? = null,
+        enabled: Boolean? = null
+    ) {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val current = ctx.relight ?: com.edipro.videoeditor.model.RelightData()
+        val updated = current.copy(
+            enabled = enabled ?: current.enabled,
+            ambientLevel = (ambientLevel ?: current.ambientLevel).coerceIn(0.15f, 1.45f),
+            depthSplit = (depthSplit ?: current.depthSplit).coerceIn(0.10f, 0.90f),
+            reliefStrength = (reliefStrength ?: current.reliefStrength).coerceIn(0.15f, 2.5f),
+            portraitBlur = (portraitBlur ?: current.portraitBlur).coerceIn(0f, 1f)
+        )
+        setTargetRelight(id, updated, recordUndo = false)
+    }
+
+    private fun resolveSelectedLightIdFor(ctx: ActiveRelightContext): String? {
+        val relight = ctx.relight ?: return null
+        val cur = _relightState.value.selectedLightId
+        return relight.lights.firstOrNull { it.id == cur }?.id ?: relight.lights.firstOrNull()?.id
+    }
+
+    fun addOrUpdateRelightKeyframeAtPlayhead() {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val lid = resolveSelectedLightIdFor(ctx) ?: return
+        mutateRelightLight(lid, recordUndo = true) { light, localMs ->
+            val pose = light.evaluateAt(localMs)
+            light.upsertKeyframe(localMs, pose.x, pose.y, pose.z, pose.intensity, pose.radius)
+        }
+        showToast("Chave de luz 3D criada neste ponto!")
+    }
+
+    fun removeRelightKeyframeAtPlayhead() {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val lid = resolveSelectedLightIdFor(ctx) ?: return
+        mutateRelightLight(lid, recordUndo = true) { light, localMs ->
+            light.removeKeyframeAt(localMs)
+        }
+    }
+
+    fun clearRelightKeyframes() {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val lid = resolveSelectedLightIdFor(ctx) ?: return
+        mutateRelightLight(lid, recordUndo = true) { light, _ ->
+            light.clearKeyframes()
+        }
+    }
+
+    fun jumpToPreviousRelightKeyframe() {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val lid = resolveSelectedLightIdFor(ctx) ?: return
+        val light = ctx.relight?.lights?.firstOrNull { it.id == lid } ?: return
+        val prev = light.previousKeyframe(ctx.localOutputTimeMs) ?: return
+        seekTo((ctx.clipStartMs + prev.timeMs).coerceAtLeast(0L))
+    }
+
+    fun jumpToNextRelightKeyframe() {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val lid = resolveSelectedLightIdFor(ctx) ?: return
+        val light = ctx.relight?.lights?.firstOrNull { it.id == lid } ?: return
+        val next = light.nextKeyframe(ctx.localOutputTimeMs) ?: return
+        seekTo((ctx.clipStartMs + next.timeMs).coerceAtLeast(0L))
+    }
+
+    fun downloadRelightDepthModel(variant: com.edipro.videoeditor.model.RelightDepthModelVariant = _relightState.value.selectedVariant) {
+        if (_relightState.value.statusFor(variant) is AiModelStatus.Downloading) return
+        viewModelScope.launch {
+            updateRelightVariantStatus(variant, AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb))
+            val res = relightModelManager.downloadModel(variant) { p, dl, tot ->
+                updateRelightVariantStatus(variant, AiModelStatus.Downloading(p, dl, tot))
+            }
+            res.fold(
+                onSuccess = {
+                    updateRelightVariantStatus(variant, AiModelStatus.Ready)
+                    showToast("${variant.shortLabel} pronto! Toque em 'Analisar 3D com IA'.")
+                },
+                onFailure = { err ->
+                    updateRelightVariantStatus(variant, AiModelStatus.Error(err.message ?: "Erro no download."))
+                }
+            )
+        }
+    }
+
+    private fun updateRelightVariantStatus(
+        variant: com.edipro.videoeditor.model.RelightDepthModelVariant,
+        status: AiModelStatus
+    ) {
+        _relightState.update { s ->
+            when (variant) {
+                com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8 -> s.copy(int8Status = status)
+                com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16 -> s.copy(fp16Status = status)
+            }
+        }
+    }
+
+    fun runRelightDepthAnalysisOnSelected() {
+        if (_relightState.value.isAnalyzing) return
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        if (ctx.targetId == null || ctx.sourceUri == null) {
+            showToast("Selecione um vídeo ou foto para criar a iluminação 3D.")
+            return
+        }
+        val variant = _relightState.value.selectedVariant
+        if (!relightModelManager.isModelReady(variant)) {
+            downloadRelightDepthModel(variant)
+            return
+        }
+
+        val fps = _relightState.value.videoFps
+        pausePlayback()
+        playbackController.trimMemoryForHeavyAi()
+        runCatching { Coil.imageLoader(appContext).memoryCache?.clear() }
+        System.gc()
+
+        relightJob?.cancel()
+        relightJob = viewModelScope.launch {
+            _relightState.update {
+                it.copy(
+                    isAnalyzing = true,
+                    progress = 0.02f,
+                    stageText = "Iniciando ${variant.shortLabel}...",
+                    lastError = null
+                )
+            }
+            try {
+                val res = if (ctx.isVideo) {
+                    relightEngine.analyzeVideoDepth(
+                        clipId = ctx.targetId,
+                        sourceUri = ctx.sourceUri,
+                        trimStartMs = ctx.trimStartMs,
+                        trimEndMs = ctx.trimEndMs,
+                        variant = variant,
+                        fps = fps,
+                        existingConfig = ctx.relight,
+                        onProgress = { p, stage ->
+                            _relightState.update { it.copy(progress = p, stageText = stage) }
+                        }
+                    )
+                } else {
+                    relightEngine.analyzePhotoDepth(
+                        clipId = ctx.targetId,
+                        sourceUri = ctx.sourceUri,
+                        variant = variant,
+                        existingConfig = ctx.relight,
+                        onProgress = { p, stage ->
+                            _relightState.update { it.copy(progress = p, stageText = stage) }
+                        }
+                    )
+                }
+
+                res.fold(
+                    onSuccess = { data ->
+                        setTargetRelight(ctx.targetId, data, recordUndo = true)
+                        _relightState.update {
+                            it.copy(
+                                isAnalyzing = false,
+                                progress = 1f,
+                                stageText = "Mapa 3D pronto! Arraste as luzes no vídeo.",
+                                selectedLightId = it.selectedLightId ?: data.lights.firstOrNull()?.id
+                            )
+                        }
+                        showToast("Iluminação 3D IA pronta! Arraste os pontos de luz no preview.")
+                    },
+                    onFailure = { err ->
+                        _relightState.update {
+                            it.copy(
+                                isAnalyzing = false,
+                                lastError = err.message ?: "Erro ao mapear profundidade 3D."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _relightState.update {
+                    it.copy(isAnalyzing = false, progress = 0f, stageText = "Análise 3D cancelada.")
+                }
+            } finally {
+                relightJob = null
+                playbackController.syncState(_projectState.value, forceSeek = true)
+            }
+        }
+    }
+
+    fun cancelRelightAnalysis() {
+        val job = relightJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Análise de iluminação 3D cancelada.")
+        } else {
+            _relightState.update { it.copy(isAnalyzing = false) }
+        }
+    }
+
+    fun removeRelightFromSelected() {
+        val targetId = resolveActiveRelightContext(_projectState.value).targetId ?: return
+        setTargetRelight(targetId, null, recordUndo = true)
+        showToast("Iluminação artificial removida deste clipe.")
+    }
+
+    private fun mutateRelightLight(
+        lightId: String,
+        recordUndo: Boolean,
+        transform: (com.edipro.videoeditor.model.VirtualLight3D, Long) -> com.edipro.videoeditor.model.VirtualLight3D
+    ) {
+        val ctx = resolveActiveRelightContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val current = ctx.relight ?: com.edipro.videoeditor.model.RelightData()
+        val updatedLights = current.lights.map { light ->
+            if (light.id == lightId) transform(light, ctx.localOutputTimeMs) else light
+        }
+        setTargetRelight(id, current.copy(enabled = true, lights = updatedLights), recordUndo = recordUndo)
+    }
+
+    private fun setTargetRelight(
+        id: String,
+        data: com.edipro.videoeditor.model.RelightData?,
+        recordUndo: Boolean
+    ) {
+        commitMutation(recordUndo = recordUndo) { state ->
+            state.copy(
+                mainClips = state.mainClips.map { if (it.id == id) it.copy(relight = data) else it },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { if (it.id == id) it.copy(relight = data) else it })
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Export MP4
     // -------------------------------------------------------------------------
 
@@ -2796,6 +3280,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         playbackJob?.cancel()
         scNetJob?.cancel()
         bgRemovalJob?.cancel()
+        relightJob?.cancel()
         rifeJob?.cancel()
         playbackController.release()
     }

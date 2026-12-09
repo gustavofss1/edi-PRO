@@ -81,6 +81,7 @@ import com.edipro.videoeditor.ui.components.LayerAddItemDialog
 import com.edipro.videoeditor.ui.components.LayerToolPanel
 import com.edipro.videoeditor.ui.components.MultiTrackTimeline
 import com.edipro.videoeditor.ui.components.PreviewViewport
+import com.edipro.videoeditor.ui.components.RelightToolPanel
 import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
 import com.edipro.videoeditor.ui.components.SpeedToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
@@ -100,6 +101,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val voiceFxState by viewModel.voiceFxState.collectAsState()
     val stemsState by viewModel.stemsState.collectAsState()
     val bgRemovalState by viewModel.bgRemovalState.collectAsState()
+    val relightState by viewModel.relightState.collectAsState()
     val speedState by viewModel.speedState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
@@ -201,10 +203,14 @@ fun EditorScreen(viewModel: EditorViewModel) {
             onExportClick = viewModel::startExport
         )
 
-        // 2. CENTER VIDEO/PHOTO PREVIEW WITH LIVE INTERACTIVE OVERLAYS
+        // 2. CENTER VIDEO/PHOTO PREVIEW WITH LIVE INTERACTIVE OVERLAYS & 3D LIGHT HANDLES
         PreviewViewport(
             state = state,
             exoPlayer = viewModel.playbackController.mainVideoPlayer,
+            selectedRelightLightId = relightState.selectedLightId,
+            showRelightHandles = relightState.showLightHandlesOnPreview,
+            onSelectRelightLight = viewModel::selectRelightLight,
+            onMoveRelightHandle = viewModel::moveRelightHandle,
             onAddMainMediaClick = { mainMediaPicker.launch(arrayOf("video/*", "image/*")) },
             onSelectOverlay = { trackId, itemId ->
                 viewModel.selectTarget(SelectionTarget.OverlayItemTarget(trackId, itemId))
@@ -217,7 +223,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
         )
 
         // 3. TRANSPORT BAR (Fullscreen | Play/Pause | Universal Keyframe ◆ + Undo / Redo)
-        val universalKeyframe = viewModel.resolveUniversalKeyframeState(state, stemsState)
+        val universalKeyframe = viewModel.resolveUniversalKeyframeState(state, stemsState, relightState)
         TransportControlsBar(
             isPlaying = state.isPlaying,
             isFullscreen = isFullscreenPreview,
@@ -333,6 +339,47 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onPickCustomBgImage = { customBgImagePicker.launch(arrayOf("image/*")) },
                         onMoveMainCutoutToLayer = viewModel::moveSelectedCutoutMainClipToLayer,
                         onRemoveCutout = viewModel::removeBgCutoutFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.RELIGHT -> {
+                    val relightCtx = viewModel.resolveActiveRelightContext(state)
+                    RelightToolPanel(
+                        relightState = relightState,
+                        relightContext = relightCtx,
+                        onSelectVariant = viewModel::selectRelightVariant,
+                        onSelectVideoFps = viewModel::setRelightVideoFps,
+                        onDownloadModel = viewModel::downloadRelightDepthModel,
+                        onRunDepthAnalysis = viewModel::runRelightDepthAnalysisOnSelected,
+                        onCancelAnalysis = viewModel::cancelRelightAnalysis,
+                        onApplyPreset = viewModel::applyRelightPreset,
+                        onSelectLight = viewModel::selectRelightLight,
+                        onAddLight = viewModel::addVirtualLight,
+                        onDeleteLight = viewModel::deleteVirtualLight,
+                        onToggleLightEnabled = viewModel::toggleVirtualLightEnabled,
+                        onUpdateLight = { lid, lt, zone, col, z, inten, rad, soft ->
+                            viewModel.updateSelectedRelightLight(
+                                lightId = lid,
+                                type = lt,
+                                targetZone = zone,
+                                colorArgb = col,
+                                z = z,
+                                intensity = inten,
+                                radius = rad,
+                                softness = soft
+                            )
+                        },
+                        onUpdateSceneSettings = { amb, split, relief, blur ->
+                            viewModel.updateRelightSceneSettings(
+                                ambientLevel = amb,
+                                depthSplit = split,
+                                reliefStrength = relief,
+                                portraitBlur = blur
+                            )
+                        },
+                        onToggleShowHandles = viewModel::toggleRelightHandlesVisibility,
+                        onRemoveRelight = viewModel::removeRelightFromSelected,
                         onClose = viewModel::closeActiveTool
                     )
                 }

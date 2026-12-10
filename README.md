@@ -27,7 +27,15 @@ Editor de vídeo multiplataforma construído em **Kotlin Multiplatform + Compose
 
 ## Como instalar no Zorin OS (PC)
 
-Baixe o instalador `edipro-desktop_1.0.0_amd64.deb` na aba **Releases** do GitHub e instale com dois cliques ou no terminal:
+### Opção rápida (1 comando no Terminal do Zorin OS — instala automaticamente no menu)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gustavofss1/edi-PRO/main/install-zorin.sh | bash
+```
+
+### Ou via pacote `.deb`
+
+Baixe `edipro-desktop_1.0.0_amd64.deb` (ou gere com `./desktopApp/packaging/zorin/build-deb.sh 1.0.0`) e instale com dois cliques ou no terminal:
 
 ```bash
 sudo apt install ./edipro-desktop_1.0.0_amd64.deb

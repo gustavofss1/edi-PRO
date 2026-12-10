@@ -66,6 +66,15 @@ tasks.register<Jar>("packageUberJar") {
             .filter { it.name.endsWith(".jar") }
             .map { zipTree(it) }
     }) {
-        exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/LICENSE*", "META-INF/NOTICE*")
+        exclude(
+            "META-INF/*.SF",
+            "META-INF/*.DSA",
+            "META-INF/*.RSA",
+            "META-INF/LICENSE*",
+            "META-INF/NOTICE*",
+            "ai/onnxruntime/native/osx-*/**",
+            "ai/onnxruntime/native/win-*/**",
+            "ai/onnxruntime/native/linux-aarch64/**"
+        )
     }
 }

@@ -132,6 +132,17 @@ data class ActiveEnhanceContext(
     val enhance: com.edipro.videoeditor.model.VideoEnhanceData?
 )
 
+data class ActiveReframeContext(
+    val targetId: String?,
+    val targetName: String,
+    val isVideo: Boolean,
+    val sourceUri: Uri?,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
+    val speedAutomation: com.edipro.videoeditor.model.SpeedAutomation = com.edipro.videoeditor.model.SpeedAutomation(),
+    val reframe: com.edipro.videoeditor.model.AutoReframeData?
+)
+
 enum class UniversalKeyframeTarget {
     NONE,
     VOLUME,
@@ -176,6 +187,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val smartCutEngine = com.edipro.videoeditor.ai.SileroVadAndBeatEngine(appContext, sileroVadModelManager)
     private val superResModelManager = com.edipro.videoeditor.ai.SuperResModelManager(appContext)
     private val superResEngine = com.edipro.videoeditor.ai.SuperResolutionEngine(appContext, superResModelManager)
+    private val yuNetModelManager = com.edipro.videoeditor.ai.YuNetModelManager(appContext)
+    private val autoReframeEngine = com.edipro.videoeditor.ai.AutoReframeEngine(appContext, yuNetModelManager)
     private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
     private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
@@ -248,6 +261,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
     val enhanceState: StateFlow<com.edipro.videoeditor.model.EnhanceUiState> = _enhanceState.asStateFlow()
 
+    private val _reframeState = MutableStateFlow(
+        com.edipro.videoeditor.model.AutoReframeUiState(
+            modelStatus = if (yuNetModelManager.isModelReady()) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val reframeState: StateFlow<com.edipro.videoeditor.model.AutoReframeUiState> = _reframeState.asStateFlow()
+
     private val _speedState = MutableStateFlow(
         com.edipro.videoeditor.model.SpeedUiState(
             rifeLiteStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
@@ -278,6 +298,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var captionJob: Job? = null
     private var smartCutJob: Job? = null
     private var enhanceJob: Job? = null
+    private var reframeJob: Job? = null
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
 
@@ -4298,6 +4319,192 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // AI Auto-Reframe & Face Tracking (Hugging Face OpenCV YuNet ONNX — 0.23 MB)
+    // -------------------------------------------------------------------------
+
+    fun setReframeFramingMode(mode: com.edipro.videoeditor.model.ReframeFramingMode) {
+        _reframeState.update { it.copy(framingMode = mode, lastError = null) }
+    }
+
+    fun setReframeSmoothness(smoothness: com.edipro.videoeditor.model.ReframeSmoothness) {
+        _reframeState.update { it.copy(smoothness = smoothness, lastError = null) }
+    }
+
+    fun resolveActiveReframeContext(state: ProjectState = _projectState.value): ActiveReframeContext {
+        val selectedMain = (state.selection as? SelectionTarget.MainClipTarget)
+            ?.let { sel -> state.mainClips.firstOrNull { it.id == sel.clipId } }
+        val clip = selectedMain
+            ?: state.activeMainClipAt(state.playheadMs)?.first
+            ?: state.mainClips.firstOrNull()
+        if (clip != null) {
+            return ActiveReframeContext(
+                targetId = clip.id,
+                targetName = clip.displayName,
+                isVideo = clip.kind == MediaKind.VIDEO,
+                sourceUri = Uri.parse(clip.uriString),
+                trimStartMs = clip.trimStartMs,
+                trimEndMs = clip.trimEndMs,
+                speedAutomation = clip.speedAutomation,
+                reframe = clip.reframe
+            )
+        }
+        return ActiveReframeContext(
+            targetId = null,
+            targetName = "Nenhum vídeo na faixa principal",
+            isVideo = false,
+            sourceUri = null,
+            trimStartMs = 0L,
+            trimEndMs = 0L,
+            reframe = null
+        )
+    }
+
+    fun downloadYuNetModel() {
+        if (_reframeState.value.modelStatus is AiModelStatus.Downloading) return
+        val variant = com.edipro.videoeditor.model.FaceDetectorModelVariant.YUNET_2023MAR
+        viewModelScope.launch {
+            _reframeState.update {
+                it.copy(
+                    modelStatus = AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb),
+                    lastError = null
+                )
+            }
+            val res = yuNetModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                _reframeState.update { it.copy(modelStatus = AiModelStatus.Downloading(progress, dlMb, totalMb)) }
+            }
+            res.fold(
+                onSuccess = {
+                    _reframeState.update { it.copy(modelStatus = AiModelStatus.Ready) }
+                    showToast("YuNet Face IA pronto para Auto-Enquadramento!")
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Erro ao baixar YuNet Face IA."
+                    _reframeState.update { it.copy(modelStatus = AiModelStatus.Error(msg), lastError = msg) }
+                }
+            )
+        }
+    }
+
+    fun runAutoReframeOnSelected() {
+        val state = _projectState.value
+        val ctx = resolveActiveReframeContext(state)
+        val targetId = ctx.targetId
+        val uri = ctx.sourceUri
+        if (targetId == null || uri == null) {
+            showToast("Adicione um vídeo ou foto na faixa principal primeiro.")
+            return
+        }
+        val ui = _reframeState.value
+        if (ui.isTracking) return
+        if (!yuNetModelManager.isModelReady()) {
+            showToast("Baixe o modelo YuNet Face IA (0,23 MB) primeiro.")
+            return
+        }
+
+        pausePlayback()
+        val rawSrcDur = (ctx.trimEndMs - ctx.trimStartMs).coerceAtLeast(40L)
+        val projSpeedMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
+        val speedAuto = ctx.speedAutomation
+        val smoothness = ui.smoothness
+        val framingMode = ui.framingMode
+        val existingBoost = ctx.reframe?.manualZoomBoost ?: 1.0f
+
+        reframeJob?.cancel()
+        reframeJob = viewModelScope.launch {
+            _reframeState.update {
+                it.copy(
+                    isTracking = true,
+                    progress = 0.04f,
+                    stageText = "Iniciando YuNet Face IA...",
+                    lastError = null
+                )
+            }
+            try {
+                val res = autoReframeEngine.trackClip(
+                    sourceUri = uri,
+                    isVideo = ctx.isVideo,
+                    trimStartMs = ctx.trimStartMs,
+                    trimEndMs = ctx.trimEndMs,
+                    smoothness = smoothness,
+                    framingMode = framingMode,
+                    existingManualZoom = existingBoost,
+                    mapSourceToOutputMs = { srcOff ->
+                        if (ctx.isVideo) speedAuto.mapSourceToOutputMs(srcOff, rawSrcDur, projSpeedMult) else srcOff
+                    },
+                    onProgress = { p, stage ->
+                        _reframeState.update { it.copy(progress = p, stageText = stage) }
+                    }
+                )
+                res.fold(
+                    onSuccess = { data ->
+                        setTargetMainReframe(targetId, data, recordUndo = true)
+                        _reframeState.update {
+                            it.copy(
+                                isTracking = false,
+                                progress = 1f,
+                                stageText = "Auto-Enquadramento pronto!",
+                                lastError = null
+                            )
+                        }
+                        showToast("Auto-Enquadramento aplicado (${data.facesDetectedFrames}/${data.totalAnalyzedFrames} quadros com rosto)!")
+                    },
+                    onFailure = { err ->
+                        _reframeState.update {
+                            it.copy(
+                                isTracking = false,
+                                progress = 0f,
+                                lastError = err.message ?: "Erro ao rastrear rosto."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _reframeState.update {
+                    it.copy(isTracking = false, progress = 0f, stageText = "Rastreamento cancelado.")
+                }
+            } finally {
+                reframeJob = null
+            }
+        }
+    }
+
+    fun updateReframeManualZoomBoost(boost: Float) {
+        val ctx = resolveActiveReframeContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val existing = ctx.reframe ?: return
+        setTargetMainReframe(id, existing.copy(manualZoomBoost = boost.coerceIn(1.0f, 2.0f)), recordUndo = false)
+    }
+
+    fun cancelAutoReframeTracking() {
+        val job = reframeJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Rastreamento facial cancelado.")
+        } else {
+            _reframeState.update { it.copy(isTracking = false) }
+        }
+    }
+
+    fun removeReframeFromSelected() {
+        val ctx = resolveActiveReframeContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        setTargetMainReframe(id, null, recordUndo = true)
+        showToast("Auto-Enquadramento removido deste clipe.")
+    }
+
+    private fun setTargetMainReframe(
+        clipId: String,
+        data: com.edipro.videoeditor.model.AutoReframeData?,
+        recordUndo: Boolean
+    ) {
+        commitMutation(recordUndo = recordUndo) { state ->
+            state.copy(
+                mainClips = state.mainClips.map { if (it.id == clipId) it.copy(reframe = data) else it }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Export MP4
     // -------------------------------------------------------------------------
 
@@ -4349,6 +4556,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         captionJob?.cancel()
         smartCutJob?.cancel()
         enhanceJob?.cancel()
+        reframeJob?.cancel()
         rifeJob?.cancel()
         playbackController.release()
     }

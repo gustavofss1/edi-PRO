@@ -384,6 +384,7 @@ data class MainClip(
     val cutout: BackgroundCutoutData? = null,
     val relight: RelightData? = null,
     val enhance: VideoEnhanceData? = null,
+    val reframe: AutoReframeData? = null,
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
@@ -511,6 +512,7 @@ enum class ActiveToolTab(val label: String) {
     BG_REMOVE("Fundo IA"),
     RELIGHT("Luz 3D IA"),
     ENHANCE("Qualidade"),
+    REFRAME("Enquadrar"),
     VOLUME("Volume"),
     VOICE_FX("Voz FX"),
     STEMS("4 Faixas"),

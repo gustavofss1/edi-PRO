@@ -569,6 +569,8 @@ private class TimelineCompositeBitmapOverlay(
             val mainRife = clip.rifeFrames
             val mainRelight = clip.relight?.takeIf { it.enabled }
             val mainEnhance = clip.enhance?.takeIf { !it.isIdentity() }
+            val mainReframe = clip.reframe?.takeIf { it.isMeaningful() }
+            val reframePose = mainReframe?.evaluateAt(localMs)
 
             val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
                 state.mapOutputToSourceOffsetMs(
@@ -608,7 +610,7 @@ private class TimelineCompositeBitmapOverlay(
                 } else {
                     localMs
                 }
-                drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs, mainRelight, relightDepthPath, localMs, mainEnhance)
+                drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs, mainRelight, relightDepthPath, localMs, mainEnhance, reframePose)
             } else if (!upscaleFramePath.isNullOrBlank()) {
                 val srBmp = BitmapFactory.decodeFile(upscaleFramePath)
                 if (srBmp != null) {
@@ -625,7 +627,7 @@ private class TimelineCompositeBitmapOverlay(
                     val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
                     val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint)
+                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
                     finalBmp.recycle()
                 }
             } else if (mainRife != null) {
@@ -645,10 +647,10 @@ private class TimelineCompositeBitmapOverlay(
                     val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
                     val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint)
+                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
                     finalBmp.recycle()
                 }
-            } else if (mainRelight != null || mainEnhance?.hasColorAdjustments() == true) {
+            } else if (mainRelight != null || mainEnhance?.hasColorAdjustments() == true || reframePose != null) {
                 val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                 val srcBmp: Bitmap?
@@ -679,7 +681,7 @@ private class TimelineCompositeBitmapOverlay(
                         if (shouldRecycleSrc) srcBmp else srcBmp.copy(Bitmap.Config.ARGB_8888, false)
                     }
                     val finalBmp = applyOptionalEnhance(lit, recycleInput = true)
-                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint)
+                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
                     finalBmp.recycle()
                 }
             }
@@ -700,7 +702,8 @@ private class TimelineCompositeBitmapOverlay(
         relight: com.edipro.videoeditor.model.RelightData? = null,
         relightDepthPath: String? = null,
         clipLocalOutputMs: Long = localMs,
-        enhance: com.edipro.videoeditor.model.VideoEnhanceData? = null
+        enhance: com.edipro.videoeditor.model.VideoEnhanceData? = null,
+        reframePose: com.edipro.videoeditor.model.ReframeCameraPose? = null
     ) {
         val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -717,7 +720,7 @@ private class TimelineCompositeBitmapOverlay(
                 val blurPath = cutout.resolveBlurredFramePath(localMs)
                 val blurBmp = blurPath?.let { BitmapFactory.decodeFile(it) }
                 if (blurBmp != null) {
-                    drawCenterCropBitmap(canvas, blurBmp, fullDest, paint)
+                    drawCenterCropBitmap(canvas, blurBmp, fullDest, paint, reframePose)
                     blurBmp.recycle()
                 } else {
                     canvas.drawColor(Color.BLACK)
@@ -733,7 +736,7 @@ private class TimelineCompositeBitmapOverlay(
             }
         }
 
-        // Draw crisp cutout person + held object on top (with optional 3D Relight & Color Studio!)
+        // Draw crisp cutout person + held object on top (with optional 3D Relight, Color Studio, & Auto-Reframe!)
         val cutoutPath = cutout.resolveCutoutFramePath(localMs)
         val fgBmp = cutoutPath?.let { BitmapFactory.decodeFile(it) }
         if (fgBmp != null) {
@@ -752,20 +755,44 @@ private class TimelineCompositeBitmapOverlay(
                 litBmp.recycle()
                 graded
             } else litBmp
-            drawCenterCropBitmap(canvas, finalBmp, fullDest, paint)
+            drawCenterCropBitmap(canvas, finalBmp, fullDest, paint, reframePose)
             finalBmp.recycle()
         }
     }
 
-    private fun drawCenterCropBitmap(canvas: Canvas, bitmap: Bitmap, dest: RectF, paint: Paint) {
+    private fun drawCenterCropBitmap(
+        canvas: Canvas,
+        bitmap: Bitmap,
+        dest: RectF,
+        paint: Paint,
+        reframePose: com.edipro.videoeditor.model.ReframeCameraPose? = null
+    ) {
         val bw = bitmap.width.coerceAtLeast(1).toFloat()
         val bh = bitmap.height.coerceAtLeast(1).toFloat()
-        val scale = maxOf(dest.width() / bw, dest.height() / bh)
-        val drawW = bw * scale
-        val drawH = bh * scale
-        val left = dest.centerX() - drawW / 2f
-        val top = dest.centerY() - drawH / 2f
-        canvas.drawBitmap(bitmap, null, RectF(left, top, left + drawW, top + drawH), paint)
+        if (reframePose != null) {
+            val b = com.edipro.videoeditor.ai.AutoReframeMath.computeFocusDrawBounds(
+                srcW = bw,
+                srcH = bh,
+                dstW = dest.width(),
+                dstH = dest.height(),
+                focusX = reframePose.focusX,
+                focusY = reframePose.focusY,
+                zoom = reframePose.zoom
+            )
+            canvas.drawBitmap(
+                bitmap,
+                null,
+                RectF(dest.left + b.left, dest.top + b.top, dest.left + b.right, dest.top + b.bottom),
+                paint
+            )
+        } else {
+            val scale = maxOf(dest.width() / bw, dest.height() / bh)
+            val drawW = bw * scale
+            val drawH = bh * scale
+            val left = dest.centerX() - drawW / 2f
+            val top = dest.centerY() - drawH / 2f
+            canvas.drawBitmap(bitmap, null, RectF(left, top, left + drawW, top + drawH), paint)
+        }
     }
 
     private fun drawOverlayItem(canvas: Canvas, item: OverlayItem, projectTimeMs: Long) {

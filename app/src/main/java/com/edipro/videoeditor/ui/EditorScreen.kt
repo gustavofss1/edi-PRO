@@ -74,6 +74,7 @@ import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
 import com.edipro.videoeditor.ui.components.AutoCaptionToolPanel
+import com.edipro.videoeditor.ui.components.AutoReframeToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
 import com.edipro.videoeditor.ui.components.EnhanceToolPanel
@@ -108,6 +109,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val captionState by viewModel.captionState.collectAsState()
     val smartCutState by viewModel.smartCutState.collectAsState()
     val enhanceState by viewModel.enhanceState.collectAsState()
+    val reframeState by viewModel.reframeState.collectAsState()
     val speedState by viewModel.speedState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
@@ -449,6 +451,24 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onRunUpscale = viewModel::runSuperResUpscaleOnSelected,
                         onCancelUpscale = viewModel::cancelSuperResUpscale,
                         onRemoveUpscale = viewModel::removeUpscaleFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.REFRAME -> {
+                    val reframeCtx = viewModel.resolveActiveReframeContext(state)
+                    AutoReframeToolPanel(
+                        reframeState = reframeState,
+                        reframeContext = reframeCtx,
+                        currentAspectRatio = state.aspectRatio,
+                        onSelectAspectRatio = viewModel::setAspectRatio,
+                        onSelectFramingMode = viewModel::setReframeFramingMode,
+                        onSelectSmoothness = viewModel::setReframeSmoothness,
+                        onManualZoomBoostChange = viewModel::updateReframeManualZoomBoost,
+                        onDownloadModel = viewModel::downloadYuNetModel,
+                        onRunAutoReframe = viewModel::runAutoReframeOnSelected,
+                        onCancelTracking = viewModel::cancelAutoReframeTracking,
+                        onRemoveReframe = viewModel::removeReframeFromSelected,
                         onClose = viewModel::closeActiveTool
                     )
                 }

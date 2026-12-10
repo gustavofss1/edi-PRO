@@ -30,7 +30,11 @@ import com.edipro.videoeditor.model.StemKind
 import com.edipro.videoeditor.model.StemSeparationData
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.ColorGradePreset
+import com.edipro.videoeditor.model.ReframeFramingMode
+import com.edipro.videoeditor.model.ReframeKeyframe
+import com.edipro.videoeditor.model.ReframeSmoothness
 import com.edipro.videoeditor.model.SuperResModelVariant
 import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.model.VirtualLight3D
@@ -486,6 +490,7 @@ object ProjectSerializer {
         c.cutout?.let { put("cutout", encodeCutout(it)) }
         c.relight?.let { put("relight", encodeRelight(it)) }
         c.enhance?.let { put("enhance", encodeEnhance(it)) }
+        c.reframe?.let { put("reframe", encodeReframe(it)) }
         put("thumbnailPaths", JSONArray(c.thumbnailPaths))
     }
 
@@ -527,6 +532,7 @@ object ProjectSerializer {
             cutout = obj.optJSONObject("cutout")?.let(::decodeCutout),
             relight = obj.optJSONObject("relight")?.let(::decodeRelight),
             enhance = obj.optJSONObject("enhance")?.let(::decodeEnhance),
+            reframe = obj.optJSONObject("reframe")?.let(::decodeReframe),
             thumbnailPaths = thumbs
         )
     }
@@ -716,6 +722,54 @@ object ProjectSerializer {
             frameFps = obj.optInt("frameFps", 12).coerceIn(6, 24),
             frameCount = obj.optInt("frameCount", 0).coerceAtLeast(0),
             sourceTrimStartMs = obj.optLong("sourceTrimStartMs", 0L).coerceAtLeast(0L)
+        )
+    }
+
+    private fun encodeReframe(r: AutoReframeData): JSONObject = JSONObject().apply {
+        put("enabled", r.enabled)
+        put("smoothness", r.smoothness.name)
+        put("framingMode", r.framingMode.name)
+        put("manualZoomBoost", r.manualZoomBoost.toDouble())
+        put("facesDetectedFrames", r.facesDetectedFrames)
+        put("totalAnalyzedFrames", r.totalAnalyzedFrames)
+        put("keyframes", JSONArray().apply {
+            r.keyframes.forEach { kf ->
+                put(JSONObject().apply {
+                    put("t", kf.localOutputTimeMs)
+                    put("x", kf.focusX.toDouble())
+                    put("y", kf.focusY.toDouble())
+                    put("z", kf.zoom.toDouble())
+                    put("c", kf.faceConfidence.toDouble())
+                })
+            }
+        })
+    }
+
+    private fun decodeReframe(obj: JSONObject): AutoReframeData {
+        val kfs = mutableListOf<ReframeKeyframe>()
+        val kArr = obj.optJSONArray("keyframes")
+        if (kArr != null) {
+            for (i in 0 until kArr.length()) {
+                val ko = kArr.optJSONObject(i) ?: continue
+                kfs.add(
+                    ReframeKeyframe(
+                        localOutputTimeMs = ko.optLong("t", 0L).coerceAtLeast(0L),
+                        focusX = ko.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f),
+                        focusY = ko.optDouble("y", 0.5).toFloat().coerceIn(0f, 1f),
+                        zoom = ko.optDouble("z", 1.0).toFloat().coerceIn(1f, 2.5f),
+                        faceConfidence = ko.optDouble("c", 0.0).toFloat().coerceIn(0f, 1f)
+                    )
+                )
+            }
+        }
+        return AutoReframeData(
+            enabled = obj.optBoolean("enabled", true),
+            smoothness = enumOrDefault(obj.optString("smoothness"), ReframeSmoothness.BALANCED),
+            framingMode = enumOrDefault(obj.optString("framingMode"), ReframeFramingMode.FOLLOW_FACE),
+            manualZoomBoost = obj.optDouble("manualZoomBoost", 1.0).toFloat().coerceIn(1f, 2.2f),
+            keyframes = kfs.sortedBy { it.localOutputTimeMs },
+            facesDetectedFrames = obj.optInt("facesDetectedFrames", 0).coerceAtLeast(0),
+            totalAnalyzedFrames = obj.optInt("totalAnalyzedFrames", 0).coerceAtLeast(0)
         )
     }
 

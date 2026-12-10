@@ -476,9 +476,20 @@ fun PreviewViewport(
             val canvasWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
             val canvasHeightPx = with(LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-            // 1. Main Track layer (bottom z-order)
+            // 1. Main Track layer (bottom z-order) with optional live AI Auto-Reframe virtual gimbal
             val activeMainRelight = activeMain?.relight?.takeIf { it.enabled }
             val activeMainEnhance = if (!compareOriginalEnhance) activeMain?.enhance?.takeIf { it.enabled } else null
+            val activeMainReframe = activeMain?.reframe?.takeIf { it.isMeaningful() }
+            val reframeTransform = activeMainReframe?.let { rf ->
+                val pose = rf.evaluateAt(activeMainLocalMs)
+                com.edipro.videoeditor.ai.AutoReframeMath.computePreviewPanTranslation(
+                    viewportW = canvasWidthPx,
+                    viewportH = canvasHeightPx,
+                    focusX = pose.focusX,
+                    focusY = pose.focusY,
+                    zoom = pose.zoom
+                )
+            }
             val activeMainColorFilter = buildComposeColorFilter(activeMainEnhance)
             val activeMainUpscalePath = if (activeMain != null && activeMainEnhance?.hasUpscaledMedia() == true) {
                 val upLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainEnhance.isVideoSequence) {
@@ -494,6 +505,18 @@ fun PreviewViewport(
             } else null
 
             var mainUsedExoPlayer = false
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        if (reframeTransform != null) {
+                            scaleX = reframeTransform.first
+                            scaleY = reframeTransform.first
+                            translationX = reframeTransform.second
+                            translationY = reframeTransform.third
+                        }
+                    }
+            ) {
             when {
                 activeMain == null -> {
                     EmptyPreviewPlaceholder(onAddMainMediaClick = onAddMainMediaClick)
@@ -688,6 +711,7 @@ fun PreviewViewport(
                         modifier = Modifier.fillMaxSize()
                     )
                 }
+            }
             }
 
             // Live Color Studio vignette (and live ExoPlayer color mood preview)

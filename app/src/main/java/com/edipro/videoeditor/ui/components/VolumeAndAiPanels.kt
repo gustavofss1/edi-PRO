@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
@@ -504,6 +505,7 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.BG_REMOVE, "Fundo IA", Icons.Default.AutoFixHigh),
         Triple(ActiveToolTab.RELIGHT, "Luz 3D IA", Icons.Default.LightMode),
         Triple(ActiveToolTab.ENHANCE, "Qualidade", Icons.Default.HighQuality),
+        Triple(ActiveToolTab.REFRAME, "Enquadrar", Icons.Default.CenterFocusStrong),
         Triple(ActiveToolTab.VOLUME, "Volume", Icons.Default.VolumeUp),
         Triple(ActiveToolTab.VOICE_FX, "Voz FX", Icons.Default.RecordVoiceOver),
         Triple(ActiveToolTab.STEMS, "4 Faixas", Icons.Default.Tune),
@@ -531,6 +533,7 @@ fun BottomEditorToolbar(
                 tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
                 tab == ActiveToolTab.RELIGHT -> EdiColors.AccentAmber
                 tab == ActiveToolTab.ENHANCE -> EdiColors.AccentTeal
+                tab == ActiveToolTab.REFRAME -> EdiColors.AccentPurple
                 tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
                 tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
                 tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber

@@ -123,7 +123,8 @@ object ClipSplitHelper {
             volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = clip.stems?.sliceForClip(0L, splitOffsetOut),
             rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
-            relight = clip.relight?.sliceForClip(0L, splitOffsetOut)
+            relight = clip.relight?.sliceForClip(0L, splitOffsetOut),
+            reframe = clip.reframe?.sliceForClip(0L, splitOffsetOut)
         )
 
         val secondPart = clip.copy(
@@ -134,7 +135,8 @@ object ClipSplitHelper {
             volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = clip.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
             rifeFrames = clip.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
-            relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration)
+            relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
+            reframe = clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration)
         )
 
         val mutable = state.mainClips.toMutableList()
@@ -438,7 +440,8 @@ object ClipSplitHelper {
                 volumeAutomation = clip.volumeAutomation.sliceForClip(outStart, outDur),
                 stems = clip.stems?.sliceForClip(outStart, outDur),
                 rifeFrames = clip.rifeFrames?.sliceForOutputRange(outStart, outDur),
-                relight = clip.relight?.sliceForClip(outStart, outDur)
+                relight = clip.relight?.sliceForClip(outStart, outDur),
+                reframe = clip.reframe?.sliceForClip(outStart, outDur)
             )
         }
 

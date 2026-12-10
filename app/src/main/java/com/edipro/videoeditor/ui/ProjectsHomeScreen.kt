@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.edipro.videoeditor.BuildConfig
 import com.edipro.videoeditor.model.SavedProjectSummary
 import com.edipro.videoeditor.ui.components.formatTimecode
 import com.edipro.videoeditor.ui.theme.EdiColors
@@ -126,40 +127,27 @@ fun ProjectsHomeScreen(
                         letterSpacing = 1.sp
                     )
                 }
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
+                Spacer(Modifier.width(6.dp))
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(EdiColors.BgCard)
-                        .border(0.8.dp, EdiColors.AccentTeal.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                        .clickable(onClick = onImportProjectBundle)
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(EdiColors.AccentTeal.copy(alpha = 0.16f))
+                        .border(0.7.dp, EdiColors.AccentTeal.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.FileDownload,
-                        contentDescription = "Importar Projeto .edipro.zip",
-                        tint = EdiColors.AccentTeal,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
                     Text(
-                        text = "Importar PC",
+                        text = "v${BuildConfig.VERSION_NAME}",
                         color = EdiColors.AccentTeal,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Text(
-                    text = "${projects.size}",
-                    color = EdiColors.TextSecondary,
-                    fontSize = 12.sp
-                )
             }
+            Text(
+                text = "${projects.size} ${if (projects.size == 1) "projeto" else "projetos"}",
+                color = EdiColors.TextSecondary,
+                fontSize = 12.sp
+            )
         }
 
         // 2. CapCut-style Hero "+ Novo Projeto" Card
@@ -217,7 +205,36 @@ fun ProjectsHomeScreen(
             }
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // 2B. Full-width secondary action: Importar Projeto do PC (.edipro.zip)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(EdiColors.BgPanel)
+                .border(0.9.dp, EdiColors.AccentTeal.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                .clickable(onClick = onImportProjectBundle)
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.FileDownload,
+                contentDescription = "Importar Projeto do PC (.edipro.zip)",
+                tint = EdiColors.AccentTeal,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Importar Projeto do PC (.edipro.zip)",
+                color = EdiColors.AccentTeal,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
 
         // 3. Saved Projects Header
         Row(

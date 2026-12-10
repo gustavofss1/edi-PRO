@@ -15,4 +15,5 @@
 *.aab
 *.deb
 *.keystore
+!app/edipro-debug.keystore
 *.jks

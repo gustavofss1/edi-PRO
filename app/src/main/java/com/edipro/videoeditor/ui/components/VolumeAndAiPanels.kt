@@ -57,10 +57,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -78,6 +80,7 @@ import com.edipro.videoeditor.model.ExportUiState
 import com.edipro.videoeditor.model.VolumeAutomation
 import com.edipro.videoeditor.model.VolumeScope
 import com.edipro.videoeditor.ui.theme.EdiColors
+import kotlinx.coroutines.launch
 import com.edipro.videoeditor.viewmodel.ActiveVolumeContext
 import kotlin.math.roundToInt
 
@@ -512,59 +515,132 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.AI_VOICE, "IA Voz", Icons.Default.AutoAwesome)
     )
 
-    Row(
+    val scrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .background(EdiColors.BgCanvas)
             .border(0.5.dp, EdiColors.BorderSubtle)
-            .horizontalScroll(rememberScrollState())
-            .padding(vertical = 8.dp, horizontal = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        tools.forEach { (tab, label, icon) ->
-            val isSelected = activeTool == tab
-            val tint = when {
-                isSelected -> EdiColors.AccentCyan
-                tab == ActiveToolTab.SMART_CUT -> EdiColors.AccentAmber
-                tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
-                tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan
-                tab == ActiveToolTab.CAPTIONS -> EdiColors.AccentCyan
-                tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
-                tab == ActiveToolTab.RELIGHT -> EdiColors.AccentAmber
-                tab == ActiveToolTab.ENHANCE -> EdiColors.AccentTeal
-                tab == ActiveToolTab.REFRAME -> EdiColors.AccentPurple
-                tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
-                tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
-                tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber
-                else -> EdiColors.TextPrimary
-            }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(scrollState)
+                .padding(vertical = 8.dp, horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            tools.forEach { (tab, label, icon) ->
+                val isSelected = activeTool == tab
+                val tint = when {
+                    isSelected -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.SMART_CUT -> EdiColors.AccentAmber
+                    tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
+                    tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.CAPTIONS -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
+                    tab == ActiveToolTab.RELIGHT -> EdiColors.AccentAmber
+                    tab == ActiveToolTab.ENHANCE -> EdiColors.AccentTeal
+                    tab == ActiveToolTab.REFRAME -> EdiColors.AccentPurple
+                    tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
+                    tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
+                    tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber
+                    else -> EdiColors.TextPrimary
+                }
 
-            Column(
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            if (tab == ActiveToolTab.AUDIO) {
+                                onAudioQuickAdd()
+                            } else {
+                                onToolSelected(tab)
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = tint,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = label,
+                        color = if (isSelected) EdiColors.AccentCyan else EdiColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+            if (scrollState.canScrollForward) {
+                Spacer(Modifier.width(46.dp))
+            }
+        }
+
+        if (scrollState.canScrollBackward) {
+            Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .align(Alignment.CenterStart)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(EdiColors.BgCanvas, EdiColors.BgCanvas.copy(alpha = 0.85f), Color.Transparent)
+                        )
+                    )
                     .clickable {
-                        if (tab == ActiveToolTab.AUDIO) {
-                            onAudioQuickAdd()
-                        } else {
-                            onToolSelected(tab)
+                        coroutineScope.launch {
+                            scrollState.animateScrollTo((scrollState.value - 260).coerceAtLeast(0))
                         }
                     }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .padding(start = 4.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = tint,
-                    modifier = Modifier.size(22.dp)
+                    imageVector = Icons.Default.ChevronLeft,
+                    contentDescription = "Rolar ferramentas para esquerda",
+                    tint = EdiColors.AccentCyan,
+                    modifier = Modifier.size(20.dp)
                 )
-                Spacer(Modifier.height(3.dp))
+            }
+        }
+
+        if (scrollState.canScrollForward) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color.Transparent, EdiColors.BgCanvas.copy(alpha = 0.92f), EdiColors.BgCanvas)
+                        )
+                    )
+                    .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(EdiColors.BgPanel)
+                    .border(0.8.dp, EdiColors.AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                    .clickable {
+                        coroutineScope.launch {
+                            scrollState.animateScrollTo((scrollState.value + 320).coerceAtMost(scrollState.maxValue))
+                        }
+                    }
+                    .padding(horizontal = 7.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = label,
-                    color = if (isSelected) EdiColors.AccentCyan else EdiColors.TextSecondary,
+                    text = "IA",
+                    color = EdiColors.AccentCyan,
                     fontSize = 10.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = "Rolar ferramentas de IA",
+                    tint = EdiColors.AccentCyan,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }

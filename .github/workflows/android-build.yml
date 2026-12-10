@@ -26,13 +26,15 @@ jobs:
         run: ./gradlew :shared-core:jvmTest :app:testDebugUnitTest --no-daemon
 
       - name: Build Android Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "app/build/outputs/apk/debug/EdiPRO-v2.0.${{ github.run_number }}.apk"
 
       - name: Upload EdiPRO Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EdiPRO-android-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: EdiPRO-android-v2.0.${{ github.run_number }}-apk
+          path: app/build/outputs/apk/debug/EdiPRO-v2.0.${{ github.run_number }}.apk
 
   build-zorin-desktop:
     runs-on: ubuntu-latest

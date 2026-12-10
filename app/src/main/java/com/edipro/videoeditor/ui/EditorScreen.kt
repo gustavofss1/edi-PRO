@@ -240,6 +240,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
             onTransformOverlay = { trackId, itemId, dx, dy, zoom, rot ->
                 viewModel.updateOverlayTransform(trackId, itemId, dx, dy, zoom, rot)
             },
+            onDeleteOverlay = viewModel::deleteOverlayItem,
             onClearSelection = { viewModel.selectTarget(SelectionTarget.None) },
             modifier = Modifier.weight(if (isFullscreenPreview) 1f else if (state.activeTool != ActiveToolTab.NONE) 0.42f else 0.50f)
         )
@@ -394,6 +395,10 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     state = state,
                     onAddText = { viewModel.addTextOverlay() },
                     onUpdateTextStyle = viewModel::updateSelectedTextStyle,
+                    onSelectOverlay = { trackId, itemId ->
+                        viewModel.selectTarget(SelectionTarget.OverlayItemTarget(trackId, itemId))
+                    },
+                    onDeleteOverlay = viewModel::deleteOverlayItem,
                     onClose = viewModel::closeActiveTool
                 )
 
@@ -430,6 +435,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onToggleVisibility = viewModel::toggleLayerVisibility,
                     onMoveLayer = viewModel::moveLayerTrack,
                     onDeleteLayer = viewModel::deleteLayerTrack,
+                    onDeleteSelectedOverlay = viewModel::deleteOverlayItem,
                     onUpdateSelectedOpacity = viewModel::updateSelectedOverlayOpacity,
                     onClose = viewModel::closeActiveTool
                 )

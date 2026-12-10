@@ -1048,24 +1048,91 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteSelected() {
+        var deletedLabel: String? = null
         commitMutation { state ->
             when (val sel = state.selection) {
-                is SelectionTarget.MainClipTarget -> state.copy(
-                    mainClips = state.mainClips.filterNot { it.id == sel.clipId },
-                    selection = SelectionTarget.None
-                )
-                is SelectionTarget.AudioClipTarget -> state.copy(
-                    audioClips = state.audioClips.filterNot { it.id == sel.clipId },
-                    selection = SelectionTarget.None
-                )
-                is SelectionTarget.OverlayItemTarget -> state.copy(
-                    overlayTracks = state.overlayTracks.map { t ->
-                        if (t.id == sel.trackId) t.copy(items = t.items.filterNot { it.id == sel.itemId }) else t
-                    },
-                    selection = SelectionTarget.None
-                )
-                else -> state
+                is SelectionTarget.MainClipTarget -> {
+                    if (state.mainClips.none { it.id == sel.clipId }) return@commitMutation state
+                    deletedLabel = "Clipe principal"
+                    state.copy(
+                        mainClips = state.mainClips.filterNot { it.id == sel.clipId },
+                        selection = SelectionTarget.None
+                    )
+                }
+                is SelectionTarget.AudioClipTarget -> {
+                    if (state.audioClips.none { it.id == sel.clipId }) return@commitMutation state
+                    deletedLabel = "Áudio"
+                    state.copy(
+                        audioClips = state.audioClips.filterNot { it.id == sel.clipId },
+                        selection = SelectionTarget.None
+                    )
+                }
+                is SelectionTarget.OverlayItemTarget -> {
+                    val targetItem = state.overlayTracks.asSequence()
+                        .flatMap { it.items.asSequence() }
+                        .firstOrNull { it.id == sel.itemId }
+                        ?: return@commitMutation state
+                    deletedLabel = if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+                    state.copy(
+                        overlayTracks = state.overlayTracks.map { t ->
+                            t.copy(items = t.items.filterNot { it.id == sel.itemId })
+                        },
+                        selection = SelectionTarget.None
+                    )
+                }
+                SelectionTarget.None,
+                is SelectionTarget.TrackOnlyTarget -> {
+                    val fallbackText = if (state.activeTool == ActiveToolTab.TEXT) {
+                        state.activeOverlaysAt(state.playheadMs)
+                            .lastOrNull { (_, item) -> item.type == OverlayType.TEXT }
+                    } else null
+                    if (fallbackText != null) {
+                        deletedLabel = "Texto"
+                        state.copy(
+                            overlayTracks = state.overlayTracks.map { t ->
+                                t.copy(items = t.items.filterNot { it.id == fallbackText.second.id })
+                            },
+                            selection = SelectionTarget.None
+                        )
+                    } else {
+                        state
+                    }
+                }
             }
+        }
+        deletedLabel?.let { label ->
+            showToast("$label excluído.")
+        }
+    }
+
+    fun deleteOverlayItem(trackId: String? = null, itemId: String) {
+        var deletedLabel: String? = null
+        commitMutation { state ->
+            val targetItem = state.overlayTracks.asSequence()
+                .filter { trackId == null || it.id == trackId }
+                .flatMap { it.items.asSequence() }
+                .firstOrNull { it.id == itemId }
+                ?: state.overlayTracks.asSequence()
+                    .flatMap { it.items.asSequence() }
+                    .firstOrNull { it.id == itemId }
+                ?: return@commitMutation state
+
+            deletedLabel = if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+            val updatedTracks = state.overlayTracks.map { t ->
+                t.copy(items = t.items.filterNot { it.id == itemId })
+            }
+            val clearedSelection = when (val sel = state.selection) {
+                is SelectionTarget.OverlayItemTarget ->
+                    if (sel.itemId == itemId) SelectionTarget.None else sel
+                else -> sel
+            }
+            state.copy(
+                overlayTracks = updatedTracks,
+                selection = clearedSelection
+            )
+        }
+        deletedLabel?.let { label ->
+            showToast("$label excluído.")
         }
     }
 

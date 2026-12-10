@@ -1,8 +1,12 @@
 package com.edipro.desktop
 
 import com.edipro.desktop.media.DesktopVideoExportEngine
+import com.edipro.desktop.platform.DesktopProjectRepository
+import com.edipro.desktop.state.DesktopEditorController
+import com.edipro.desktop.state.DesktopToolTab
 import com.edipro.videoeditor.model.*
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -106,6 +110,49 @@ class DesktopTransformExportTest {
             if (result.isSuccess) {
                 assertTrue("Expected valid non-empty MP4 output", outMp4.exists() && outMp4.length() > 4096L)
             }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deleteTextOverlayWorksDirectlyDeselectedAndViaActiveToolFallback() {
+        val dir = createTempDirectory("edipro-text-delete-test").toFile()
+        try {
+            val controller = DesktopEditorController(
+                repository = DesktopProjectRepository(projectsDir = File(dir, "projects"))
+            )
+            controller.addTextOverlay("Título de Teste")
+
+            val addedState = controller.projectState.value
+            val track = addedState.overlayTracks.first()
+            val textItem = track.items.single { it.type == OverlayType.TEXT }
+            assertEquals(SelectionTarget.OverlayItemTarget(track.id, textItem.id), addedState.selection)
+            assertEquals(DesktopToolTab.TEXT, controller.activeTool.value)
+
+            // 1. Even after deselection (simulating background click), direct deleteOverlayItem removes the text
+            controller.setSelection(SelectionTarget.None)
+            assertEquals(SelectionTarget.None, controller.projectState.value.selection)
+            controller.deleteOverlayItem(track.id, textItem.id)
+            assertTrue(controller.projectState.value.overlayTracks.flatMap { it.items }.isEmpty())
+
+            // 2. Undo restores the text
+            controller.undo()
+            assertEquals(1, controller.projectState.value.overlayTracks.flatMap { it.items }.size)
+
+            // 3. When TEXT tool is active and selection is None, deleteSelected() deletes active text at playhead
+            controller.setSelection(SelectionTarget.None)
+            controller.selectTool(DesktopToolTab.TEXT)
+            controller.deleteSelected()
+            assertTrue(controller.projectState.value.overlayTracks.flatMap { it.items }.isEmpty())
+
+            // 4. Undo + stale trackId in OverlayItemTarget still deletes via itemId across tracks
+            controller.undo()
+            val restoredItem = controller.projectState.value.overlayTracks.flatMap { it.items }.single()
+            controller.setSelection(SelectionTarget.OverlayItemTarget("stale-track-id", restoredItem.id))
+            controller.deleteSelected()
+            assertTrue(controller.projectState.value.overlayTracks.flatMap { it.items }.isEmpty())
+            assertEquals(SelectionTarget.None, controller.projectState.value.selection)
         } finally {
             dir.deleteRecursively()
         }

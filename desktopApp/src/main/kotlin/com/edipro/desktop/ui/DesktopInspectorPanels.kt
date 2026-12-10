@@ -256,7 +256,14 @@ private fun EditInspector(controller: DesktopEditorController) {
 @Composable
 private fun TextInspector(controller: DesktopEditorController) {
     val state by controller.projectState.collectAsState()
-    val selItem = state.selectedOverlayItem()?.second?.takeIf { it.type == OverlayType.TEXT }
+    val selectedPair = state.selectedOverlayItem()?.takeIf { it.second.type == OverlayType.TEXT }
+    val selTrack = selectedPair?.first
+    val selItem = selectedPair?.second
+    val allTextOverlays = remember(state.overlayTracks) {
+        state.overlayTracks.flatMap { tr ->
+            tr.items.filter { it.type == OverlayType.TEXT }.map { tr to it }
+        }
+    }
     var fontQuery by remember { mutableStateOf("") }
 
     StudioSectionCard("Texto & 90 Fontes Google") {
@@ -270,7 +277,64 @@ private fun TextInspector(controller: DesktopEditorController) {
         }
     }
 
-    if (selItem != null) {
+    if (allTextOverlays.isNotEmpty()) {
+        StudioSectionCard("Textos no Projeto (${allTextOverlays.size})") {
+            allTextOverlays.forEach { (track, item) ->
+                val isCurrentSel = selItem?.id == item.id
+                val previewLabel = item.textStyle?.text?.takeIf { it.isNotBlank() } ?: item.displayName
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (isCurrentSel) ZorinColors.AccentAmber.copy(alpha = 0.18f) else ZorinColors.BgElevated)
+                        .border(
+                            width = if (isCurrentSel) 1.dp else 0.5.dp,
+                            color = if (isCurrentSel) ZorinColors.AccentAmber else ZorinColors.Border,
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                        .clickable { controller.setSelection(SelectionTarget.OverlayItemTarget(track.id, item.id)) }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Title,
+                        contentDescription = null,
+                        tint = ZorinColors.AccentAmber,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = previewLabel,
+                            color = ZorinColors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${track.name} • ${(item.startMs / 100L) / 10.0}s",
+                            color = ZorinColors.TextMuted,
+                            fontSize = 10.sp
+                        )
+                    }
+                    IconButton(
+                        onClick = { controller.deleteOverlayItem(track.id, item.id) },
+                        modifier = Modifier.size(26.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Excluir texto",
+                            tint = ZorinColors.AccentRed,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (selItem != null && selTrack != null) {
         val style = selItem.textStyle ?: TextStyleConfig()
         StudioSectionCard("Editar Conteúdo & Estilo") {
             OutlinedTextField(
@@ -280,6 +344,17 @@ private fun TextInspector(controller: DesktopEditorController) {
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4
             )
+            OutlinedButton(
+                onClick = { controller.deleteOverlayItem(selTrack.id, selItem.id) },
+                border = BorderStroke(1.dp, ZorinColors.AccentRed),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = ZorinColors.AccentRed),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth().height(34.dp)
+            ) {
+                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Excluir Texto Selecionado", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
             StudioSliderRow("Tamanho", "${style.fontSizeSp.roundToInt()} sp", style.fontSizeSp, 14f..72f, { v ->
                 controller.updateSelectedTextStyle { it.copy(fontSizeSp = v) }
             }, ZorinColors.AccentAmber)

@@ -234,6 +234,37 @@ fun DesktopPreviewViewport(
                     }
                 }
 
+                // Floating quick delete pill for selected overlay item (text/sticker/video)
+                val selectedOverlayPair = state.selectedOverlayItem()
+                if (selectedOverlayPair != null && activeTool != DesktopToolTab.RELIGHT) {
+                    val (selTrack, selOverlay) = selectedOverlayPair
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ZorinColors.AccentRed.copy(alpha = 0.92f))
+                            .border(1.dp, Color.White.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                            .clickable { controller.deleteOverlayItem(selTrack.id, selOverlay.id) }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Excluir selecionado",
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (selOverlay.type == com.edipro.videoeditor.model.OverlayType.TEXT) "Excluir Texto" else "Excluir Camada",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
                 // Interactive draggable 3D Light Bulbs when Relight panel is open
                 if (activeTool == DesktopToolTab.RELIGHT && relightUi.showLightHandlesOnPreview && activeRelight != null && activeRelight.enabled) {
                     Canvas(modifier = Modifier.fillMaxSize()) {

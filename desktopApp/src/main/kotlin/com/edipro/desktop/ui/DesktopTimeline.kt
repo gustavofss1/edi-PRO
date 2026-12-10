@@ -28,6 +28,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +55,7 @@ fun DesktopTimeline(
     val hScroll = rememberScrollState()
     val vScroll = rememberScrollState()
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
 
     val pxPerSec = state.zoomPxPerSec.coerceIn(24f, 220f)
     val dpPerSec = with(density) { pxPerSec.toDp() }
@@ -277,7 +279,10 @@ fun DesktopTimeline(
                                                 color = if (isSel) ZorinColors.AccentCyan else Color(0xFF2F4D73),
                                                 shape = RoundedCornerShape(6.dp)
                                             )
-                                            .clickable { controller.setSelection(SelectionTarget.MainClipTarget(clip.id)) }
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                controller.setSelection(SelectionTarget.MainClipTarget(clip.id))
+                                            }
                                             .padding(horizontal = 6.dp, vertical = 4.dp)
                                     ) {
                                         if (clip.transform.keyframes.isNotEmpty()) {
@@ -390,7 +395,10 @@ fun DesktopTimeline(
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(if (isSel) ZorinColors.AccentEmerald.copy(alpha = 0.28f) else Color(0xFF14352B))
                                             .border(if (isSel) 2.dp else 1.dp, if (isSel) ZorinColors.AccentEmerald else Color(0xFF235D4B), RoundedCornerShape(6.dp))
-                                            .clickable { controller.setSelection(SelectionTarget.AudioClipTarget(ac.id)) }
+                                            .clickable {
+                                                focusManager.clearFocus()
+                                                controller.setSelection(SelectionTarget.AudioClipTarget(ac.id))
+                                            }
                                             .pointerInput(ac.id, pxPerSec) {
                                                 detectHorizontalDragGestures { change, drag ->
                                                     change.consume()
@@ -479,7 +487,10 @@ fun DesktopTimeline(
                                                 .clip(RoundedCornerShape(6.dp))
                                                 .background(if (isSel) accent.copy(alpha = 0.32f) else baseBg)
                                                 .border(if (isSel) 2.dp else 1.dp, if (isSel) accent else accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
-                                                .clickable { controller.setSelection(SelectionTarget.OverlayItemTarget(track.id, item.id)) }
+                                                .clickable {
+                                                    focusManager.clearFocus()
+                                                    controller.setSelection(SelectionTarget.OverlayItemTarget(track.id, item.id))
+                                                }
                                                 .pointerInput(track.id, item.id, pxPerSec) {
                                                     detectHorizontalDragGestures { change, drag ->
                                                         change.consume()

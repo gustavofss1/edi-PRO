@@ -1215,25 +1215,92 @@ class DesktopEditorController(
 
     fun deleteSelected() {
         stopPlayback()
-        val sel = _projectState.value.selection
-        when (sel) {
-            is SelectionTarget.MainClipTarget -> commitMutation { st ->
-                st.copy(mainClips = st.mainClips.filterNot { it.id == sel.clipId }, selection = SelectionTarget.None)
+        val current = _projectState.value
+        val label: String? = when (val sel = current.selection) {
+            is SelectionTarget.MainClipTarget -> {
+                if (current.mainClips.none { it.id == sel.clipId }) null
+                else {
+                    commitMutation { st ->
+                        st.copy(mainClips = st.mainClips.filterNot { it.id == sel.clipId }, selection = SelectionTarget.None)
+                    }
+                    "Clipe principal"
+                }
             }
-            is SelectionTarget.AudioClipTarget -> commitMutation { st ->
-                st.copy(audioClips = st.audioClips.filterNot { it.id == sel.clipId }, selection = SelectionTarget.None)
+            is SelectionTarget.AudioClipTarget -> {
+                if (current.audioClips.none { it.id == sel.clipId }) null
+                else {
+                    commitMutation { st ->
+                        st.copy(audioClips = st.audioClips.filterNot { it.id == sel.clipId }, selection = SelectionTarget.None)
+                    }
+                    "Áudio"
+                }
             }
-            is SelectionTarget.OverlayItemTarget -> commitMutation { st ->
-                st.copy(
-                    overlayTracks = st.overlayTracks.map { tr ->
-                        if (tr.id == sel.trackId) tr.copy(items = tr.items.filterNot { it.id == sel.itemId }) else tr
-                    },
-                    selection = SelectionTarget.None
-                )
+            is SelectionTarget.OverlayItemTarget -> {
+                val targetItem = current.overlayTracks.asSequence()
+                    .flatMap { it.items.asSequence() }
+                    .firstOrNull { it.id == sel.itemId }
+                if (targetItem == null) null
+                else {
+                    commitMutation { st ->
+                        st.copy(
+                            overlayTracks = st.overlayTracks.map { tr ->
+                                tr.copy(items = tr.items.filterNot { it.id == sel.itemId })
+                            },
+                            selection = SelectionTarget.None
+                        )
+                    }
+                    if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+                }
             }
-            else -> return
+            SelectionTarget.None,
+            is SelectionTarget.TrackOnlyTarget -> {
+                val fallbackText = if (_activeTool.value == DesktopToolTab.TEXT) {
+                    current.activeOverlaysAt(current.playheadMs)
+                        .lastOrNull { (_, item) -> item.type == OverlayType.TEXT }
+                } else null
+                if (fallbackText != null) {
+                    val targetId = fallbackText.second.id
+                    commitMutation { st ->
+                        st.copy(
+                            overlayTracks = st.overlayTracks.map { tr ->
+                                tr.copy(items = tr.items.filterNot { it.id == targetId })
+                            },
+                            selection = SelectionTarget.None
+                        )
+                    }
+                    "Texto"
+                } else null
+            }
         }
-        notifyUser("Item excluído.")
+        if (label != null) {
+            notifyUser("$label excluído.")
+        }
+    }
+
+    fun deleteOverlayItem(trackId: String? = null, itemId: String) {
+        stopPlayback()
+        val current = _projectState.value
+        val targetItem = current.overlayTracks.asSequence()
+            .filter { trackId == null || it.id == trackId }
+            .flatMap { it.items.asSequence() }
+            .firstOrNull { it.id == itemId }
+            ?: current.overlayTracks.asSequence()
+                .flatMap { it.items.asSequence() }
+                .firstOrNull { it.id == itemId }
+            ?: return
+        commitMutation { st ->
+            val updatedTracks = st.overlayTracks.map { tr ->
+                tr.copy(items = tr.items.filterNot { it.id == itemId })
+            }
+            val clearedSel = when (val sel = st.selection) {
+                is SelectionTarget.OverlayItemTarget ->
+                    if (sel.itemId == itemId) SelectionTarget.None else sel
+                else -> sel
+            }
+            st.copy(overlayTracks = updatedTracks, selection = clearedSel)
+        }
+        val label = if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+        notifyUser("$label excluído.")
     }
 
     fun duplicateSelected() {

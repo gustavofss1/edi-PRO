@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
@@ -917,6 +918,7 @@ fun PreviewViewport(
     onAddMainMediaClick: () -> Unit,
     onSelectOverlay: (trackId: String, itemId: String) -> Unit,
     onTransformOverlay: (trackId: String, itemId: String, dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit,
+    onDeleteOverlay: (trackId: String, itemId: String) -> Unit = { _, _ -> },
     onClearSelection: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1555,7 +1557,8 @@ fun PreviewViewport(
                     onSelect = { onSelectOverlay(track.id, item.id) },
                     onTransform = { dx, dy, zoom, rot ->
                         onTransformOverlay(track.id, item.id, dx, dy, zoom, rot)
-                    }
+                    },
+                    onDelete = { onDeleteOverlay(track.id, item.id) }
                 )
             }
 
@@ -1666,7 +1669,8 @@ private fun OverlayCanvasItem(
     canvasWidthPx: Float,
     canvasHeightPx: Float,
     onSelect: () -> Unit,
-    onTransform: (dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit
+    onTransform: (dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit,
+    onDelete: () -> Unit = {}
 ) {
     val anim = MotionMath.evaluateOverlayAnimation(item.animation, itemLocalMs, itemEffectiveDurationMs)
     val pose = item.evaluateTransformAt(itemLocalMs)
@@ -1896,6 +1900,26 @@ private fun OverlayCanvasItem(
                         }
                     }
                 }
+            }
+        }
+
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(EdiColors.AccentRed)
+                    .border(1.dp, Color.White, CircleShape)
+                    .clickable(onClick = onDelete),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Excluir camada",
+                    tint = Color.White,
+                    modifier = Modifier.size(13.dp)
+                )
             }
         }
     }

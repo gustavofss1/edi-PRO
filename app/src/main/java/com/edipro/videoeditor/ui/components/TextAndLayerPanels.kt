@@ -1,5 +1,6 @@
 package com.edipro.videoeditor.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +46,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -158,10 +161,19 @@ fun TextToolPanel(
     state: ProjectState,
     onAddText: () -> Unit,
     onUpdateTextStyle: ((TextStyleConfig) -> TextStyleConfig) -> Unit,
+    onSelectOverlay: (trackId: String, itemId: String) -> Unit,
+    onDeleteOverlay: (trackId: String, itemId: String) -> Unit,
     onClose: () -> Unit
 ) {
-    val selectedTextItem = state.selectedOverlayItem()?.second?.takeIf { it.type == OverlayType.TEXT }
+    val selectedPair = state.selectedOverlayItem()?.takeIf { it.second.type == OverlayType.TEXT }
+    val selectedTrackId = selectedPair?.first?.id
+    val selectedTextItem = selectedPair?.second
     val style = selectedTextItem?.textStyle
+    val allTextOverlays = remember(state.overlayTracks) {
+        state.overlayTracks.flatMap { track ->
+            track.items.filter { it.type == OverlayType.TEXT }.map { track to it }
+        }
+    }
 
     var subTab by remember { mutableIntStateOf(0) } // 0=Texto, 1=Fontes(90), 2=Cores, 3=Estilo
     var fontSearch by remember { mutableStateOf("") }
@@ -173,7 +185,7 @@ fun TextToolPanel(
         subtitle = selectedTextItem?.displayName ?: "Adicione ou selecione um texto",
         onClose = onClose
     ) {
-        if (style == null) {
+        if (style == null || selectedTrackId == null || selectedTextItem == null) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -195,11 +207,76 @@ fun TextToolPanel(
                     Spacer(Modifier.width(6.dp))
                     Text("Adicionar Texto na Camada", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
+                if (allTextOverlays.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Textos no projeto (${allTextOverlays.size}) — toque para editar ou excluir:",
+                        color = EdiColors.TextSecondary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 116.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        allTextOverlays.forEach { (track, item) ->
+                            val previewLabel = item.textStyle?.text?.takeIf { it.isNotBlank() } ?: item.displayName
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(EdiColors.BgCard)
+                                    .border(0.5.dp, EdiColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                    .clickable { onSelectOverlay(track.id, item.id) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Title,
+                                    contentDescription = null,
+                                    tint = EdiColors.AccentPurple,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = previewLabel,
+                                        color = EdiColors.TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${track.name} • ${(item.startMs / 100L) / 10.0}s",
+                                        color = EdiColors.TextSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onDeleteOverlay(track.id, item.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Excluir texto",
+                                        tint = EdiColors.AccentRed,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return@PanelContainer
         }
 
-        // Sub-tab bar + "+ Novo"
+        // Sub-tab bar + Excluir + "+ Novo"
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -224,6 +301,17 @@ fun TextToolPanel(
                 }
             }
             Spacer(Modifier.weight(1f))
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(EdiColors.AccentRed.copy(alpha = 0.18f))
+                    .border(1.dp, EdiColors.AccentRed, CircleShape)
+                    .clickable { onDeleteOverlay(selectedTrackId, selectedTextItem.id) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Delete, contentDescription = "Excluir texto", tint = EdiColors.AccentRed, modifier = Modifier.size(15.dp))
+            }
             Box(
                 modifier = Modifier
                     .size(28.dp)
@@ -253,6 +341,18 @@ fun TextToolPanel(
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { onDeleteOverlay(selectedTrackId, selectedTextItem.id) },
+                    border = BorderStroke(1.dp, EdiColors.AccentRed),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = EdiColors.AccentRed),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Excluir Texto Selecionado", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
 
             1 -> {
@@ -555,10 +655,11 @@ fun LayerToolPanel(
     onToggleVisibility: (String) -> Unit,
     onMoveLayer: (String, Boolean) -> Unit,
     onDeleteLayer: (String) -> Unit,
+    onDeleteSelectedOverlay: (trackId: String, itemId: String) -> Unit,
     onUpdateSelectedOpacity: (Float) -> Unit,
     onClose: () -> Unit
 ) {
-    val selectedOverlay = state.selectedOverlayItem()?.second
+    val selectedPair = state.selectedOverlayItem()
 
     PanelContainer(
         title = "Camadas (${state.overlayTracks.size})",
@@ -576,7 +677,8 @@ fun LayerToolPanel(
             Text("Criar Nova Camada na Timeline", color = Color.Black, fontWeight = FontWeight.Bold)
         }
 
-        if (selectedOverlay != null) {
+        if (selectedPair != null) {
+            val (selTrack, selectedOverlay) = selectedPair
             Spacer(Modifier.height(8.dp))
             LabeledSliderRow(
                 label = "Opacidade da camada selecionada: ${(selectedOverlay.opacity * 100).roundToInt()}%",
@@ -584,6 +686,22 @@ fun LayerToolPanel(
                 range = 0.05f..1f,
                 onValueChange = onUpdateSelectedOpacity
             )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { onDeleteSelectedOverlay(selTrack.id, selectedOverlay.id) },
+                border = BorderStroke(1.dp, EdiColors.AccentRed),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = EdiColors.AccentRed),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (selectedOverlay.type == OverlayType.TEXT) "Excluir Texto Selecionado" else "Excluir Item da Camada",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         Spacer(Modifier.height(8.dp))

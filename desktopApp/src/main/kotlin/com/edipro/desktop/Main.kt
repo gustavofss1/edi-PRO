@@ -100,7 +100,7 @@ fun main(args: Array<String>) {
                         event.key == Key.E && event.isCtrlPressed -> {
                             controller.startExportDialog(); true
                         }
-                        event.key == Key.Delete -> {
+                        event.key == Key.Delete || event.key == Key.Backspace -> {
                             controller.deleteSelected(); true
                         }
                         event.key == Key.DirectionLeft -> {

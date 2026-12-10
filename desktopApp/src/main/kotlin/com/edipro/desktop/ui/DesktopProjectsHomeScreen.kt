@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.sp
 import com.edipro.desktop.platform.DesktopAppVersion
 import com.edipro.desktop.platform.SystemMemoryInspector
 import com.edipro.desktop.state.DesktopEditorController
+import com.edipro.videoeditor.model.AiDownloadPackTier
 import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.SavedProjectSummary
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
     val projects by controller.savedProjects.collectAsState()
     val banner by controller.statusBanner.collectAsState()
     val updateState by controller.updateState.collectAsState()
+    val bulkAiState by controller.bulkAiDownloadState.collectAsState()
     val memSnap = remember { SystemMemoryInspector.inspect() }
 
     var renameTarget by remember { mutableStateOf<SavedProjectSummary?>(null) }
@@ -53,6 +55,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
     var showNewDialog by remember { mutableStateOf(false) }
     var newProjName by remember { mutableStateOf("") }
     var newProjAspect by remember { mutableStateOf(AspectRatioPreset.LANDSCAPE_16_9) }
+    var showBulkAiDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -233,6 +236,26 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                 Text("Importar do Celular (.edipro.zip)", color = ZorinColors.AccentPurple, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
 
+            OutlinedButton(
+                onClick = { showBulkAiDialog = true },
+                border = BorderStroke(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.75f)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.height(46.dp)
+            ) {
+                Icon(Icons.Default.AutoAwesome, null, tint = ZorinColors.AccentAmber, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (bulkAiState.isDownloading) {
+                        "Baixando IAs (${bulkAiState.completedCount}/${bulkAiState.totalCount})..."
+                    } else {
+                        "Baixar IAs Offline (${bulkAiState.readyAllCount}/${bulkAiState.totalAllCount})"
+                    },
+                    color = ZorinColors.AccentAmber,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
             Spacer(Modifier.weight(1f))
 
             banner?.let { msg ->
@@ -376,6 +399,128 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
             },
             dismissButton = {
                 TextButton(onClick = { renameTarget = null }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (showBulkAiDialog) {
+        AlertDialog(
+            onDismissRequest = { showBulkAiDialog = false },
+            containerColor = ZorinColors.BgCard,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.AutoAwesome, null, tint = ZorinColors.AccentAmber)
+                    Text("Baixar IAs Offline (Hugging Face ONNX)", color = ZorinColors.TextPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            text = {
+                Column(modifier = Modifier.widthIn(min = 420.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Modelos prontos: Leves ${bulkAiState.readyLightCount}/${bulkAiState.totalLightCount} • Pesadas ${bulkAiState.readyHeavyCount}/${bulkAiState.totalHeavyCount} • Total ${bulkAiState.readyAllCount}/${bulkAiState.totalAllCount}",
+                        color = ZorinColors.AccentCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    if (bulkAiState.isDownloading) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ZorinColors.BgElevated)
+                                .border(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = bulkAiState.activeTier?.title ?: "Baixando IAs...",
+                                color = ZorinColors.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = bulkAiState.currentModelName.ifBlank { bulkAiState.statusMessage },
+                                color = ZorinColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                            LinearProgressIndicator(
+                                progress = { bulkAiState.overallProgress.coerceIn(0f, 1f) },
+                                color = ZorinColors.AccentAmber,
+                                trackColor = ZorinColors.BgDeep,
+                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    text = "${bulkAiState.completedCount}/${bulkAiState.totalCount} modelos",
+                                    color = ZorinColors.TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                                Text(
+                                    text = String.format(Locale("pt", "BR"), "%.1f / %.1f MB", bulkAiState.downloadedMb, bulkAiState.totalMb),
+                                    color = ZorinColors.AccentCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    } else {
+                        if (bulkAiState.statusMessage.isNotBlank()) {
+                            Text(
+                                text = bulkAiState.errorMessage ?: bulkAiState.statusMessage,
+                                color = if (bulkAiState.errorMessage != null) ZorinColors.AccentRed else ZorinColors.AccentEmerald,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        AiDownloadPackTier.entries.forEach { tier ->
+                            val accent = when (tier) {
+                                AiDownloadPackTier.LIGHT -> ZorinColors.AccentTeal
+                                AiDownloadPackTier.HEAVY -> ZorinColors.AccentPurple
+                                AiDownloadPackTier.ALL -> ZorinColors.AccentCyan
+                            }
+                            val readyText = when (tier) {
+                                AiDownloadPackTier.LIGHT -> "${bulkAiState.readyLightCount}/${bulkAiState.totalLightCount} prontas"
+                                AiDownloadPackTier.HEAVY -> "${bulkAiState.readyHeavyCount}/${bulkAiState.totalHeavyCount} prontas"
+                                AiDownloadPackTier.ALL -> "${bulkAiState.readyAllCount}/${bulkAiState.totalAllCount} prontas"
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ZorinColors.BgElevated)
+                                    .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                                    .clickable { controller.startBulkAiDownload(tier) }
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(tier.title, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Text(readyText, color = ZorinColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Text(tier.subtitle, color = ZorinColors.TextSecondary, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (bulkAiState.isDownloading) {
+                    OutlinedButton(
+                        onClick = { controller.cancelBulkAiDownload() },
+                        border = BorderStroke(1.dp, ZorinColors.AccentRed),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ZorinColors.AccentRed)
+                    ) {
+                        Text("Cancelar Download", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    TextButton(onClick = { showBulkAiDialog = false }) {
+                        Text("Fechar", color = ZorinColors.TextPrimary, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         )
     }

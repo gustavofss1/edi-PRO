@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
                 val isInEditor by viewModel.isInEditor.collectAsState()
                 val savedProjects by viewModel.savedProjects.collectAsState()
                 val updateState by viewModel.updateState.collectAsState()
+                val bulkAiState by viewModel.bulkAiDownloadState.collectAsState()
                 val toastMsg by viewModel.toastMessage.collectAsState()
                 var pendingExportProjectId by remember { mutableStateOf<String?>(null) }
 
@@ -74,6 +75,9 @@ class MainActivity : ComponentActivity() {
                     ProjectsHomeScreen(
                         projects = savedProjects,
                         updateState = updateState,
+                        bulkAiState = bulkAiState,
+                        onStartBulkAiDownload = viewModel::startBulkAiDownload,
+                        onCancelBulkAiDownload = viewModel::cancelBulkAiDownload,
                         onCheckForUpdates = { viewModel.checkForAppUpdates(manual = true) },
                         onInstallUpdate = viewModel::startAppUpdateDownloadAndInstall,
                         onDismissUpdate = viewModel::dismissUpdateBanner,

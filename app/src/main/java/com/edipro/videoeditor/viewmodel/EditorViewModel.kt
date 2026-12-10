@@ -303,6 +303,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _updateState = MutableStateFlow(com.edipro.videoeditor.update.AndroidUpdateUiState())
     val updateState: StateFlow<com.edipro.videoeditor.update.AndroidUpdateUiState> = _updateState.asStateFlow()
 
+    private val _bulkAiDownloadState = MutableStateFlow(com.edipro.videoeditor.model.BulkAiDownloadState())
+    val bulkAiDownloadState: StateFlow<com.edipro.videoeditor.model.BulkAiDownloadState> = _bulkAiDownloadState.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
@@ -326,9 +329,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
     private var updateJob: Job? = null
+    private var bulkAiJob: Job? = null
 
     init {
         refreshSavedProjects()
+        refreshAllAiModelStatuses()
         checkForAppUpdates(manual = false)
     }
 
@@ -5289,6 +5294,346 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _exportState.value = ExportUiState()
     }
 
+    // -------------------------------------------------------------------------
+    // Bulk AI Model Downloader (Tela Inicial: Leves / Pesadas / Todas)
+    // -------------------------------------------------------------------------
+
+    fun refreshAllAiModelStatuses() {
+        val voiceReady = modelManager.isModelReady()
+        val scnetMobileReady = scNetModelManager.isModelReady(ScNetModelVariant.SCNET_MOBILE_2_75S)
+        val scnetStdReady = scNetModelManager.isModelReady(ScNetModelVariant.SCNET)
+        val scnetLargeReady = scNetModelManager.isModelReady(ScNetModelVariant.SCNET_LARGE)
+        val rmbgReady = bgRemovalModelManager.isModelReady(com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4)
+        val birefReady = bgRemovalModelManager.isModelReady(com.edipro.videoeditor.model.BgRemovalModelVariant.BIREFNET_LITE)
+        val relightInt8Ready = relightModelManager.isModelReady(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8)
+        val relightFp16Ready = relightModelManager.isModelReady(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16)
+        val whisperTinyReady = whisperModelManager.isModelReady(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_TINY_INT8)
+        val whisperBaseReady = whisperModelManager.isModelReady(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_BASE_INT8)
+        val vadReady = sileroVadModelManager.isModelReady()
+        val esrganReady = superResModelManager.isModelReady(com.edipro.videoeditor.model.SuperResModelVariant.REALESRGAN_X4_V3)
+        val swinReady = superResModelManager.isModelReady(com.edipro.videoeditor.model.SuperResModelVariant.SWIN2SR_X2)
+        val yunetReady = yuNetModelManager.isModelReady()
+        val rifeLiteReady = rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)
+        val rifeFullReady = rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V426_FULL)
+
+        _aiState.update { it.copy(modelStatus = if (voiceReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded) }
+        _stemsState.update {
+            it.copy(
+                scnetMobileStatus = if (scnetMobileReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                scnetStatus = if (scnetStdReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                scnetLargeStatus = if (scnetLargeReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+            )
+        }
+        _bgRemovalState.update {
+            it.copy(
+                rmbgStatus = if (rmbgReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                birefnetStatus = if (birefReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+            )
+        }
+        _relightState.update {
+            it.copy(
+                int8Status = if (relightInt8Ready) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                fp16Status = if (relightFp16Ready) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+            )
+        }
+        _captionState.update {
+            it.copy(
+                tinyStatus = if (whisperTinyReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                baseStatus = if (whisperBaseReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+            )
+        }
+        _smartCutState.update {
+            it.copy(vadModelStatus = if (vadReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded)
+        }
+        _enhanceState.update {
+            it.copy(
+                esrganStatus = if (esrganReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                swin2srStatus = if (swinReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+            )
+        }
+        _reframeState.update {
+            it.copy(modelStatus = if (yunetReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded)
+        }
+        _speedState.update {
+            it.copy(
+                rifeLiteStatus = if (rifeLiteReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+                rifeFullStatus = if (rifeFullReady) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+            )
+        }
+
+        val readyLight = listOf(
+            scnetMobileReady, rmbgReady, rifeLiteReady, relightInt8Ready,
+            whisperTinyReady, esrganReady, vadReady, yunetReady
+        ).count { it }
+        val readyHeavy = listOf(
+            voiceReady, scnetStdReady, scnetLargeReady, birefReady,
+            rifeFullReady, relightFp16Ready, whisperBaseReady, swinReady
+        ).count { it }
+
+        _bulkAiDownloadState.update {
+            it.copy(
+                readyLightCount = readyLight,
+                totalLightCount = 8,
+                readyHeavyCount = readyHeavy,
+                totalHeavyCount = 8
+            )
+        }
+    }
+
+    private data class AndroidBulkModelTask(
+        val name: String,
+        val expectedMb: Float,
+        val isReady: () -> Boolean,
+        val download: suspend ((Float, Float, Float) -> Unit) -> Result<*>
+    )
+
+    fun startBulkAiDownload(tier: com.edipro.videoeditor.model.AiDownloadPackTier) {
+        if (_bulkAiDownloadState.value.isDownloading) return
+
+        val lightTasks = listOf(
+            AndroidBulkModelTask(
+                name = "Separar 4 Faixas (SCNet Celular 2.75s)",
+                expectedMb = ScNetModelVariant.SCNET_MOBILE_2_75S.expectedSizeMb,
+                isReady = { scNetModelManager.isModelReady(ScNetModelVariant.SCNET_MOBILE_2_75S) },
+                download = { cb -> scNetModelManager.downloadModel(ScNetModelVariant.SCNET_MOBILE_2_75S, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Fundo IA (BRIA RMBG-1.4)",
+                expectedMb = com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4.expectedSizeMb,
+                isReady = { bgRemovalModelManager.isModelReady(com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4) },
+                download = { cb -> bgRemovalModelManager.downloadModel(com.edipro.videoeditor.model.BgRemovalModelVariant.RMBG_1_4, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "FPS IA / Câmera Lenta (RIFE 4.17 Lite)",
+                expectedMb = com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE.expectedSizeMb,
+                isReady = { rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE) },
+                download = { cb -> rifeModelManager.downloadModel(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Luz 3D (Depth Anything V2 INT8)",
+                expectedMb = com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8.expectedSizeMb,
+                isReady = { relightModelManager.isModelReady(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8) },
+                download = { cb -> relightModelManager.downloadModel(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Legendas IA (Whisper Tiny INT8)",
+                expectedMb = com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_TINY_INT8.expectedTotalMb,
+                isReady = { whisperModelManager.isModelReady(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_TINY_INT8) },
+                download = { cb -> whisperModelManager.downloadModel(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_TINY_INT8, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Qualidade IA (RealESRGAN 4×)",
+                expectedMb = com.edipro.videoeditor.model.SuperResModelVariant.REALESRGAN_X4_V3.expectedSizeMb,
+                isReady = { superResModelManager.isModelReady(com.edipro.videoeditor.model.SuperResModelVariant.REALESRGAN_X4_V3) },
+                download = { cb -> superResModelManager.downloadModel(com.edipro.videoeditor.model.SuperResModelVariant.REALESRGAN_X4_V3, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Corte IA (Silero VAD v5)",
+                expectedMb = com.edipro.videoeditor.model.SileroVadModelVariant.SILERO_VAD_V5.expectedSizeMb,
+                isReady = { sileroVadModelManager.isModelReady() },
+                download = { cb -> sileroVadModelManager.downloadModel(com.edipro.videoeditor.model.SileroVadModelVariant.SILERO_VAD_V5, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Enquadrar IA (YuNet Face)",
+                expectedMb = com.edipro.videoeditor.model.FaceDetectorModelVariant.YUNET_2023MAR.expectedSizeMb,
+                isReady = { yuNetModelManager.isModelReady() },
+                download = { cb -> yuNetModelManager.downloadModel(com.edipro.videoeditor.model.FaceDetectorModelVariant.YUNET_2023MAR, cb) }
+            )
+        )
+
+        val heavyTasks = listOf(
+            AndroidBulkModelTask(
+                name = "Voz IA (MossFormer2-SE-48K)",
+                expectedMb = 94.3f,
+                isReady = { modelManager.isModelReady() },
+                download = { cb -> modelManager.downloadModel(cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Separar 4 Faixas (SCNet 11s)",
+                expectedMb = ScNetModelVariant.SCNET.expectedSizeMb,
+                isReady = { scNetModelManager.isModelReady(ScNetModelVariant.SCNET) },
+                download = { cb -> scNetModelManager.downloadModel(ScNetModelVariant.SCNET, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Separar 4 Faixas (SCNet-Large)",
+                expectedMb = ScNetModelVariant.SCNET_LARGE.expectedSizeMb,
+                isReady = { scNetModelManager.isModelReady(ScNetModelVariant.SCNET_LARGE) },
+                download = { cb -> scNetModelManager.downloadModel(ScNetModelVariant.SCNET_LARGE, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Fundo IA (BiRefNet-Lite)",
+                expectedMb = com.edipro.videoeditor.model.BgRemovalModelVariant.BIREFNET_LITE.expectedSizeMb,
+                isReady = { bgRemovalModelManager.isModelReady(com.edipro.videoeditor.model.BgRemovalModelVariant.BIREFNET_LITE) },
+                download = { cb -> bgRemovalModelManager.downloadModel(com.edipro.videoeditor.model.BgRemovalModelVariant.BIREFNET_LITE, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "FPS IA / Câmera Lenta (RIFE 4.26 Full)",
+                expectedMb = com.edipro.videoeditor.model.RifeModelVariant.RIFE_V426_FULL.expectedSizeMb,
+                isReady = { rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V426_FULL) },
+                download = { cb -> rifeModelManager.downloadModel(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V426_FULL, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Luz 3D (Depth Anything V2 FP16)",
+                expectedMb = com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16.expectedSizeMb,
+                isReady = { relightModelManager.isModelReady(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16) },
+                download = { cb -> relightModelManager.downloadModel(com.edipro.videoeditor.model.RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Legendas IA (Whisper Base INT8)",
+                expectedMb = com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_BASE_INT8.expectedTotalMb,
+                isReady = { whisperModelManager.isModelReady(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_BASE_INT8) },
+                download = { cb -> whisperModelManager.downloadModel(com.edipro.videoeditor.model.WhisperModelVariant.WHISPER_BASE_INT8, cb) }
+            ),
+            AndroidBulkModelTask(
+                name = "Qualidade IA (Swin2SR 2×)",
+                expectedMb = com.edipro.videoeditor.model.SuperResModelVariant.SWIN2SR_X2.expectedSizeMb,
+                isReady = { superResModelManager.isModelReady(com.edipro.videoeditor.model.SuperResModelVariant.SWIN2SR_X2) },
+                download = { cb -> superResModelManager.downloadModel(com.edipro.videoeditor.model.SuperResModelVariant.SWIN2SR_X2, cb) }
+            )
+        )
+
+        val queue = when (tier) {
+            com.edipro.videoeditor.model.AiDownloadPackTier.LIGHT -> lightTasks
+            com.edipro.videoeditor.model.AiDownloadPackTier.HEAVY -> heavyTasks
+            com.edipro.videoeditor.model.AiDownloadPackTier.ALL -> lightTasks + heavyTasks
+        }
+        val totalExpectedMb = queue.sumOf { it.expectedMb.toDouble() }.toFloat().coerceAtLeast(1f)
+
+        bulkAiJob?.cancel()
+        bulkAiJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            _bulkAiDownloadState.update {
+                it.copy(
+                    isDownloading = true,
+                    activeTier = tier,
+                    completedCount = 0,
+                    totalCount = queue.size,
+                    currentModelName = "Preparando ${tier.title}...",
+                    currentModelProgress = 0f,
+                    overallProgress = 0f,
+                    downloadedMb = 0f,
+                    totalMb = totalExpectedMb,
+                    statusMessage = "Verificando modelos offline...",
+                    errorMessage = null
+                )
+            }
+
+            var completedMb = 0f
+            var completedItems = 0
+            val failures = mutableListOf<String>()
+
+            try {
+                for (task in queue) {
+                    if (!isActive) break
+                    if (task.isReady()) {
+                        completedItems++
+                        completedMb += task.expectedMb
+                        _bulkAiDownloadState.update {
+                            it.copy(
+                                completedCount = completedItems,
+                                currentModelName = "${task.name} (já baixado)",
+                                currentModelProgress = 1f,
+                                downloadedMb = completedMb,
+                                overallProgress = (completedMb / totalExpectedMb).coerceIn(0f, 1f),
+                                statusMessage = "$completedItems / ${queue.size} modelos prontos"
+                            )
+                        }
+                        continue
+                    }
+
+                    _bulkAiDownloadState.update {
+                        it.copy(
+                            currentModelName = task.name,
+                            currentModelProgress = 0f,
+                            statusMessage = "Baixando (${completedItems + 1}/${queue.size}): ${task.name}"
+                        )
+                    }
+
+                    val res = task.download { prog, dlMb, _ ->
+                        val soFarMb = completedMb + dlMb.coerceAtLeast(0f)
+                        _bulkAiDownloadState.update {
+                            it.copy(
+                                currentModelProgress = prog.coerceIn(0f, 1f),
+                                downloadedMb = soFarMb,
+                                overallProgress = (soFarMb / totalExpectedMb).coerceIn(0f, 0.99f)
+                            )
+                        }
+                    }
+
+                    if (res.isFailure) {
+                        failures += task.name
+                    } else {
+                        refreshAllAiModelStatuses()
+                    }
+                    completedItems++
+                    completedMb += task.expectedMb
+                    _bulkAiDownloadState.update {
+                        it.copy(
+                            completedCount = completedItems,
+                            downloadedMb = completedMb,
+                            overallProgress = (completedMb / totalExpectedMb).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+
+                refreshAllAiModelStatuses()
+                val errText = if (failures.isNotEmpty()) {
+                    "Falha ao baixar: ${failures.joinToString(", ")}"
+                } else null
+                _bulkAiDownloadState.update {
+                    it.copy(
+                        isDownloading = false,
+                        currentModelProgress = 1f,
+                        overallProgress = if (failures.isEmpty()) 1f else it.overallProgress,
+                        currentModelName = "",
+                        statusMessage = if (failures.isEmpty()) {
+                            "Concluído! ${tier.title} prontas para uso offline."
+                        } else {
+                            "Concluído com ${failures.size} falha(s)."
+                        },
+                        errorMessage = errText
+                    )
+                }
+                showToast(
+                    if (failures.isEmpty()) "${tier.title} baixadas com sucesso!"
+                    else "Download finalizado com ${failures.size} falha(s)."
+                )
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                refreshAllAiModelStatuses()
+                _bulkAiDownloadState.update {
+                    it.copy(
+                        isDownloading = false,
+                        currentModelName = "",
+                        statusMessage = "Download cancelado.",
+                        errorMessage = null
+                    )
+                }
+            } catch (e: Exception) {
+                refreshAllAiModelStatuses()
+                _bulkAiDownloadState.update {
+                    it.copy(
+                        isDownloading = false,
+                        currentModelName = "",
+                        statusMessage = "Erro ao baixar IAs.",
+                        errorMessage = e.message ?: "Erro desconhecido"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelBulkAiDownload() {
+        bulkAiJob?.cancel()
+        bulkAiJob = null
+        _bulkAiDownloadState.update {
+            it.copy(
+                isDownloading = false,
+                currentModelName = "",
+                statusMessage = "Download cancelado."
+            )
+        }
+        refreshAllAiModelStatuses()
+    }
+
     override fun onCleared() {
         super.onCleared()
         playbackJob?.cancel()
@@ -5300,6 +5645,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         enhanceJob?.cancel()
         reframeJob?.cancel()
         rifeJob?.cancel()
+        bulkAiJob?.cancel()
         playbackController.release()
     }
 }

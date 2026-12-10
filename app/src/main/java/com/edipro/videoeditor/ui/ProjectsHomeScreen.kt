@@ -1,5 +1,6 @@
 package com.edipro.videoeditor.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -42,6 +44,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -63,6 +66,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.edipro.videoeditor.BuildConfig
+import com.edipro.videoeditor.model.AiDownloadPackTier
+import com.edipro.videoeditor.model.BulkAiDownloadState
 import com.edipro.videoeditor.model.SavedProjectSummary
 import com.edipro.videoeditor.ui.components.formatTimecode
 import com.edipro.videoeditor.ui.theme.EdiColors
@@ -76,6 +81,9 @@ import java.util.Locale
 fun ProjectsHomeScreen(
     projects: List<SavedProjectSummary>,
     updateState: AndroidUpdateUiState = AndroidUpdateUiState(),
+    bulkAiState: BulkAiDownloadState = BulkAiDownloadState(),
+    onStartBulkAiDownload: (AiDownloadPackTier) -> Unit = {},
+    onCancelBulkAiDownload: () -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
     onInstallUpdate: () -> Unit = {},
     onDismissUpdate: () -> Unit = {},
@@ -90,6 +98,7 @@ fun ProjectsHomeScreen(
     var projectPendingRename by remember { mutableStateOf<SavedProjectSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
     var projectPendingDelete by remember { mutableStateOf<SavedProjectSummary?>(null) }
+    var showBulkAiDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -332,7 +341,64 @@ fun ProjectsHomeScreen(
             )
         }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(8.dp))
+
+        // 2C. Full-width action: Baixar IAs Offline (Leves / Pesadas / Todas)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(EdiColors.BgPanel)
+                .border(0.9.dp, EdiColors.AccentPurple.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                .clickable { showBulkAiDialog = true }
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = "Baixar IAs Offline",
+                    tint = EdiColors.AccentPurple,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (bulkAiState.isDownloading) {
+                        "Baixando IAs (${bulkAiState.completedCount}/${bulkAiState.totalCount})..."
+                    } else {
+                        "Baixar IAs Offline (${bulkAiState.readyAllCount}/${bulkAiState.totalAllCount})"
+                    },
+                    color = EdiColors.AccentPurple,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (bulkAiState.isDownloading) {
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { bulkAiState.overallProgress.coerceIn(0f, 1f) },
+                    color = EdiColors.AccentPurple,
+                    trackColor = EdiColors.BgCard,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = bulkAiState.currentModelName.ifBlank { bulkAiState.statusMessage },
+                    color = EdiColors.TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
 
         // 3. Saved Projects Header
         Row(
@@ -486,6 +552,138 @@ fun ProjectsHomeScreen(
             dismissButton = {
                 TextButton(onClick = { projectPendingDelete = null }) {
                     Text("Cancelar", color = EdiColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showBulkAiDialog) {
+        AlertDialog(
+            onDismissRequest = { showBulkAiDialog = false },
+            containerColor = EdiColors.BgPanel,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = EdiColors.AccentPurple)
+                    Text("Baixar IAs Offline", color = EdiColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Prontas: Leves ${bulkAiState.readyLightCount}/${bulkAiState.totalLightCount} • Pesadas ${bulkAiState.readyHeavyCount}/${bulkAiState.totalHeavyCount} • Total ${bulkAiState.readyAllCount}/${bulkAiState.totalAllCount}",
+                        color = EdiColors.AccentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    if (bulkAiState.isDownloading) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(EdiColors.BgCard)
+                                .border(0.8.dp, EdiColors.AccentPurple.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = bulkAiState.activeTier?.title ?: "Baixando IAs...",
+                                color = EdiColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = bulkAiState.currentModelName.ifBlank { bulkAiState.statusMessage },
+                                color = EdiColors.TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            LinearProgressIndicator(
+                                progress = { bulkAiState.overallProgress.coerceIn(0f, 1f) },
+                                color = EdiColors.AccentPurple,
+                                trackColor = EdiColors.BgCanvas,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${bulkAiState.completedCount}/${bulkAiState.totalCount} modelos",
+                                    color = EdiColors.TextSecondary,
+                                    fontSize = 10.sp
+                                )
+                                Text(
+                                    text = String.format(Locale("pt", "BR"), "%.1f / %.1f MB", bulkAiState.downloadedMb, bulkAiState.totalMb),
+                                    color = EdiColors.AccentCyan,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    } else {
+                        if (bulkAiState.statusMessage.isNotBlank()) {
+                            Text(
+                                text = bulkAiState.errorMessage ?: bulkAiState.statusMessage,
+                                color = if (bulkAiState.errorMessage != null) EdiColors.AccentRed else EdiColors.AccentTeal,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        AiDownloadPackTier.entries.forEach { tier ->
+                            val isAll = tier == AiDownloadPackTier.ALL
+                            val isLight = tier == AiDownloadPackTier.LIGHT
+                            val accent = when {
+                                isAll -> EdiColors.AccentCyan
+                                isLight -> EdiColors.AccentTeal
+                                else -> EdiColors.AccentPurple
+                            }
+                            val readyText = when (tier) {
+                                AiDownloadPackTier.LIGHT -> "${bulkAiState.readyLightCount}/${bulkAiState.totalLightCount} prontas"
+                                AiDownloadPackTier.HEAVY -> "${bulkAiState.readyHeavyCount}/${bulkAiState.totalHeavyCount} prontas"
+                                AiDownloadPackTier.ALL -> "${bulkAiState.readyAllCount}/${bulkAiState.totalAllCount} prontas"
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(EdiColors.BgCard)
+                                    .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                                    .clickable { onStartBulkAiDownload(tier) }
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(tier.title, color = accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Text(readyText, color = EdiColors.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Text(tier.subtitle, color = EdiColors.TextSecondary, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (bulkAiState.isDownloading) {
+                    OutlinedButton(
+                        onClick = onCancelBulkAiDownload,
+                        border = BorderStroke(1.dp, EdiColors.AccentRed),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = EdiColors.AccentRed)
+                    ) {
+                        Text("Cancelar Download", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    TextButton(onClick = { showBulkAiDialog = false }) {
+                        Text("Fechar", color = EdiColors.TextPrimary, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         )

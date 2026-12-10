@@ -197,6 +197,9 @@ class DesktopEditorController(
     private val _updateState = MutableStateFlow(com.edipro.desktop.update.DesktopUpdateUiState())
     val updateState: StateFlow<com.edipro.desktop.update.DesktopUpdateUiState> = _updateState.asStateFlow()
 
+    private val _bulkAiDownloadState = MutableStateFlow(BulkAiDownloadState())
+    val bulkAiDownloadState: StateFlow<BulkAiDownloadState> = _bulkAiDownloadState.asStateFlow()
+
     val isVaapiAvailable: Boolean get() = DesktopMediaEngine.isIntelVaapiFunctional
     val isFfmpegAvailable: Boolean get() = DesktopMediaEngine.isFfmpegAvailable
 
@@ -208,6 +211,7 @@ class DesktopEditorController(
     private var exportJob: Job? = null
     private var bannerJob: Job? = null
     private var updateJob: Job? = null
+    private var bulkAiJob: Job? = null
 
     init {
         refreshSavedProjects()
@@ -410,6 +414,37 @@ class DesktopEditorController(
         }
         _reframeState.update {
             it.copy(modelStatus = models.statusOfSingle(models.yuNetFile(), FaceDetectorModelVariant.YUNET_2023MAR.minValidBytes))
+        }
+
+        val readyLight = listOf(
+            models.isScNetReady(ScNetModelVariant.SCNET_MOBILE_2_75S),
+            models.isBgRemovalReady(BgRemovalModelVariant.RMBG_1_4),
+            models.isRifeReady(RifeModelVariant.RIFE_V417_LITE),
+            models.isRelightDepthReady(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8),
+            models.isWhisperReady(WhisperModelVariant.WHISPER_TINY_INT8),
+            models.isSuperResReady(SuperResModelVariant.REALESRGAN_X4_V3),
+            models.isSileroVadReady(),
+            models.isYuNetReady()
+        ).count { it }
+
+        val readyHeavy = listOf(
+            models.isMossFormerReady(),
+            models.isScNetReady(ScNetModelVariant.SCNET),
+            models.isScNetReady(ScNetModelVariant.SCNET_LARGE),
+            models.isBgRemovalReady(BgRemovalModelVariant.BIREFNET_LITE),
+            models.isRifeReady(RifeModelVariant.RIFE_V426_FULL),
+            models.isRelightDepthReady(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16),
+            models.isWhisperReady(WhisperModelVariant.WHISPER_BASE_INT8),
+            models.isSuperResReady(SuperResModelVariant.SWIN2SR_X2)
+        ).count { it }
+
+        _bulkAiDownloadState.update {
+            it.copy(
+                readyLightCount = readyLight,
+                totalLightCount = 8,
+                readyHeavyCount = readyHeavy,
+                totalHeavyCount = 8
+            )
         }
     }
 
@@ -2999,5 +3034,263 @@ class DesktopEditorController(
 
     fun dismissExportDialog() {
         _exportState.value = ExportUiState()
+    }
+
+    // -------------------------------------------------------------------------
+    // Bulk AI Model Downloader (Tela Inicial: Leves / Pesadas / Todas)
+    // -------------------------------------------------------------------------
+
+    private data class DesktopBulkModelTask(
+        val name: String,
+        val expectedMb: Float,
+        val isReady: () -> Boolean,
+        val download: suspend ((Float, Float, Float) -> Unit) -> Result<*>
+    )
+
+    fun startBulkAiDownload(tier: AiDownloadPackTier) {
+        if (_bulkAiDownloadState.value.isDownloading) return
+
+        val lightTasks = listOf(
+            DesktopBulkModelTask(
+                name = "Separar 4 Faixas (SCNet Celular 2.75s)",
+                expectedMb = ScNetModelVariant.SCNET_MOBILE_2_75S.expectedSizeMb,
+                isReady = { models.isScNetReady(ScNetModelVariant.SCNET_MOBILE_2_75S) },
+                download = { cb -> models.downloadScNet(ScNetModelVariant.SCNET_MOBILE_2_75S, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Fundo IA (BRIA RMBG-1.4)",
+                expectedMb = BgRemovalModelVariant.RMBG_1_4.expectedSizeMb,
+                isReady = { models.isBgRemovalReady(BgRemovalModelVariant.RMBG_1_4) },
+                download = { cb -> models.downloadBgRemoval(BgRemovalModelVariant.RMBG_1_4, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "FPS IA / Câmera Lenta (RIFE 4.17 Lite)",
+                expectedMb = RifeModelVariant.RIFE_V417_LITE.expectedSizeMb,
+                isReady = { models.isRifeReady(RifeModelVariant.RIFE_V417_LITE) },
+                download = { cb -> models.downloadRife(RifeModelVariant.RIFE_V417_LITE, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Luz 3D (Depth Anything V2 INT8)",
+                expectedMb = RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8.expectedSizeMb,
+                isReady = { models.isRelightDepthReady(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8) },
+                download = { cb -> models.downloadRelightDepth(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Legendas IA (Whisper Tiny INT8)",
+                expectedMb = WhisperModelVariant.WHISPER_TINY_INT8.expectedTotalMb,
+                isReady = { models.isWhisperReady(WhisperModelVariant.WHISPER_TINY_INT8) },
+                download = { cb -> models.downloadWhisper(WhisperModelVariant.WHISPER_TINY_INT8, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Qualidade IA (RealESRGAN 4×)",
+                expectedMb = SuperResModelVariant.REALESRGAN_X4_V3.expectedSizeMb,
+                isReady = { models.isSuperResReady(SuperResModelVariant.REALESRGAN_X4_V3) },
+                download = { cb -> models.downloadSuperRes(SuperResModelVariant.REALESRGAN_X4_V3, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Corte IA (Silero VAD v5)",
+                expectedMb = SileroVadModelVariant.SILERO_VAD_V5.expectedSizeMb,
+                isReady = { models.isSileroVadReady() },
+                download = { cb -> models.downloadSileroVad(SileroVadModelVariant.SILERO_VAD_V5, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Enquadrar IA (YuNet Face)",
+                expectedMb = FaceDetectorModelVariant.YUNET_2023MAR.expectedSizeMb,
+                isReady = { models.isYuNetReady() },
+                download = { cb -> models.downloadYuNet(FaceDetectorModelVariant.YUNET_2023MAR, cb) }
+            )
+        )
+
+        val heavyTasks = listOf(
+            DesktopBulkModelTask(
+                name = "Voz IA (MossFormer2-SE-48K)",
+                expectedMb = DesktopModelManager.MOSSFORMER_EXPECTED_MB,
+                isReady = { models.isMossFormerReady() },
+                download = { cb -> models.downloadMossFormer(cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Separar 4 Faixas (SCNet 11s)",
+                expectedMb = ScNetModelVariant.SCNET.expectedSizeMb,
+                isReady = { models.isScNetReady(ScNetModelVariant.SCNET) },
+                download = { cb -> models.downloadScNet(ScNetModelVariant.SCNET, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Separar 4 Faixas (SCNet-Large)",
+                expectedMb = ScNetModelVariant.SCNET_LARGE.expectedSizeMb,
+                isReady = { models.isScNetReady(ScNetModelVariant.SCNET_LARGE) },
+                download = { cb -> models.downloadScNet(ScNetModelVariant.SCNET_LARGE, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Fundo IA (BiRefNet-Lite)",
+                expectedMb = BgRemovalModelVariant.BIREFNET_LITE.expectedSizeMb,
+                isReady = { models.isBgRemovalReady(BgRemovalModelVariant.BIREFNET_LITE) },
+                download = { cb -> models.downloadBgRemoval(BgRemovalModelVariant.BIREFNET_LITE, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "FPS IA / Câmera Lenta (RIFE 4.26 Full)",
+                expectedMb = RifeModelVariant.RIFE_V426_FULL.expectedSizeMb,
+                isReady = { models.isRifeReady(RifeModelVariant.RIFE_V426_FULL) },
+                download = { cb -> models.downloadRife(RifeModelVariant.RIFE_V426_FULL, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Luz 3D (Depth Anything V2 FP16)",
+                expectedMb = RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16.expectedSizeMb,
+                isReady = { models.isRelightDepthReady(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16) },
+                download = { cb -> models.downloadRelightDepth(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_FP16, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Legendas IA (Whisper Base INT8)",
+                expectedMb = WhisperModelVariant.WHISPER_BASE_INT8.expectedTotalMb,
+                isReady = { models.isWhisperReady(WhisperModelVariant.WHISPER_BASE_INT8) },
+                download = { cb -> models.downloadWhisper(WhisperModelVariant.WHISPER_BASE_INT8, cb) }
+            ),
+            DesktopBulkModelTask(
+                name = "Qualidade IA (Swin2SR 2×)",
+                expectedMb = SuperResModelVariant.SWIN2SR_X2.expectedSizeMb,
+                isReady = { models.isSuperResReady(SuperResModelVariant.SWIN2SR_X2) },
+                download = { cb -> models.downloadSuperRes(SuperResModelVariant.SWIN2SR_X2, cb) }
+            )
+        )
+
+        val queue = when (tier) {
+            AiDownloadPackTier.LIGHT -> lightTasks
+            AiDownloadPackTier.HEAVY -> heavyTasks
+            AiDownloadPackTier.ALL -> lightTasks + heavyTasks
+        }
+        val totalExpectedMb = queue.sumOf { it.expectedMb.toDouble() }.toFloat().coerceAtLeast(1f)
+
+        bulkAiJob?.cancel()
+        bulkAiJob = scope.launch(Dispatchers.IO) {
+            _bulkAiDownloadState.update {
+                it.copy(
+                    isDownloading = true,
+                    activeTier = tier,
+                    completedCount = 0,
+                    totalCount = queue.size,
+                    currentModelName = "Preparando ${tier.title}...",
+                    currentModelProgress = 0f,
+                    overallProgress = 0f,
+                    downloadedMb = 0f,
+                    totalMb = totalExpectedMb,
+                    statusMessage = "Verificando modelos offline...",
+                    errorMessage = null
+                )
+            }
+
+            var completedMb = 0f
+            var completedItems = 0
+            val failures = mutableListOf<String>()
+
+            try {
+                for (task in queue) {
+                    if (!isActive) break
+                    if (task.isReady()) {
+                        completedItems++
+                        completedMb += task.expectedMb
+                        _bulkAiDownloadState.update {
+                            it.copy(
+                                completedCount = completedItems,
+                                currentModelName = "${task.name} (já baixado)",
+                                currentModelProgress = 1f,
+                                downloadedMb = completedMb,
+                                overallProgress = (completedMb / totalExpectedMb).coerceIn(0f, 1f),
+                                statusMessage = "$completedItems / ${queue.size} modelos prontos"
+                            )
+                        }
+                        continue
+                    }
+
+                    _bulkAiDownloadState.update {
+                        it.copy(
+                            currentModelName = task.name,
+                            currentModelProgress = 0f,
+                            statusMessage = "Baixando (${completedItems + 1}/${queue.size}): ${task.name}"
+                        )
+                    }
+
+                    val res = task.download { prog, dlMb, _ ->
+                        val soFarMb = completedMb + dlMb.coerceAtLeast(0f)
+                        _bulkAiDownloadState.update {
+                            it.copy(
+                                currentModelProgress = prog.coerceIn(0f, 1f),
+                                downloadedMb = soFarMb,
+                                overallProgress = (soFarMb / totalExpectedMb).coerceIn(0f, 0.99f)
+                            )
+                        }
+                    }
+
+                    if (res.isFailure) {
+                        failures += task.name
+                    } else {
+                        refreshAllModelStatuses()
+                    }
+                    completedItems++
+                    completedMb += task.expectedMb
+                    _bulkAiDownloadState.update {
+                        it.copy(
+                            completedCount = completedItems,
+                            downloadedMb = completedMb,
+                            overallProgress = (completedMb / totalExpectedMb).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+
+                refreshAllModelStatuses()
+                val errText = if (failures.isNotEmpty()) {
+                    "Falha ao baixar: ${failures.joinToString(", ")}"
+                } else null
+                _bulkAiDownloadState.update {
+                    it.copy(
+                        isDownloading = false,
+                        currentModelProgress = 1f,
+                        overallProgress = if (failures.isEmpty()) 1f else it.overallProgress,
+                        currentModelName = "",
+                        statusMessage = if (failures.isEmpty()) {
+                            "Concluído! ${tier.title} prontas para uso offline."
+                        } else {
+                            "Concluído com ${failures.size} falha(s)."
+                        },
+                        errorMessage = errText
+                    )
+                }
+                notifyUser(
+                    if (failures.isEmpty()) "${tier.title} baixadas com sucesso!"
+                    else "Download finalizado com ${failures.size} falha(s)."
+                )
+            } catch (_: CancellationException) {
+                refreshAllModelStatuses()
+                _bulkAiDownloadState.update {
+                    it.copy(
+                        isDownloading = false,
+                        currentModelName = "",
+                        statusMessage = "Download cancelado.",
+                        errorMessage = null
+                    )
+                }
+            } catch (e: Exception) {
+                refreshAllModelStatuses()
+                _bulkAiDownloadState.update {
+                    it.copy(
+                        isDownloading = false,
+                        currentModelName = "",
+                        statusMessage = "Erro ao baixar IAs.",
+                        errorMessage = e.message ?: "Erro desconhecido"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelBulkAiDownload() {
+        bulkAiJob?.cancel()
+        bulkAiJob = null
+        _bulkAiDownloadState.update {
+            it.copy(
+                isDownloading = false,
+                currentModelName = "",
+                statusMessage = "Download cancelado."
+            )
+        }
+        refreshAllModelStatuses()
     }
 }

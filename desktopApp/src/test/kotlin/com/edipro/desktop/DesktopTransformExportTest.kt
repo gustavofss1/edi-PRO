@@ -157,4 +157,39 @@ class DesktopTransformExportTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun bulkAiDownloadStateTracksLightHeavyAndAllCounts() {
+        val dir = createTempDirectory("edipro-bulk-ai-test").toFile()
+        try {
+            val models = com.edipro.desktop.ai.DesktopModelManager(modelsRoot = File(dir, "models"))
+            val controller = DesktopEditorController(
+                repository = DesktopProjectRepository(projectsDir = File(dir, "projects")),
+                models = models
+            )
+            val initial = controller.bulkAiDownloadState.value
+            assertEquals(0, initial.readyLightCount)
+            assertEquals(8, initial.totalLightCount)
+            assertEquals(0, initial.readyHeavyCount)
+            assertEquals(8, initial.totalHeavyCount)
+            assertEquals(0, initial.readyAllCount)
+            assertEquals(16, initial.totalAllCount)
+            assertEquals(3, AiDownloadPackTier.entries.size)
+
+            // Simulate a downloaded light model (YuNet >= 150 KB) and a heavy model (MossFormer >= 50 MB)
+            models.yuNetFile().writeBytes(ByteArray(200_000))
+            models.mossFormerFile().apply {
+                parentFile?.mkdirs()
+                java.io.RandomAccessFile(this, "rw").use { raf -> raf.setLength(52L * 1024L * 1024L) }
+            }
+            controller.refreshAllModelStatuses()
+
+            val updated = controller.bulkAiDownloadState.value
+            assertEquals(1, updated.readyLightCount)
+            assertEquals(1, updated.readyHeavyCount)
+            assertEquals(2, updated.readyAllCount)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

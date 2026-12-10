@@ -425,7 +425,9 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
 private fun toolIconAndTint(tab: DesktopToolTab): Pair<ImageVector, Color> = when (tab) {
     DesktopToolTab.MEDIA -> Icons.Default.PermMedia to ZorinColors.AccentCyan
     DesktopToolTab.EDIT -> Icons.Default.ContentCut to ZorinColors.AccentCyan
+    DesktopToolTab.TRANSITION -> Icons.Default.CompareArrows to ZorinColors.AccentCyan
     DesktopToolTab.TEXT -> Icons.Default.Title to ZorinColors.AccentAmber
+    DesktopToolTab.ANIMATION -> Icons.Default.Animation to ZorinColors.AccentPink
     DesktopToolTab.VOLUME -> Icons.Default.VolumeUp to ZorinColors.AccentEmerald
     DesktopToolTab.SPEED -> Icons.Default.Speed to ZorinColors.AccentTeal
     DesktopToolTab.FPS_BOOST -> Icons.Default.SlowMotionVideo to ZorinColors.AccentCyan

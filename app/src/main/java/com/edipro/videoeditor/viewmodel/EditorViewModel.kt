@@ -1251,6 +1251,84 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // Phase 1: Media Transitions & Overlay Animations (In / Out / Loop)
+    // -------------------------------------------------------------------------
+
+    fun selectTransitionCut(clipIndex: Int) {
+        val state = _projectState.value
+        if (clipIndex !in 0 until state.mainClips.lastIndex) return
+        val fromClip = state.mainClips[clipIndex]
+        val startMs = state.mainClipStartMs(fromClip.id)
+        val cutMs = startMs + state.effectiveDurationMs(fromClip, startMs)
+        pausePlayback()
+        _projectState.update {
+            it.copy(
+                selection = SelectionTarget.MainClipTarget(fromClip.id),
+                activeTool = ActiveToolTab.TRANSITION,
+                playheadMs = cutMs
+            )
+        }
+    }
+
+    fun setMainClipTransition(
+        clipId: String,
+        transition: com.edipro.videoeditor.model.ClipTransition?
+    ) {
+        val sanitized = transition?.takeIf { it.isActive() }?.let {
+            it.copy(
+                durationMs = it.durationMs.coerceIn(
+                    com.edipro.videoeditor.model.ClipTransition.MIN_DURATION_MS,
+                    com.edipro.videoeditor.model.ClipTransition.MAX_DURATION_MS
+                )
+            )
+        }
+        commitMutation { state ->
+            state.copy(
+                mainClips = state.mainClips.map { clip ->
+                    if (clip.id == clipId) clip.copy(transitionOut = sanitized) else clip
+                }
+            )
+        }
+    }
+
+    fun applyTransitionToAllCuts(transition: com.edipro.videoeditor.model.ClipTransition) {
+        val sanitized = transition.takeIf { it.isActive() }?.let {
+            it.copy(
+                durationMs = it.durationMs.coerceIn(
+                    com.edipro.videoeditor.model.ClipTransition.MIN_DURATION_MS,
+                    com.edipro.videoeditor.model.ClipTransition.MAX_DURATION_MS
+                )
+            )
+        }
+        commitMutation { state ->
+            val lastIdx = state.mainClips.lastIndex
+            state.copy(
+                mainClips = state.mainClips.mapIndexed { idx, clip ->
+                    if (idx < lastIdx) clip.copy(transitionOut = sanitized) else clip.copy(transitionOut = null)
+                }
+            )
+        }
+        showToast(if (sanitized != null) "Transição aplicada em todos os cortes!" else "Transições removidas.")
+    }
+
+    fun setSelectedOverlayAnimation(animation: com.edipro.videoeditor.model.OverlayAnimationConfig) {
+        val sel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        commitMutation { state ->
+            state.copy(
+                overlayTracks = state.overlayTracks.map { tr ->
+                    if (tr.id == sel.trackId) {
+                        tr.copy(
+                            items = tr.items.map { item ->
+                                if (item.id == sel.itemId) item.copy(animation = animation) else item
+                            }
+                        )
+                    } else tr
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 3-Level Keyframe Volume Automation (Geral / Faixa / Objeto)
     // -------------------------------------------------------------------------
 

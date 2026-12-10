@@ -254,10 +254,14 @@ fun DesktopTimeline(
                                     }
                             ) {
                                 var cursorMs = 0L
-                                for (clip in state.mainClips) {
+                                val cutBoundaries = mutableListOf<Pair<Int, Long>>()
+                                state.mainClips.forEachIndexed { idx, clip ->
                                     val startMs = cursorMs
                                     val effDur = state.effectiveDurationMs(clip, startMs)
                                     cursorMs += effDur
+                                    if (idx < state.mainClips.lastIndex) {
+                                        cutBoundaries += idx to cursorMs
+                                    }
                                     val isSel = (state.selection as? SelectionTarget.MainClipTarget)?.clipId == clip.id
                                     val clipW = msToDp(effDur).coerceAtLeast(28.dp)
 
@@ -294,6 +298,28 @@ fun DesktopTimeline(
                                                 clip.reframe?.takeIf { it.isMeaningful() }?.let { MiniBadge("Face", ZorinColors.AccentCyan) }
                                             }
                                         }
+                                    }
+                                }
+
+                                // Transition buttons centered on every cut boundary between adjacent main clips
+                                cutBoundaries.forEach { (clipIdx, cutMs) ->
+                                    val trActive = state.mainClips[clipIdx].transitionOut?.isActive() == true
+                                    Box(
+                                        modifier = Modifier
+                                            .offset(x = msToDp(cutMs) - 11.dp, y = 15.dp)
+                                            .size(22.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (trActive) ZorinColors.AccentCyan else ZorinColors.BgCard)
+                                            .border(1.2.dp, if (trActive) Color.White else ZorinColors.TextMuted, RoundedCornerShape(6.dp))
+                                            .clickable { controller.selectTransitionCut(clipIdx) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CompareArrows,
+                                            contentDescription = "Transição",
+                                            tint = if (trActive) Color.Black else ZorinColors.TextSecondary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
                                     }
                                 }
                             }
@@ -436,8 +462,12 @@ fun DesktopTimeline(
                                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
+                                            val prefix = buildString {
+                                                if (item.animation.isActive()) append("✦ ")
+                                                if (item.type == OverlayType.TEXT) append("T ")
+                                            }
                                             Text(
-                                                text = if (item.type == OverlayType.TEXT) "T ${item.displayName}" else item.displayName,
+                                                text = "$prefix${item.displayName}",
                                                 color = Color.White,
                                                 fontSize = 10.sp,
                                                 fontWeight = FontWeight.Medium,

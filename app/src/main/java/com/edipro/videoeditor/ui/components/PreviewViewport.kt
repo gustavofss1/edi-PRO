@@ -78,7 +78,10 @@ import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DEngine
 import com.edipro.videoeditor.fonts.FontCatalog
 import com.edipro.videoeditor.model.ActiveToolTab
+import com.edipro.videoeditor.model.ClipTransitionType
+import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MediaKind
+import com.edipro.videoeditor.model.MotionMath
 import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
@@ -91,8 +94,11 @@ import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.ui.theme.EdiColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.PI
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private val previewFrameCache = object : LruCache<String, ImageBitmap>(20) {}
 private val relightSourceBitmapCache = object : LruCache<String, Bitmap>(10) {}
@@ -505,6 +511,11 @@ fun PreviewViewport(
             } else null
 
             var mainUsedExoPlayer = false
+            val activeTrans = state.activeTransitionAt(state.playheadMs)
+            val transP = activeTrans?.progress ?: 0f
+            val transEase = MotionMath.easeInOutCubic(transP)
+            val transOnOutgoing = activeTrans != null && state.playheadMs < activeTrans.toClipStartMs
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -514,6 +525,55 @@ fun PreviewViewport(
                             scaleY = reframeTransform.first
                             translationX = reframeTransform.second
                             translationY = reframeTransform.third
+                        }
+                        if (activeTrans != null) {
+                            when (activeTrans.transition.type) {
+                                ClipTransitionType.FADE_BLACK, ClipTransitionType.FADE_WHITE -> {
+                                    alpha = if (transP < 0.5f) (1f - transP * 2f) else ((transP - 0.5f) * 2f)
+                                }
+                                ClipTransitionType.DISSOLVE -> {
+                                    alpha = if (transOnOutgoing) (1f - transEase * 0.65f) else (0.35f + transEase * 0.65f)
+                                }
+                                ClipTransitionType.SLIDE_LEFT, ClipTransitionType.PUSH_LEFT -> {
+                                    if (!transOnOutgoing) translationX += (1f - transEase) * canvasWidthPx
+                                    else if (activeTrans.transition.type == ClipTransitionType.PUSH_LEFT) translationX -= transEase * canvasWidthPx
+                                }
+                                ClipTransitionType.SLIDE_RIGHT -> {
+                                    if (!transOnOutgoing) translationX -= (1f - transEase) * canvasWidthPx
+                                }
+                                ClipTransitionType.SLIDE_UP -> {
+                                    if (!transOnOutgoing) translationY += (1f - transEase) * canvasHeightPx
+                                }
+                                ClipTransitionType.SLIDE_DOWN -> {
+                                    if (!transOnOutgoing) translationY -= (1f - transEase) * canvasHeightPx
+                                }
+                                ClipTransitionType.ZOOM_IN -> {
+                                    val sc = if (transP < 0.5f) 1f + (transP * 2f) * 0.5f else 0.72f + 0.28f * MotionMath.easeOutCubic((transP - 0.5f) * 2f)
+                                    scaleX *= sc
+                                    scaleY *= sc
+                                }
+                                ClipTransitionType.ZOOM_OUT -> {
+                                    val sc = if (transP < 0.5f) (1f - (transP * 2f) * 0.3f).coerceAtLeast(0.25f) else 1.4f - 0.4f * MotionMath.easeOutCubic((transP - 0.5f) * 2f)
+                                    scaleX *= sc
+                                    scaleY *= sc
+                                }
+                                ClipTransitionType.SPIN -> {
+                                    if (transP < 0.5f) {
+                                        val t = MotionMath.easeInOutCubic(transP * 2f)
+                                        rotationZ = t * 90f
+                                        scaleX *= (1f + t * 0.35f)
+                                        scaleY *= (1f + t * 0.35f)
+                                        alpha = (1f - t).coerceIn(0f, 1f)
+                                    } else {
+                                        val t = MotionMath.easeOutCubic((transP - 0.5f) * 2f)
+                                        rotationZ = -90f * (1f - t)
+                                        scaleX *= (0.75f + t * 0.25f)
+                                        scaleY *= (0.75f + t * 0.25f)
+                                        alpha = t.coerceIn(0f, 1f)
+                                    }
+                                }
+                                else -> Unit
+                            }
                         }
                     }
             ) {
@@ -716,6 +776,67 @@ fun PreviewViewport(
             }
             }
 
+            // 1B. Transition Visual Effect Overlay (White/Black fade backdrop, Flash, Glitch RGB bands, Wipe curtains)
+            if (activeTrans != null) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val tType = activeTrans.transition.type
+                    val p = transP
+                    val e = transEase
+                    when (tType) {
+                        ClipTransitionType.FADE_WHITE -> {
+                            val whiteAlpha = (1f - kotlin.math.abs(p - 0.5f) * 2f).coerceIn(0f, 1f)
+                            drawRect(color = Color.White.copy(alpha = whiteAlpha * 0.92f))
+                        }
+                        ClipTransitionType.FLASH -> {
+                            val flashAlpha = sin(p * PI).toFloat().coerceIn(0f, 1f)
+                            drawRect(color = Color.White.copy(alpha = flashAlpha * 0.92f))
+                        }
+                        ClipTransitionType.GLITCH_RGB -> {
+                            val amp = sin(p * PI).toFloat().coerceIn(0f, 1f)
+                            if (amp > 0.05f) {
+                                val bandH = size.height / 5f
+                                for (s in 0 until 5) {
+                                    val c = if (s % 2 == 0) Color(0xFF00FFF0) else Color(0xFFFF0080)
+                                    drawRect(
+                                        color = c.copy(alpha = amp * 0.28f),
+                                        topLeft = Offset(0f, s * bandH),
+                                        size = androidx.compose.ui.geometry.Size(size.width, bandH * 0.45f)
+                                    )
+                                }
+                            }
+                        }
+                        ClipTransitionType.WIPE_LEFT -> {
+                            if (transOnOutgoing) {
+                                val revealW = size.width * e
+                                drawRect(
+                                    color = Color(0xFF0A0F18).copy(alpha = 0.72f),
+                                    topLeft = Offset(0f, 0f),
+                                    size = androidx.compose.ui.geometry.Size(revealW, size.height)
+                                )
+                            } else {
+                                val remainingX = size.width * e
+                                drawRect(
+                                    color = Color(0xFF0A0F18).copy(alpha = 0.72f),
+                                    topLeft = Offset(remainingX, 0f),
+                                    size = androidx.compose.ui.geometry.Size(size.width - remainingX, size.height)
+                                )
+                            }
+                        }
+                        ClipTransitionType.WIPE_CIRCLE -> {
+                            val maxR = hypot(size.width * 0.5f, size.height * 0.5f)
+                            val radius = (maxR * e).coerceAtLeast(1f)
+                            drawCircle(
+                                color = EdiColors.AccentCyan.copy(alpha = 0.55f),
+                                radius = radius,
+                                center = Offset(size.width * 0.5f, size.height * 0.5f),
+                                style = Stroke(width = 4f)
+                            )
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
             // Live Color Studio vignette (and live ExoPlayer color mood preview)
             if (activeMainEnhance != null && activeMainEnhance.hasColorAdjustments()) {
                 EnhanceLiveOverlay(
@@ -730,6 +851,7 @@ fun PreviewViewport(
                 val isSelected = (state.selection as? SelectionTarget.OverlayItemTarget)
                     ?.let { it.trackId == track.id && it.itemId == item.id } == true
                 val itemLocalMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
+                val itemEffDurMs = state.effectiveDurationMs(item)
                 val itemSrcOff = if (item.type == OverlayType.VIDEO) {
                     state.mapOutputToSourceOffsetMs(
                         clipSpeed = item.speedAutomation,
@@ -763,6 +885,7 @@ fun PreviewViewport(
                     track = track,
                     item = item,
                     itemLocalMs = itemLocalMs,
+                    itemEffectiveDurationMs = itemEffDurMs,
                     itemCutoutLookupMs = itemCutoutLookupMs,
                     itemRelightLookupMs = itemRelightLookupMs,
                     itemEnhanceLookupMs = itemEnhanceLookupMs,
@@ -874,6 +997,7 @@ private fun OverlayCanvasItem(
     track: OverlayTrack,
     item: OverlayItem,
     itemLocalMs: Long,
+    itemEffectiveDurationMs: Long,
     itemCutoutLookupMs: Long,
     itemRelightLookupMs: Long,
     itemEnhanceLookupMs: Long,
@@ -884,8 +1008,11 @@ private fun OverlayCanvasItem(
     onSelect: () -> Unit,
     onTransform: (dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit
 ) {
-    val transX = item.offsetX * (canvasWidthPx * 0.5f)
-    val transY = item.offsetY * (canvasHeightPx * 0.5f)
+    val anim = MotionMath.evaluateOverlayAnimation(item.animation, itemLocalMs, itemEffectiveDurationMs)
+    val transX = (item.offsetX + anim.offsetXDelta) * (canvasWidthPx * 0.5f)
+    val transY = (item.offsetY + anim.offsetYDelta) * (canvasHeightPx * 0.5f)
+    val effScale = (item.scale * anim.scaleMul).coerceIn(0.02f, 6f)
+    val effAlpha = (item.opacity * anim.alphaMul).coerceIn(0f, 1f)
 
     Box(
         modifier = Modifier
@@ -894,11 +1021,11 @@ private fun OverlayCanvasItem(
             .graphicsLayer(
                 translationX = transX,
                 translationY = transY,
-                scaleX = item.scale,
-                scaleY = item.scale,
-                rotationZ = item.rotationDeg
+                scaleX = effScale,
+                scaleY = effScale,
+                rotationZ = item.rotationDeg + anim.rotationDeltaDeg
             )
-            .alpha(item.opacity)
+            .alpha(effAlpha)
             .pointerInput(track.id, item.id) {
                 detectTransformGestures { _, pan, zoom, rotation ->
                     onSelect()
@@ -925,7 +1052,11 @@ private fun OverlayCanvasItem(
 
         when (item.type) {
             OverlayType.TEXT -> {
-                StyledOverlayText(style = item.textStyle ?: TextStyleConfig())
+                val rawStyle = item.textStyle ?: TextStyleConfig()
+                val effStyle = rawStyle.copy(
+                    text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio)
+                )
+                StyledOverlayText(style = effStyle)
             }
             OverlayType.IMAGE -> {
                 val chosenPath = cutoutPath ?: upscalePath

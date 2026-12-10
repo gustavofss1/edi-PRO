@@ -50,7 +50,9 @@ enum class DesktopSpeedScope {
 enum class DesktopToolTab(val label: String) {
     MEDIA("Mídia"),
     EDIT("Recortar"),
+    TRANSITION("Transição"),
     TEXT("Texto"),
+    ANIMATION("Animação"),
     VOLUME("Volume"),
     SPEED("Velocidade"),
     FPS_BOOST("FPS IA"),
@@ -1323,6 +1325,60 @@ class DesktopEditorController(
                         val updated = transform(item.textStyle ?: TextStyleConfig())
                         item.copy(displayName = updated.text.take(26).ifBlank { "Texto" }, textStyle = updated)
                     } else item
+                }) else tr
+            })
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Media Transitions & Overlay Animations (In / Out / Loop)
+    // -------------------------------------------------------------------------
+
+    fun selectTransitionCut(clipIndex: Int) {
+        val st = _projectState.value
+        if (clipIndex !in 0 until st.mainClips.lastIndex) return
+        val fromClip = st.mainClips[clipIndex]
+        val cutMs = st.mainClipStartMs(fromClip.id) + st.effectiveDurationMs(fromClip, st.mainClipStartMs(fromClip.id))
+        stopPlayback()
+        _projectState.update {
+            it.copy(
+                selection = SelectionTarget.MainClipTarget(fromClip.id),
+                playheadMs = cutMs
+            )
+        }
+        _activeTool.value = DesktopToolTab.TRANSITION
+    }
+
+    fun setMainClipTransition(clipId: String, transition: ClipTransition?) {
+        val sanitized = transition?.takeIf { it.isActive() }?.let {
+            it.copy(durationMs = it.durationMs.coerceIn(ClipTransition.MIN_DURATION_MS, ClipTransition.MAX_DURATION_MS))
+        }
+        commitMutation { st ->
+            st.copy(mainClips = st.mainClips.map { clip ->
+                if (clip.id == clipId) clip.copy(transitionOut = sanitized) else clip
+            })
+        }
+    }
+
+    fun applyTransitionToAllCuts(transition: ClipTransition) {
+        val sanitized = transition.takeIf { it.isActive() }?.let {
+            it.copy(durationMs = it.durationMs.coerceIn(ClipTransition.MIN_DURATION_MS, ClipTransition.MAX_DURATION_MS))
+        }
+        commitMutation { st ->
+            val lastIdx = st.mainClips.lastIndex
+            st.copy(mainClips = st.mainClips.mapIndexed { idx, clip ->
+                if (idx < lastIdx) clip.copy(transitionOut = sanitized) else clip.copy(transitionOut = null)
+            })
+        }
+        notifyUser(if (sanitized != null) "Transição aplicada em todos os cortes!" else "Transições removidas de todos os cortes.")
+    }
+
+    fun setSelectedOverlayAnimation(animation: OverlayAnimationConfig) {
+        val sel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        commitMutation { st ->
+            st.copy(overlayTracks = st.overlayTracks.map { tr ->
+                if (tr.id == sel.trackId) tr.copy(items = tr.items.map { item ->
+                    if (item.id == sel.itemId) item.copy(animation = animation) else item
                 }) else tr
             })
         }

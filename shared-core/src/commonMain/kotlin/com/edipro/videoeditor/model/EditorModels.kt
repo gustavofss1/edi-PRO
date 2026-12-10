@@ -392,6 +392,7 @@ data class MainClip(
     val relight: RelightData? = null,
     val enhance: VideoEnhanceData? = null,
     val reframe: AutoReframeData? = null,
+    val transitionOut: ClipTransition? = null,
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
@@ -463,7 +464,8 @@ data class OverlayItem(
     val stems: StemSeparationData? = null,
     val cutout: BackgroundCutoutData? = null,
     val relight: RelightData? = null,
-    val enhance: VideoEnhanceData? = null
+    val enhance: VideoEnhanceData? = null,
+    val animation: OverlayAnimationConfig = OverlayAnimationConfig()
 ) {
     val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
@@ -509,11 +511,13 @@ sealed interface TrackReference {
 enum class ActiveToolTab(val label: String) {
     NONE(""),
     TRIM("Recortar"),
+    TRANSITION("Transição"),
     SMART_CUT("Corte IA"),
     SPEED("Velocidade"),
     FPS_BOOST("FPS IA"),
     AUDIO("Áudio"),
     TEXT("Texto"),
+    ANIMATION("Animação"),
     CAPTIONS("Legendas"),
     LAYER("Camada"),
     BG_REMOVE("Fundo IA"),
@@ -787,6 +791,45 @@ data class ProjectState(
                 return clip to cursor
             }
             cursor = end
+        }
+        return null
+    }
+
+    /**
+     * Evaluates whether [timeMs] falls inside an active transition between adjacent Main Track clips.
+     * Transition is centered on the cut boundary between clip[i] and clip[i + 1].
+     */
+    fun activeTransitionAt(timeMs: Long): ActiveTransitionWindow? {
+        if (mainClips.size < 2) return null
+        var cursor = 0L
+        for (i in 0 until mainClips.lastIndex) {
+            val fromClip = mainClips[i]
+            val fromDur = effectiveDurationMs(fromClip, cursor)
+            val cutMs = cursor + fromDur
+            val toClip = mainClips[i + 1]
+            val toDur = effectiveDurationMs(toClip, cutMs)
+            val tr = fromClip.transitionOut
+            if (tr != null && tr.isActive()) {
+                val maxHalf = (minOf(fromDur, toDur) - 10L).coerceAtLeast(10L)
+                val half = (tr.durationMs / 2L).coerceAtMost(maxHalf).coerceAtLeast(10L)
+                val winStart = (cutMs - half).coerceAtLeast(0L)
+                val winEnd = cutMs + half
+                if (timeMs in winStart until winEnd && winEnd > winStart) {
+                    val progress = ((timeMs - winStart).toFloat() / (winEnd - winStart).toFloat()).coerceIn(0f, 1f)
+                    return ActiveTransitionWindow(
+                        fromClip = fromClip,
+                        fromClipIndex = i,
+                        fromClipStartMs = cursor,
+                        fromClipDurationMs = fromDur,
+                        toClip = toClip,
+                        toClipStartMs = cutMs,
+                        toClipDurationMs = toDur,
+                        transition = tr,
+                        progress = progress
+                    )
+                }
+            }
+            cursor = cutMs
         }
         return null
     }

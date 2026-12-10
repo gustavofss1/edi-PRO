@@ -127,7 +127,8 @@ object ClipSplitHelper {
             stems = clip.stems?.sliceForClip(0L, splitOffsetOut),
             rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
             relight = clip.relight?.sliceForClip(0L, splitOffsetOut),
-            reframe = clip.reframe?.sliceForClip(0L, splitOffsetOut)
+            reframe = clip.reframe?.sliceForClip(0L, splitOffsetOut),
+            transitionOut = null
         )
 
         val secondPart = clip.copy(
@@ -139,7 +140,8 @@ object ClipSplitHelper {
             stems = clip.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
             rifeFrames = clip.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
             relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
-            reframe = clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration)
+            reframe = clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration),
+            transitionOut = clip.transitionOut
         )
 
         val mutable = state.mainClips.toMutableList()
@@ -261,7 +263,8 @@ object ClipSplitHelper {
             volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = item.stems?.sliceForClip(0L, splitOffsetOut),
             rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
-            relight = item.relight?.sliceForClip(0L, splitOffsetOut)
+            relight = item.relight?.sliceForClip(0L, splitOffsetOut),
+            animation = item.animation.copy(outType = OverlayInOutAnimType.NONE)
         )
         val secondPart = item.copy(
             id = newEdiId(),
@@ -272,7 +275,8 @@ object ClipSplitHelper {
             volumeAutomation = item.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = item.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
             rifeFrames = item.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
-            relight = item.relight?.sliceForClip(splitOffsetOut, secondOutDuration)
+            relight = item.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
+            animation = item.animation.copy(inType = OverlayInOutAnimType.NONE)
         )
 
         val updatedTracks = state.overlayTracks.map { t ->

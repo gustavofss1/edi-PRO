@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MusicNote
@@ -75,7 +76,7 @@ import kotlin.math.roundToInt
 
 /**
  * CapCut-style multi-track timeline:
- *  - Top row: Main Video/Photo Track with thumbnails + white "+" button
+ *  - Top row: Main Video/Photo Track with thumbnails + cut transition buttons + white "+" button
  *  - Audio row: Audio clips with waveform + "+ Adicionar áudio" button
  *  - Dynamic Layer rows ("Camada 1", "Camada 2", ...): each layer created by "Nova Camada"
  *    shows its own row with a dedicated "+" button to add Video, Photo, or Text on that line!
@@ -92,6 +93,7 @@ fun MultiTrackTimeline(
     onAddToLayerClick: (trackId: String) -> Unit,
     onToggleLayerVisibility: (trackId: String) -> Unit,
     onShiftItemStart: (SelectionTarget, Long) -> Unit,
+    onTransitionCutClick: (clipIndex: Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -278,7 +280,8 @@ fun MultiTrackTimeline(
                         }
                     } else {
                         var cursorMs = 0L
-                        state.mainClips.forEach { clip ->
+                        val cutBoundaries = mutableListOf<Pair<Int, Long>>()
+                        state.mainClips.forEachIndexed { idx, clip ->
                             val clipStartMs = cursorMs
                             val effDurMs = state.effectiveDurationMs(clip, clipStartMs)
                             val offsetDp = halfViewportDp + dpPerSec * (clipStartMs / 1000f)
@@ -292,6 +295,36 @@ fun MultiTrackTimeline(
                                 modifier = Modifier.offset(x = offsetDp)
                             )
                             cursorMs += effDurMs
+                            if (idx < state.mainClips.lastIndex) {
+                                cutBoundaries += idx to cursorMs
+                            }
+                        }
+
+                        // CapCut-style square transition buttons on every cut between adjacent clips
+                        cutBoundaries.forEach { (clipIdx, cutMs) ->
+                            val trActive = state.mainClips[clipIdx].transitionOut?.isActive() == true
+                            val cutX = halfViewportDp + dpPerSec * (cutMs / 1000f) - 12.dp
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = cutX)
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (trActive) EdiColors.AccentCyan else EdiColors.BgPanel)
+                                    .border(
+                                        width = if (trActive) 1.5.dp else 1.dp,
+                                        color = if (trActive) Color.White else EdiColors.TextSecondary,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { onTransitionCutClick(clipIdx) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CompareArrows,
+                                    contentDescription = "Transição",
+                                    tint = if (trActive) Color.Black else Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
 
                         // Prominent white "+" button right after the last main clip (just like CapCut!)
@@ -954,7 +987,7 @@ private fun LayerTrackRow(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = item.displayName,
+                        text = if (item.animation.isActive()) "✦ ${item.displayName}" else item.displayName,
                         color = Color.White,
                         fontSize = 10.sp,
                         maxLines = 1,

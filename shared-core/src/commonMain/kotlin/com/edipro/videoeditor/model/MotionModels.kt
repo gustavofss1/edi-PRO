@@ -1,0 +1,311 @@
+package com.edipro.videoeditor.model
+
+import kotlin.math.PI
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+enum class TransitionCategory(val label: String) {
+    BASICAS("Básicas"),
+    MOVIMENTO("Movimento"),
+    ESTILIZADAS("Estilizadas")
+}
+
+enum class ClipTransitionType(
+    val label: String,
+    val category: TransitionCategory
+) {
+    NONE("Nenhuma", TransitionCategory.BASICAS),
+    DISSOLVE("Dissolver", TransitionCategory.BASICAS),
+    FADE_BLACK("Fade Preto", TransitionCategory.BASICAS),
+    FADE_WHITE("Fade Branco", TransitionCategory.BASICAS),
+    SLIDE_LEFT("Deslizar ←", TransitionCategory.MOVIMENTO),
+    SLIDE_RIGHT("Deslizar →", TransitionCategory.MOVIMENTO),
+    SLIDE_UP("Deslizar ↑", TransitionCategory.MOVIMENTO),
+    SLIDE_DOWN("Deslizar ↓", TransitionCategory.MOVIMENTO),
+    PUSH_LEFT("Empurrar ←", TransitionCategory.MOVIMENTO),
+    ZOOM_IN("Zoom In", TransitionCategory.MOVIMENTO),
+    ZOOM_OUT("Zoom Out", TransitionCategory.MOVIMENTO),
+    SPIN("Giro", TransitionCategory.MOVIMENTO),
+    FLASH("Flash", TransitionCategory.ESTILIZADAS),
+    GLITCH_RGB("Glitch RGB", TransitionCategory.ESTILIZADAS),
+    WIPE_LEFT("Cortina →", TransitionCategory.ESTILIZADAS),
+    WIPE_CIRCLE("Íris Circular", TransitionCategory.ESTILIZADAS)
+}
+
+data class ClipTransition(
+    val type: ClipTransitionType = ClipTransitionType.NONE,
+    val durationMs: Long = 600L
+) {
+    fun isActive(): Boolean = type != ClipTransitionType.NONE && durationMs >= 100L
+
+    companion object {
+        const val MIN_DURATION_MS = 200L
+        const val MAX_DURATION_MS = 2000L
+    }
+}
+
+data class ActiveTransitionWindow(
+    val fromClip: MainClip,
+    val fromClipIndex: Int,
+    val fromClipStartMs: Long,
+    val fromClipDurationMs: Long,
+    val toClip: MainClip,
+    val toClipStartMs: Long,
+    val toClipDurationMs: Long,
+    val transition: ClipTransition,
+    val progress: Float
+)
+
+enum class OverlayInOutAnimType(
+    val label: String,
+    val textOnly: Boolean = false
+) {
+    NONE("Nenhuma"),
+    FADE("Fade"),
+    POP_BOUNCE("Pop / Quicar"),
+    ZOOM_IN("Zoom In"),
+    ZOOM_OUT("Zoom Out"),
+    SLIDE_LEFT("Deslizar ←"),
+    SLIDE_RIGHT("Deslizar →"),
+    SLIDE_UP("Deslizar ↑"),
+    SLIDE_DOWN("Deslizar ↓"),
+    SPIN("Girar"),
+    ELASTIC("Elástico"),
+    TYPEWRITER("Máq. Escrever", textOnly = true)
+}
+
+enum class OverlayLoopAnimType(val label: String) {
+    NONE("Nenhum"),
+    PULSE("Pulsar"),
+    FLOAT("Flutuar"),
+    SWING("Balançar"),
+    SHAKE("Tremor"),
+    SPIN_LOOP("Giro Contínuo"),
+    BLINK("Piscar")
+}
+
+data class OverlayAnimationConfig(
+    val inType: OverlayInOutAnimType = OverlayInOutAnimType.NONE,
+    val inDurationMs: Long = 500L,
+    val outType: OverlayInOutAnimType = OverlayInOutAnimType.NONE,
+    val outDurationMs: Long = 500L,
+    val loopType: OverlayLoopAnimType = OverlayLoopAnimType.NONE,
+    val loopSpeed: Float = 1.0f
+) {
+    fun isActive(): Boolean =
+        inType != OverlayInOutAnimType.NONE ||
+            outType != OverlayInOutAnimType.NONE ||
+            loopType != OverlayLoopAnimType.NONE
+
+    fun summaryBadge(): String = when {
+        inType != OverlayInOutAnimType.NONE && outType != OverlayInOutAnimType.NONE -> "In/Out"
+        loopType != OverlayLoopAnimType.NONE &&
+            inType == OverlayInOutAnimType.NONE &&
+            outType == OverlayInOutAnimType.NONE -> "Loop"
+        else -> "Anim"
+    }
+}
+
+data class EvaluatedOverlayAnim(
+    val offsetXDelta: Float = 0f,
+    val offsetYDelta: Float = 0f,
+    val scaleMul: Float = 1f,
+    val rotationDeltaDeg: Float = 0f,
+    val alphaMul: Float = 1f,
+    val textVisibleRatio: Float = 1f
+)
+
+/**
+ * Pure Kotlin Multiplatform math for overlay entrance/exit/loop animations and easing curves.
+ */
+object MotionMath {
+
+    fun easeOutCubic(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        val inv = 1f - x
+        return 1f - inv * inv * inv
+    }
+
+    fun easeInOutCubic(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        return if (x < 0.5f) {
+            4f * x * x * x
+        } else {
+            val inv = -2f * x + 2f
+            1f - (inv * inv * inv) / 2f
+        }
+    }
+
+    fun easeOutBack(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        val c1 = 1.70158f
+        val c3 = c1 + 1f
+        val u = x - 1f
+        return 1f + c3 * u * u * u + c1 * u * u
+    }
+
+    fun easeOutElastic(t: Float): Float {
+        val x = t.coerceIn(0f, 1f)
+        if (x == 0f || x == 1f) return x
+        val c4 = (2.0 * PI / 3.0).toFloat()
+        return (2.0.pow((-10f * x).toDouble()).toFloat() * sin((x * 10f - 0.75f) * c4)) + 1f
+    }
+
+    fun evaluateOverlayAnimation(
+        config: OverlayAnimationConfig,
+        localMs: Long,
+        totalDurationMs: Long
+    ): EvaluatedOverlayAnim {
+        if (!config.isActive()) return EvaluatedOverlayAnim()
+
+        val safeTotal = totalDurationMs.coerceAtLeast(40L)
+        val safeLocal = localMs.coerceIn(0L, safeTotal)
+
+        val rawIn = if (config.inType != OverlayInOutAnimType.NONE) config.inDurationMs.coerceAtLeast(100L) else 0L
+        val rawOut = if (config.outType != OverlayInOutAnimType.NONE) config.outDurationMs.coerceAtLeast(100L) else 0L
+        val sum = rawIn + rawOut
+        val effInDur: Long
+        val effOutDur: Long
+        if (sum > safeTotal && sum > 0L) {
+            val factor = safeTotal.toDouble() / sum.toDouble()
+            effInDur = if (rawIn > 0L) (rawIn * factor).roundToInt().toLong().coerceAtLeast(20L) else 0L
+            effOutDur = if (rawOut > 0L) (safeTotal - effInDur).coerceAtLeast(20L) else 0L
+        } else {
+            effInDur = rawIn
+            effOutDur = rawOut
+        }
+
+        var offX = 0f
+        var offY = 0f
+        var scaleMul = 1f
+        var rotDeg = 0f
+        var alphaMul = 1f
+        var visibleRatio = 1f
+
+        // 1. Entrance phase
+        if (effInDur > 0L && safeLocal < effInDur) {
+            val p = (safeLocal.toFloat() / effInDur.toFloat()).coerceIn(0f, 1f)
+            val ev = evaluateInOutPhase(config.inType, p, isOut = false)
+            offX += ev.offsetXDelta
+            offY += ev.offsetYDelta
+            scaleMul *= ev.scaleMul
+            rotDeg += ev.rotationDeltaDeg
+            alphaMul *= ev.alphaMul
+            visibleRatio = minOf(visibleRatio, ev.textVisibleRatio)
+        }
+
+        // 2. Exit phase
+        if (effOutDur > 0L && safeLocal > safeTotal - effOutDur) {
+            val remaining = (safeTotal - safeLocal).coerceAtLeast(0L)
+            val p = (1f - (remaining.toFloat() / effOutDur.toFloat())).coerceIn(0f, 1f)
+            val ev = evaluateInOutPhase(config.outType, p, isOut = true)
+            offX += ev.offsetXDelta
+            offY += ev.offsetYDelta
+            scaleMul *= ev.scaleMul
+            rotDeg += ev.rotationDeltaDeg
+            alphaMul *= ev.alphaMul
+            visibleRatio = minOf(visibleRatio, ev.textVisibleRatio)
+        }
+
+        // 3. Continuous Loop phase
+        if (config.loopType != OverlayLoopAnimType.NONE) {
+            val spd = config.loopSpeed.coerceIn(0.25f, 3.0f)
+            val phase = (safeLocal / 1000f) * spd * 2f * PI.toFloat()
+            when (config.loopType) {
+                OverlayLoopAnimType.NONE -> Unit
+                OverlayLoopAnimType.PULSE -> {
+                    scaleMul *= (1f + 0.08f * sin(phase))
+                }
+                OverlayLoopAnimType.FLOAT -> {
+                    offY += 0.035f * sin(phase)
+                }
+                OverlayLoopAnimType.SWING -> {
+                    rotDeg += 6.5f * sin(phase)
+                }
+                OverlayLoopAnimType.SHAKE -> {
+                    offX += 0.018f * sin(phase * 3.1f)
+                    offY += 0.012f * sin(phase * 4.3f + 0.7f)
+                    rotDeg += 2.2f * sin(phase * 2.7f)
+                }
+                OverlayLoopAnimType.SPIN_LOOP -> {
+                    rotDeg += ((safeLocal / 1000f) * spd * 360f) % 360f
+                }
+                OverlayLoopAnimType.BLINK -> {
+                    alphaMul *= (0.6f + 0.4f * sin(phase)).coerceIn(0.15f, 1f)
+                }
+            }
+        }
+
+        return EvaluatedOverlayAnim(
+            offsetXDelta = offX,
+            offsetYDelta = offY,
+            scaleMul = scaleMul.coerceIn(0.001f, 6f),
+            rotationDeltaDeg = rotDeg,
+            alphaMul = alphaMul.coerceIn(0f, 1f),
+            textVisibleRatio = visibleRatio.coerceIn(0f, 1f)
+        )
+    }
+
+    private fun evaluateInOutPhase(
+        type: OverlayInOutAnimType,
+        p: Float,
+        isOut: Boolean
+    ): EvaluatedOverlayAnim {
+        // For exit animations, run the curve backwards (1 -> 0) and mirror slide direction nicely
+        val t = if (isOut) (1f - p).coerceIn(0f, 1f) else p.coerceIn(0f, 1f)
+        val ec = easeOutCubic(t)
+        return when (type) {
+            OverlayInOutAnimType.NONE -> EvaluatedOverlayAnim()
+            OverlayInOutAnimType.FADE -> EvaluatedOverlayAnim(alphaMul = ec)
+            OverlayInOutAnimType.POP_BOUNCE -> EvaluatedOverlayAnim(
+                scaleMul = easeOutBack(t).coerceAtLeast(0.01f),
+                alphaMul = (t * 2.5f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.ZOOM_IN -> EvaluatedOverlayAnim(
+                scaleMul = (0.15f + 0.85f * ec).coerceAtLeast(0.01f),
+                alphaMul = ec
+            )
+            OverlayInOutAnimType.ZOOM_OUT -> EvaluatedOverlayAnim(
+                scaleMul = (2.1f - 1.1f * ec).coerceAtLeast(0.01f),
+                alphaMul = ec
+            )
+            OverlayInOutAnimType.SLIDE_LEFT -> EvaluatedOverlayAnim(
+                offsetXDelta = (1f - ec) * (if (isOut) -0.95f else 0.95f),
+                alphaMul = (t * 3f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.SLIDE_RIGHT -> EvaluatedOverlayAnim(
+                offsetXDelta = (1f - ec) * (if (isOut) 0.95f else -0.95f),
+                alphaMul = (t * 3f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.SLIDE_UP -> EvaluatedOverlayAnim(
+                offsetYDelta = (1f - ec) * (if (isOut) -0.85f else 0.85f),
+                alphaMul = (t * 3f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.SLIDE_DOWN -> EvaluatedOverlayAnim(
+                offsetYDelta = (1f - ec) * (if (isOut) 0.85f else -0.85f),
+                alphaMul = (t * 3f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.SPIN -> EvaluatedOverlayAnim(
+                scaleMul = (0.2f + 0.8f * ec).coerceAtLeast(0.01f),
+                rotationDeltaDeg = (1f - ec) * (if (isOut) 360f else -360f),
+                alphaMul = ec
+            )
+            OverlayInOutAnimType.ELASTIC -> EvaluatedOverlayAnim(
+                scaleMul = easeOutElastic(t).coerceAtLeast(0.01f),
+                alphaMul = (t * 3f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.TYPEWRITER -> EvaluatedOverlayAnim(
+                textVisibleRatio = t.coerceIn(0f, 1f),
+                alphaMul = if (t <= 0.01f) 0f else 1f
+            )
+        }
+    }
+
+    fun applyTypewriterText(text: String, visibleRatio: Float): String {
+        if (visibleRatio >= 0.999f) return text
+        if (visibleRatio <= 0.001f || text.isEmpty()) return " "
+        val count = (text.length * visibleRatio).roundToInt().coerceIn(1, text.length)
+        return text.take(count)
+    }
+}

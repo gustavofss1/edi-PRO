@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CenterFocusStrong
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Diamond
@@ -498,11 +500,13 @@ fun BottomEditorToolbar(
 ) {
     val tools = listOf(
         Triple(ActiveToolTab.TRIM, "Recortar", Icons.Default.ContentCut),
+        Triple(ActiveToolTab.TRANSITION, "Transição", Icons.Default.CompareArrows),
         Triple(ActiveToolTab.SMART_CUT, "Corte IA", Icons.Default.GraphicEq),
         Triple(ActiveToolTab.SPEED, "Velocidade", Icons.Default.Speed),
         Triple(ActiveToolTab.FPS_BOOST, "FPS IA", Icons.Default.SlowMotionVideo),
         Triple(ActiveToolTab.AUDIO, "Áudio", Icons.Default.MusicNote),
         Triple(ActiveToolTab.TEXT, "Texto", Icons.Default.Title),
+        Triple(ActiveToolTab.ANIMATION, "Animação", Icons.Default.Animation),
         Triple(ActiveToolTab.CAPTIONS, "Legendas", Icons.Default.ClosedCaption),
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
         Triple(ActiveToolTab.BG_REMOVE, "Fundo IA", Icons.Default.AutoFixHigh),
@@ -536,6 +540,8 @@ fun BottomEditorToolbar(
                 val isSelected = activeTool == tab
                 val tint = when {
                     isSelected -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.TRANSITION -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.ANIMATION -> EdiColors.AccentPurple
                     tab == ActiveToolTab.SMART_CUT -> EdiColors.AccentAmber
                     tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
                     tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan

@@ -74,6 +74,7 @@ import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
+import com.edipro.videoeditor.ui.components.AnimationToolPanel
 import com.edipro.videoeditor.ui.components.AutoCaptionToolPanel
 import com.edipro.videoeditor.ui.components.AutoReframeToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
@@ -90,6 +91,7 @@ import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
 import com.edipro.videoeditor.ui.components.SmartCutToolPanel
 import com.edipro.videoeditor.ui.components.SpeedToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
+import com.edipro.videoeditor.ui.components.TransitionToolPanel
 import com.edipro.videoeditor.ui.components.TrimToolPanel
 import com.edipro.videoeditor.ui.components.VoiceFxToolPanel
 import com.edipro.videoeditor.ui.components.VolumeKeyframePanel
@@ -273,6 +275,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     viewModel.selectTarget(target)
                     viewModel.shiftSelectedStartTime(newStart)
                 },
+                onTransitionCutClick = viewModel::selectTransitionCut,
                 modifier = Modifier.weight(if (state.activeTool != ActiveToolTab.NONE) 0.34f else 0.50f)
             )
 
@@ -284,6 +287,14 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onFreeze = viewModel::freezeFrameAtPlayhead,
                     onDuplicate = viewModel::duplicateSelected,
                     onDelete = viewModel::deleteSelected,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.TRANSITION -> TransitionToolPanel(
+                    state = state,
+                    onSelectCutIndex = viewModel::selectTransitionCut,
+                    onSetClipTransition = viewModel::setMainClipTransition,
+                    onApplyToAllCuts = viewModel::applyTransitionToAllCuts,
                     onClose = viewModel::closeActiveTool
                 )
 
@@ -349,6 +360,12 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     state = state,
                     onAddText = { viewModel.addTextOverlay() },
                     onUpdateTextStyle = viewModel::updateSelectedTextStyle,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.ANIMATION -> AnimationToolPanel(
+                    state = state,
+                    onSetOverlayAnimation = viewModel::setSelectedOverlayAnimation,
                     onClose = viewModel::closeActiveTool
                 )
 

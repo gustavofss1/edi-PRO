@@ -5,12 +5,17 @@ import com.edipro.videoeditor.model.AudioClip
 import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.BackgroundCutoutData
 import com.edipro.videoeditor.model.BgRemovalModelVariant
+import com.edipro.videoeditor.model.ClipTransition
+import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.ColorGradePreset
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MediaKind
+import com.edipro.videoeditor.model.OverlayAnimationConfig
+import com.edipro.videoeditor.model.OverlayInOutAnimType
 import com.edipro.videoeditor.model.OverlayItem
+import com.edipro.videoeditor.model.OverlayLoopAnimType
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
@@ -546,6 +551,7 @@ object ProjectSerializer {
         c.relight?.let { put("relight", encodeRelight(it)) }
         c.enhance?.let { put("enhance", encodeEnhance(it)) }
         c.reframe?.let { put("reframe", encodeReframe(it)) }
+        c.transitionOut?.takeIf { it.isActive() }?.let { put("transitionOut", encodeTransition(it)) }
         put("thumbnailPaths", buildJsonArray { c.thumbnailPaths.forEach { add(JsonPrimitive(it)) } })
     }
 
@@ -583,6 +589,7 @@ object ProjectSerializer {
             relight = obj.obj("relight")?.let(::decodeRelight),
             enhance = obj.obj("enhance")?.let(::decodeEnhance),
             reframe = obj.obj("reframe")?.let(::decodeReframe),
+            transitionOut = obj.obj("transitionOut")?.let(::decodeTransition),
             thumbnailPaths = thumbs
         )
     }
@@ -683,6 +690,9 @@ object ProjectSerializer {
         item.cutout?.let { put("cutout", encodeCutout(it)) }
         item.relight?.let { put("relight", encodeRelight(it)) }
         item.enhance?.let { put("enhance", encodeEnhance(it)) }
+        if (item.animation.isActive()) {
+            put("animation", encodeOverlayAnimation(item.animation))
+        }
     }
 
     private fun decodeOverlayItem(obj: JsonObject): OverlayItem {
@@ -721,9 +731,40 @@ object ProjectSerializer {
             stems = obj.obj("stems")?.let(::decodeStems),
             cutout = obj.obj("cutout")?.let(::decodeCutout),
             relight = obj.obj("relight")?.let(::decodeRelight),
-            enhance = obj.obj("enhance")?.let(::decodeEnhance)
+            enhance = obj.obj("enhance")?.let(::decodeEnhance),
+            animation = obj.obj("animation")?.let(::decodeOverlayAnimation) ?: OverlayAnimationConfig()
         )
     }
+
+    private fun encodeTransition(tr: ClipTransition): JsonObject = buildJsonObject {
+        put("type", tr.type.name)
+        put("durationMs", tr.durationMs)
+    }
+
+    private fun decodeTransition(obj: JsonObject): ClipTransition? {
+        val type = enumOrDefault(obj.str("type"), ClipTransitionType.NONE)
+        if (type == ClipTransitionType.NONE) return null
+        val dur = obj.long("durationMs", 600L).coerceIn(ClipTransition.MIN_DURATION_MS, ClipTransition.MAX_DURATION_MS)
+        return ClipTransition(type = type, durationMs = dur)
+    }
+
+    private fun encodeOverlayAnimation(anim: OverlayAnimationConfig): JsonObject = buildJsonObject {
+        put("inType", anim.inType.name)
+        put("inDurationMs", anim.inDurationMs)
+        put("outType", anim.outType.name)
+        put("outDurationMs", anim.outDurationMs)
+        put("loopType", anim.loopType.name)
+        put("loopSpeed", anim.loopSpeed.toDouble())
+    }
+
+    private fun decodeOverlayAnimation(obj: JsonObject): OverlayAnimationConfig = OverlayAnimationConfig(
+        inType = enumOrDefault(obj.str("inType"), OverlayInOutAnimType.NONE),
+        inDurationMs = obj.long("inDurationMs", 500L).coerceIn(100L, 4000L),
+        outType = enumOrDefault(obj.str("outType"), OverlayInOutAnimType.NONE),
+        outDurationMs = obj.long("outDurationMs", 500L).coerceIn(100L, 4000L),
+        loopType = enumOrDefault(obj.str("loopType"), OverlayLoopAnimType.NONE),
+        loopSpeed = obj.dbl("loopSpeed", 1.0).toFloat().coerceIn(0.25f, 3.0f)
+    )
 
     private fun kotlinx.serialization.json.JsonElement.asObjOrNull(): JsonObject? = this as? JsonObject
 

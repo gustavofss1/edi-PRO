@@ -67,7 +67,9 @@ fun DesktopInspectorPane(
             when (activeTool) {
                 DesktopToolTab.MEDIA -> MediaInspector(controller)
                 DesktopToolTab.EDIT -> EditInspector(controller)
+                DesktopToolTab.TRANSITION -> TransitionInspector(controller)
                 DesktopToolTab.TEXT -> TextInspector(controller)
+                DesktopToolTab.ANIMATION -> AnimationInspector(controller)
                 DesktopToolTab.VOLUME -> VolumeInspector(controller)
                 DesktopToolTab.SPEED -> SpeedInspector(controller)
                 DesktopToolTab.FPS_BOOST -> FpsBoostInspector(controller)
@@ -1029,3 +1031,282 @@ private fun ReframeInspector(controller: DesktopEditorController) {
         }
     }
 }
+
+@Composable
+private fun TransitionInspector(controller: DesktopEditorController) {
+    val state by controller.projectState.collectAsState()
+    var selectedCategory by remember { mutableStateOf(TransitionCategory.BASICAS) }
+
+    if (state.mainClips.size < 2) {
+        StudioSectionCard("Transições entre Mídias") {
+            Text(
+                "Adicione pelo menos 2 vídeos/fotos (ou divida um clipe com S) na Trilha Principal para aplicar transições entre os cortes.",
+                color = ZorinColors.TextSecondary,
+                fontSize = 11.sp
+            )
+        }
+        return
+    }
+
+    val selIdx = (state.selection as? SelectionTarget.MainClipTarget)
+        ?.let { target -> state.mainClips.indexOfFirst { it.id == target.clipId } }
+        ?.takeIf { it in 0 until state.mainClips.lastIndex }
+        ?: 0
+    val fromClip = state.mainClips[selIdx]
+    val toClip = state.mainClips[selIdx + 1]
+    val activeTrans = fromClip.transitionOut ?: ClipTransition()
+
+    StudioSectionCard("Corte Selecionado (${selIdx + 1}/${state.mainClips.lastIndex})") {
+        Text(
+            "${fromClip.displayName}  →  ${toClip.displayName}",
+            color = ZorinColors.AccentCyan,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+        )
+        if (state.mainClips.size > 2) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { if (selIdx > 0) controller.selectTransitionCut(selIdx - 1) },
+                    enabled = selIdx > 0,
+                    modifier = Modifier.weight(1f).height(30.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("◀ Corte Anterior", fontSize = 10.sp)
+                }
+                OutlinedButton(
+                    onClick = { if (selIdx + 1 < state.mainClips.lastIndex) controller.selectTransitionCut(selIdx + 1) },
+                    enabled = selIdx + 1 < state.mainClips.lastIndex,
+                    modifier = Modifier.weight(1f).height(30.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("Próximo Corte ▶", fontSize = 10.sp)
+                }
+            }
+        }
+    }
+
+    StudioSectionCard("Estilo da Transição") {
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+            TransitionCategory.entries.forEach { cat ->
+                StudioChip(cat.label, selectedCategory == cat, ZorinColors.AccentCyan, { selectedCategory = cat }, Modifier.weight(1f))
+            }
+        }
+
+        val presets = ClipTransitionType.entries.filter { it.category == selectedCategory && it != ClipTransitionType.NONE }
+        val rows = presets.chunked(2)
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            rows.forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                    pair.forEach { preset ->
+                        val isSel = activeTrans.type == preset
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (isSel) ZorinColors.AccentCyan.copy(alpha = 0.22f) else ZorinColors.BgElevated)
+                                .border(1.dp, if (isSel) ZorinColors.AccentCyan else ZorinColors.Border, RoundedCornerShape(7.dp))
+                                .clickable {
+                                    val dur = activeTrans.durationMs.coerceIn(ClipTransition.MIN_DURATION_MS, ClipTransition.MAX_DURATION_MS)
+                                    controller.setMainClipTransition(fromClip.id, ClipTransition(preset, dur))
+                                }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                preset.label,
+                                color = if (isSel) ZorinColors.AccentCyan else ZorinColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+
+        if (activeTrans.isActive()) {
+            val sec = activeTrans.durationMs / 1000f
+            StudioSliderRow(
+                label = "Duração",
+                valueText = String.format(Locale.US, "%.2fs", sec),
+                value = activeTrans.durationMs.toFloat(),
+                range = ClipTransition.MIN_DURATION_MS.toFloat()..ClipTransition.MAX_DURATION_MS.toFloat(),
+                onValueChange = { ms ->
+                    controller.setMainClipTransition(fromClip.id, activeTrans.copy(durationMs = ms.roundToInt().toLong()))
+                }
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { controller.applyTransitionToAllCuts(activeTrans) },
+                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                    modifier = Modifier.weight(1f).height(34.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text("Aplicar em Todos", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = { controller.setMainClipTransition(fromClip.id, null) },
+                    border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                    modifier = Modifier.weight(1f).height(34.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text("Remover", color = ZorinColors.AccentRed, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+private enum class AnimTab(val label: String) {
+    IN("Entrada"),
+    OUT("Saída"),
+    LOOP("Loop")
+}
+
+@Composable
+private fun AnimationInspector(controller: DesktopEditorController) {
+    val state by controller.projectState.collectAsState()
+    val found = state.selectedOverlayItem()
+    var activeTab by remember { mutableStateOf(AnimTab.IN) }
+
+    if (found == null) {
+        StudioSectionCard("Animação de Texto & Camada") {
+            Text(
+                "Selecione um Texto, Foto ou Vídeo em alguma Camada na linha do tempo para aplicar animações de Entrada, Saída e Loop.",
+                color = ZorinColors.TextSecondary,
+                fontSize = 11.sp
+            )
+        }
+        return
+    }
+
+    val (_, item) = found
+    val anim = item.animation
+
+    StudioSectionCard("Alvo: ${item.displayName}") {
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+            AnimTab.entries.forEach { tab ->
+                val accent = when (tab) {
+                    AnimTab.IN -> ZorinColors.AccentCyan
+                    AnimTab.OUT -> ZorinColors.AccentAmber
+                    AnimTab.LOOP -> ZorinColors.AccentPink
+                }
+                StudioChip(tab.label, activeTab == tab, accent, { activeTab = tab }, Modifier.weight(1f))
+            }
+        }
+
+        when (activeTab) {
+            AnimTab.IN, AnimTab.OUT -> {
+                val isOut = activeTab == AnimTab.OUT
+                val currentType = if (isOut) anim.outType else anim.inType
+                val currentDurMs = if (isOut) anim.outDurationMs else anim.inDurationMs
+                val accent = if (isOut) ZorinColors.AccentAmber else ZorinColors.AccentCyan
+                val presets = OverlayInOutAnimType.entries.filter {
+                    !it.textOnly || item.type == OverlayType.TEXT
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    presets.chunked(2).forEach { pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                            pair.forEach { preset ->
+                                val isSel = currentType == preset
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (isSel) accent.copy(alpha = 0.22f) else ZorinColors.BgElevated)
+                                        .border(1.dp, if (isSel) accent else ZorinColors.Border, RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            val updated = if (isOut) anim.copy(outType = preset) else anim.copy(inType = preset)
+                                            controller.setSelectedOverlayAnimation(updated)
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        preset.label,
+                                        color = if (isSel) accent else ZorinColors.TextPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+
+                if (currentType != OverlayInOutAnimType.NONE) {
+                    StudioSliderRow(
+                        label = if (isOut) "Duração da Saída" else "Duração da Entrada",
+                        valueText = String.format(Locale.US, "%.2fs", currentDurMs / 1000f),
+                        value = currentDurMs.toFloat(),
+                        range = 150f..2500f,
+                        onValueChange = { ms ->
+                            val v = ms.roundToInt().toLong()
+                            val updated = if (isOut) anim.copy(outDurationMs = v) else anim.copy(inDurationMs = v)
+                            controller.setSelectedOverlayAnimation(updated)
+                        }
+                    )
+                }
+            }
+
+            AnimTab.LOOP -> {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    OverlayLoopAnimType.entries.chunked(2).forEach { pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                            pair.forEach { preset ->
+                                val isSel = anim.loopType == preset
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (isSel) ZorinColors.AccentPink.copy(alpha = 0.22f) else ZorinColors.BgElevated)
+                                        .border(1.dp, if (isSel) ZorinColors.AccentPink else ZorinColors.Border, RoundedCornerShape(7.dp))
+                                        .clickable { controller.setSelectedOverlayAnimation(anim.copy(loopType = preset)) }
+                                        .padding(horizontal = 6.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        preset.label,
+                                        color = if (isSel) ZorinColors.AccentPink else ZorinColors.TextPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+
+                if (anim.loopType != OverlayLoopAnimType.NONE) {
+                    StudioSliderRow(
+                        label = "Velocidade do Loop",
+                        valueText = String.format(Locale.US, "%.1fx", anim.loopSpeed),
+                        value = anim.loopSpeed,
+                        range = 0.3f..2.5f,
+                        onValueChange = { spd ->
+                            controller.setSelectedOverlayAnimation(anim.copy(loopSpeed = spd))
+                        }
+                    )
+                }
+            }
+        }
+
+        if (anim.isActive()) {
+            OutlinedButton(
+                onClick = { controller.setSelectedOverlayAnimation(OverlayAnimationConfig()) },
+                border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                modifier = Modifier.fillMaxWidth().height(34.dp)
+            ) {
+                Text("Limpar Animações", color = ZorinColors.AccentRed, fontSize = 11.sp)
+            }
+        }
+    }
+}
+

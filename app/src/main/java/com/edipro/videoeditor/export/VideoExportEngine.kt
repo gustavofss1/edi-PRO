@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
@@ -38,7 +39,10 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.edipro.videoeditor.fonts.FontCatalog
+import com.edipro.videoeditor.model.ClipTransitionType
+import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MediaKind
+import com.edipro.videoeditor.model.MotionMath
 import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
@@ -50,7 +54,10 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import kotlin.coroutines.resume
+import kotlin.math.PI
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 data class ExportOutput(
     val filePath: String,
@@ -563,139 +570,387 @@ private class TimelineCompositeBitmapOverlay(
         val timeMs = presentationTimeUs / 1000L
         reusableBitmap.eraseColor(Color.TRANSPARENT)
 
-        // 1. If active Main Track clip has AI Background Cutout, RIFE interpolated frames, or AI 3D Relight
-        val activeMain = state.activeMainClipAt(timeMs)
-        if (activeMain != null) {
-            val clip = activeMain.first
-            val localMs = (timeMs - activeMain.second).coerceAtLeast(0L)
-            val mainCutout = clip.cutout
-            val mainRife = clip.rifeFrames
-            val mainRelight = clip.relight?.takeIf { it.enabled }
-            val mainEnhance = clip.enhance?.takeIf { !it.isIdentity() }
-            val mainReframe = clip.reframe?.takeIf { it.isMeaningful() }
-            val reframePose = mainReframe?.evaluateAt(localMs)
+        // 1. Check active cut Transition between adjacent Main Track clips first
+        val activeTrans = state.activeTransitionAt(timeMs)
+        if (activeTrans != null) {
+            val localA = (timeMs - activeTrans.fromClipStartMs)
+                .coerceIn(0L, (activeTrans.fromClipDurationMs - 1L).coerceAtLeast(0L))
+            val localB = (timeMs - activeTrans.toClipStartMs)
+                .coerceIn(0L, (activeTrans.toClipDurationMs - 1L).coerceAtLeast(0L))
+            val bmpA = renderMainClipFrameBitmap(activeTrans.fromClip, activeTrans.fromClipStartMs, localA)
+            val bmpB = renderMainClipFrameBitmap(activeTrans.toClip, activeTrans.toClipStartMs, localB)
+            drawAndroidTransition(
+                canvas = reusableCanvas,
+                frameA = bmpA,
+                frameB = bmpB,
+                type = activeTrans.transition.type,
+                progress = activeTrans.progress
+            )
+            bmpA.recycle()
+            bmpB.recycle()
+        } else {
+            // 1B. If active Main Track clip has AI Background Cutout, RIFE interpolated frames, or AI 3D Relight
+            val activeMain = state.activeMainClipAt(timeMs)
+            if (activeMain != null) {
+                val clip = activeMain.first
+                val localMs = (timeMs - activeMain.second).coerceAtLeast(0L)
+                val mainCutout = clip.cutout
+                val mainRife = clip.rifeFrames
+                val mainRelight = clip.relight?.takeIf { it.enabled }
+                val mainEnhance = clip.enhance?.takeIf { !it.isIdentity() }
+                val mainReframe = clip.reframe?.takeIf { it.isMeaningful() }
+                val reframePose = mainReframe?.evaluateAt(localMs)
 
-            val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
-                state.mapOutputToSourceOffsetMs(
-                    clipSpeed = clip.speedAutomation,
-                    rawSourceDurationMs = clip.rawTrimDurationMs,
-                    clipStartMs = activeMain.second,
-                    localOutputMs = localMs
-                )
-            } else 0L
-
-            val relightDepthPath = if (mainRelight != null) {
-                val relightLookupMs = if (clip.kind == MediaKind.VIDEO && mainRelight.isVideoSequence) {
-                    (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
+                    state.mapOutputToSourceOffsetMs(
+                        clipSpeed = clip.speedAutomation,
+                        rawSourceDurationMs = clip.rawTrimDurationMs,
+                        clipStartMs = activeMain.second,
+                        localOutputMs = localMs
+                    )
                 } else 0L
-                mainRelight.resolveDepthFramePath(relightLookupMs)
-            } else null
 
-            val upscaleFramePath = if (mainEnhance?.hasUpscaledMedia() == true) {
-                val upLookupMs = if (clip.kind == MediaKind.VIDEO && mainEnhance.isVideoSequence) {
-                    (clip.trimStartMs + srcOffsetMs - mainEnhance.sourceTrimStartMs).coerceAtLeast(0L)
-                } else 0L
-                mainEnhance.resolveUpscaledFramePath(upLookupMs)
-            } else null
+                val relightDepthPath = if (mainRelight != null) {
+                    val relightLookupMs = if (clip.kind == MediaKind.VIDEO && mainRelight.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else 0L
+                    mainRelight.resolveDepthFramePath(relightLookupMs)
+                } else null
 
-            fun applyOptionalEnhance(bmp: Bitmap, recycleInput: Boolean): Bitmap {
-                if (mainEnhance == null || !mainEnhance.hasColorAdjustments()) {
-                    return if (recycleInput) bmp else bmp.copy(Bitmap.Config.ARGB_8888, false)
-                }
-                val graded = com.edipro.videoeditor.ai.SuperResolutionEngine.renderEnhancedBitmap(bmp, mainEnhance)
-                if (recycleInput) bmp.recycle()
-                return graded
-            }
+                val upscaleFramePath = if (mainEnhance?.hasUpscaledMedia() == true) {
+                    val upLookupMs = if (clip.kind == MediaKind.VIDEO && mainEnhance.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - mainEnhance.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else 0L
+                    mainEnhance.resolveUpscaledFramePath(upLookupMs)
+                } else null
 
-            if (mainCutout != null) {
-                val cutoutLookupMs = if (clip.kind == MediaKind.VIDEO && mainCutout.isVideoSequence) {
-                    (clip.trimStartMs + srcOffsetMs - mainCutout.sourceTrimStartMs).coerceAtLeast(0L)
-                } else {
-                    localMs
-                }
-                drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs, mainRelight, relightDepthPath, localMs, mainEnhance, reframePose)
-            } else if (!upscaleFramePath.isNullOrBlank()) {
-                val srBmp = BitmapFactory.decodeFile(upscaleFramePath)
-                if (srBmp != null) {
-                    val litBmp = if (mainRelight != null) {
-                        val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
-                            sourceBitmap = srBmp,
-                            depthPngPath = relightDepthPath,
-                            config = mainRelight,
-                            localOutputTimeMs = localMs
-                        )
-                        srBmp.recycle()
-                        lit
-                    } else srBmp
-                    val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
-                    val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
-                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
-                    finalBmp.recycle()
-                }
-            } else if (mainRife != null) {
-                val rifePath = mainRife.resolveFramePath(localMs)
-                val rifeBmp = rifePath?.let { BitmapFactory.decodeFile(it) }
-                if (rifeBmp != null) {
-                    val litBmp = if (mainRelight != null) {
-                        val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
-                            sourceBitmap = rifeBmp,
-                            depthPngPath = relightDepthPath,
-                            config = mainRelight,
-                            localOutputTimeMs = localMs
-                        )
-                        rifeBmp.recycle()
-                        lit
-                    } else rifeBmp
-                    val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
-                    val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
-                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
-                    finalBmp.recycle()
-                }
-            } else if (mainRelight != null || mainEnhance?.hasColorAdjustments() == true || reframePose != null) {
-                val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                val srcBmp: Bitmap?
-                var shouldRecycleSrc = true
-                if (clip.kind == MediaKind.IMAGE) {
-                    srcBmp = loadImageBitmap(clip.uriString)
-                    shouldRecycleSrc = false
-                } else if (mainRelight != null && mainRelight.isVideoSequence && mainRelight.frameCount > 0) {
-                    val lookupMs = (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
-                    srcBmp = mainRelight.resolveSourceFramePath(lookupMs)?.let { BitmapFactory.decodeFile(it) }
-                } else {
-                    val safeMin = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
-                    val safeMax = maxOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(safeMin)
-                    val exactMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
-                    srcBmp = extractVideoOverlayFrame(clip.uriString, exactMs)
-                }
-                if (srcBmp != null) {
-                    val lit = if (mainRelight != null) {
-                        val res = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
-                            sourceBitmap = srcBmp,
-                            depthPngPath = relightDepthPath,
-                            config = mainRelight,
-                            localOutputTimeMs = localMs
-                        )
-                        if (shouldRecycleSrc) srcBmp.recycle()
-                        res
-                    } else {
-                        if (shouldRecycleSrc) srcBmp else srcBmp.copy(Bitmap.Config.ARGB_8888, false)
+                fun applyOptionalEnhance(bmp: Bitmap, recycleInput: Boolean): Bitmap {
+                    if (mainEnhance == null || !mainEnhance.hasColorAdjustments()) {
+                        return if (recycleInput) bmp else bmp.copy(Bitmap.Config.ARGB_8888, false)
                     }
-                    val finalBmp = applyOptionalEnhance(lit, recycleInput = true)
-                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
-                    finalBmp.recycle()
+                    val graded = com.edipro.videoeditor.ai.SuperResolutionEngine.renderEnhancedBitmap(bmp, mainEnhance)
+                    if (recycleInput) bmp.recycle()
+                    return graded
+                }
+
+                if (mainCutout != null) {
+                    val cutoutLookupMs = if (clip.kind == MediaKind.VIDEO && mainCutout.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - mainCutout.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else {
+                        localMs
+                    }
+                    drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs, mainRelight, relightDepthPath, localMs, mainEnhance, reframePose)
+                } else if (!upscaleFramePath.isNullOrBlank()) {
+                    val srBmp = BitmapFactory.decodeFile(upscaleFramePath)
+                    if (srBmp != null) {
+                        val litBmp = if (mainRelight != null) {
+                            val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
+                                sourceBitmap = srBmp,
+                                depthPngPath = relightDepthPath,
+                                config = mainRelight,
+                                localOutputTimeMs = localMs
+                            )
+                            srBmp.recycle()
+                            lit
+                        } else srBmp
+                        val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
+                        val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+                        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                        drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
+                        finalBmp.recycle()
+                    }
+                } else if (mainRife != null) {
+                    val rifePath = mainRife.resolveFramePath(localMs)
+                    val rifeBmp = rifePath?.let { BitmapFactory.decodeFile(it) }
+                    if (rifeBmp != null) {
+                        val litBmp = if (mainRelight != null) {
+                            val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
+                                sourceBitmap = rifeBmp,
+                                depthPngPath = relightDepthPath,
+                                config = mainRelight,
+                                localOutputTimeMs = localMs
+                            )
+                            rifeBmp.recycle()
+                            lit
+                        } else rifeBmp
+                        val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
+                        val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+                        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                        drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
+                        finalBmp.recycle()
+                    }
+                } else if (mainRelight != null || mainEnhance?.hasColorAdjustments() == true || reframePose != null) {
+                    val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    val srcBmp: Bitmap?
+                    var shouldRecycleSrc = true
+                    if (clip.kind == MediaKind.IMAGE) {
+                        srcBmp = loadImageBitmap(clip.uriString)
+                        shouldRecycleSrc = false
+                    } else if (mainRelight != null && mainRelight.isVideoSequence && mainRelight.frameCount > 0) {
+                        val lookupMs = (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                        srcBmp = mainRelight.resolveSourceFramePath(lookupMs)?.let { BitmapFactory.decodeFile(it) }
+                    } else {
+                        val safeMin = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+                        val safeMax = maxOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(safeMin)
+                        val exactMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
+                        srcBmp = extractVideoOverlayFrame(clip.uriString, exactMs)
+                    }
+                    if (srcBmp != null) {
+                        val lit = if (mainRelight != null) {
+                            val res = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
+                                sourceBitmap = srcBmp,
+                                depthPngPath = relightDepthPath,
+                                config = mainRelight,
+                                localOutputTimeMs = localMs
+                            )
+                            if (shouldRecycleSrc) srcBmp.recycle()
+                            res
+                        } else {
+                            if (shouldRecycleSrc) srcBmp else srcBmp.copy(Bitmap.Config.ARGB_8888, false)
+                        }
+                        val finalBmp = applyOptionalEnhance(lit, recycleInput = true)
+                        drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint, reframePose)
+                        finalBmp.recycle()
+                    }
                 }
             }
         }
 
-        // 2. Active Layer Track items (including transparent cutout, 3D relit, & AI enhanced overlays)
+        // 2. Active Layer Track items (including transparent cutout, 3D relit, AI enhanced & animated overlays)
         val activeOverlays = state.activeOverlaysAt(timeMs)
         for ((_, item) in activeOverlays) {
             drawOverlayItem(reusableCanvas, item, timeMs)
         }
         return reusableBitmap
+    }
+
+    private fun renderMainClipFrameBitmap(clip: MainClip, clipStartMs: Long, localMs: Long): Bitmap {
+        val out = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.BLACK)
+
+        val mainCutout = clip.cutout
+        val mainRife = clip.rifeFrames
+        val mainRelight = clip.relight?.takeIf { it.enabled }
+        val mainEnhance = clip.enhance?.takeIf { !it.isIdentity() }
+        val reframePose = clip.reframe?.takeIf { it.isMeaningful() }?.evaluateAt(localMs)
+
+        val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
+            state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs)
+        } else 0L
+
+        val relightDepthPath = if (mainRelight != null) {
+            val lookup = if (clip.kind == MediaKind.VIDEO && mainRelight.isVideoSequence) {
+                (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+            } else 0L
+            mainRelight.resolveDepthFramePath(lookup)
+        } else null
+
+        val upscalePath = if (mainEnhance?.hasUpscaledMedia() == true) {
+            val lookup = if (clip.kind == MediaKind.VIDEO && mainEnhance.isVideoSequence) {
+                (clip.trimStartMs + srcOffsetMs - mainEnhance.sourceTrimStartMs).coerceAtLeast(0L)
+            } else 0L
+            mainEnhance.resolveUpscaledFramePath(lookup)
+        } else null
+
+        if (mainCutout != null) {
+            val cLookup = if (clip.kind == MediaKind.VIDEO && mainCutout.isVideoSequence) {
+                (clip.trimStartMs + srcOffsetMs - mainCutout.sourceTrimStartMs).coerceAtLeast(0L)
+            } else localMs
+            drawMainClipCutout(c, mainCutout, cLookup, mainRelight, relightDepthPath, localMs, mainEnhance, reframePose)
+            return out
+        }
+
+        val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        var ownSrc = true
+        val rawSrc: Bitmap? = when {
+            !upscalePath.isNullOrBlank() -> BitmapFactory.decodeFile(upscalePath)
+            mainRife != null -> mainRife.resolveFramePath(localMs)?.let { BitmapFactory.decodeFile(it) }
+            clip.kind == MediaKind.IMAGE -> {
+                ownSrc = false
+                loadImageBitmap(clip.uriString)
+            }
+            mainRelight != null && mainRelight.isVideoSequence && mainRelight.frameCount > 0 -> {
+                val l = (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                mainRelight.resolveSourceFramePath(l)?.let { BitmapFactory.decodeFile(it) }
+            }
+            else -> {
+                val safeMin = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
+                val safeMax = maxOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(safeMin)
+                val exactMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
+                extractVideoOverlayFrame(clip.uriString, exactMs)
+            }
+        }
+
+        if (rawSrc != null) {
+            val lit = if (mainRelight != null) {
+                val res = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
+                    sourceBitmap = rawSrc,
+                    depthPngPath = relightDepthPath,
+                    config = mainRelight,
+                    localOutputTimeMs = localMs
+                )
+                if (ownSrc) rawSrc.recycle()
+                ownSrc = true
+                res
+            } else rawSrc
+
+            val graded = if (mainEnhance != null && mainEnhance.hasColorAdjustments()) {
+                val g = com.edipro.videoeditor.ai.SuperResolutionEngine.renderEnhancedBitmap(lit, mainEnhance)
+                if (ownSrc) lit.recycle()
+                ownSrc = true
+                g
+            } else lit
+
+            drawCenterCropBitmap(c, graded, fullDest, paint, reframePose)
+            if (ownSrc) graded.recycle()
+        }
+        return out
+    }
+
+    private fun drawAndroidTransition(
+        canvas: Canvas,
+        frameA: Bitmap,
+        frameB: Bitmap,
+        type: ClipTransitionType,
+        progress: Float
+    ) {
+        val w = canvasWidth.toFloat()
+        val h = canvasHeight.toFloat()
+        val p = progress.coerceIn(0f, 1f)
+        val e = MotionMath.easeInOutCubic(p)
+        val dest = RectF(0f, 0f, w, h)
+        canvas.drawColor(Color.BLACK)
+
+        fun drawTransformed(bmp: Bitmap, alpha: Float = 1f, dx: Float = 0f, dy: Float = 0f, scale: Float = 1f, rotDeg: Float = 0f) {
+            val aInt = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()
+            if (aInt <= 1) return
+            val pt = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { this.alpha = aInt }
+            canvas.save()
+            canvas.translate(w * 0.5f + dx, h * 0.5f + dy)
+            if (rotDeg != 0f) canvas.rotate(rotDeg)
+            if (scale != 1f) canvas.scale(scale, scale)
+            canvas.drawBitmap(bmp, null, RectF(-w * 0.5f, -h * 0.5f, w * 0.5f, h * 0.5f), pt)
+            canvas.restore()
+        }
+
+        when (type) {
+            ClipTransitionType.NONE -> drawTransformed(if (p < 0.5f) frameA else frameB)
+            ClipTransitionType.DISSOLVE -> {
+                drawTransformed(frameA, alpha = 1f)
+                drawTransformed(frameB, alpha = e)
+            }
+            ClipTransitionType.FADE_BLACK -> {
+                canvas.drawColor(Color.BLACK)
+                if (p < 0.5f) drawTransformed(frameA, alpha = 1f - p * 2f)
+                else drawTransformed(frameB, alpha = (p - 0.5f) * 2f)
+            }
+            ClipTransitionType.FADE_WHITE -> {
+                canvas.drawColor(Color.WHITE)
+                if (p < 0.5f) drawTransformed(frameA, alpha = 1f - p * 2f)
+                else drawTransformed(frameB, alpha = (p - 0.5f) * 2f)
+            }
+            ClipTransitionType.SLIDE_LEFT -> {
+                drawTransformed(frameA)
+                drawTransformed(frameB, dx = w * (1f - e))
+            }
+            ClipTransitionType.SLIDE_RIGHT -> {
+                drawTransformed(frameA)
+                drawTransformed(frameB, dx = -w * (1f - e))
+            }
+            ClipTransitionType.SLIDE_UP -> {
+                drawTransformed(frameA)
+                drawTransformed(frameB, dy = h * (1f - e))
+            }
+            ClipTransitionType.SLIDE_DOWN -> {
+                drawTransformed(frameA)
+                drawTransformed(frameB, dy = -h * (1f - e))
+            }
+            ClipTransitionType.PUSH_LEFT -> {
+                drawTransformed(frameA, dx = -w * e)
+                drawTransformed(frameB, dx = w * (1f - e))
+            }
+            ClipTransitionType.ZOOM_IN -> {
+                if (p < 0.5f) {
+                    val t = p * 2f
+                    drawTransformed(frameA, alpha = 1f - t * 0.4f, scale = 1f + t * 0.55f)
+                } else {
+                    val t = (p - 0.5f) * 2f
+                    drawTransformed(frameB, alpha = 0.6f + t * 0.4f, scale = 0.72f + 0.28f * MotionMath.easeOutCubic(t))
+                }
+            }
+            ClipTransitionType.ZOOM_OUT -> {
+                if (p < 0.5f) {
+                    val t = p * 2f
+                    drawTransformed(frameA, alpha = 1f - t * 0.4f, scale = (1f - t * 0.32f).coerceAtLeast(0.2f))
+                } else {
+                    val t = (p - 0.5f) * 2f
+                    drawTransformed(frameB, alpha = 0.6f + t * 0.4f, scale = 1.45f - 0.45f * MotionMath.easeOutCubic(t))
+                }
+            }
+            ClipTransitionType.SPIN -> {
+                if (p < 0.5f) {
+                    val t = MotionMath.easeInOutCubic(p * 2f)
+                    drawTransformed(frameA, alpha = 1f - t, scale = 1f + t * 0.4f, rotDeg = t * 90f)
+                } else {
+                    val t = MotionMath.easeOutCubic((p - 0.5f) * 2f)
+                    drawTransformed(frameB, alpha = t, scale = 0.75f + t * 0.25f, rotDeg = -90f * (1f - t))
+                }
+            }
+            ClipTransitionType.FLASH -> {
+                drawTransformed(if (p < 0.5f) frameA else frameB)
+                val intensity = (sin(p * PI).toFloat() * 235f).roundToInt().coerceIn(0, 240)
+                if (intensity > 2) {
+                    canvas.drawColor(Color.argb(intensity, 255, 255, 255))
+                }
+            }
+            ClipTransitionType.GLITCH_RGB -> {
+                val base = if (p < 0.5f) frameA else frameB
+                val other = if (p < 0.5f) frameB else frameA
+                val amp = sin(p * PI).toFloat().coerceIn(0f, 1f)
+                drawTransformed(base)
+                if (amp > 0.08f) {
+                    val shiftPx = w * 0.035f * amp
+                    val bandH = (h / 5f).coerceAtLeast(8f)
+                    for (s in 0 until 5) {
+                        val dir = if (s % 2 == 0) 1f else -1f
+                        val sx = dir * shiftPx * ((s % 3) + 1) * 0.5f
+                        val sy = s * bandH
+                        canvas.save()
+                        canvas.clipRect(0f, sy, w, sy + bandH)
+                        drawTransformed(if ((s + (p * 10).toInt()) % 2 == 0) other else base, alpha = 0.85f, dx = sx)
+                        canvas.restore()
+                    }
+                    val accent = if (p < 0.5f) Color.argb((amp * 70f).roundToInt(), 0, 255, 240) else Color.argb((amp * 70f).roundToInt(), 255, 0, 128)
+                    val bandPaint = Paint().apply { color = accent }
+                    canvas.drawRect(0f, 0f, w, bandH * 0.5f, bandPaint)
+                    canvas.drawRect(0f, h - bandH, w, h - bandH * 0.5f, bandPaint)
+                }
+            }
+            ClipTransitionType.WIPE_LEFT -> {
+                drawTransformed(frameA)
+                val revealW = (w * e).coerceIn(0f, w)
+                if (revealW > 1f) {
+                    canvas.save()
+                    canvas.clipRect(0f, 0f, revealW, h)
+                    canvas.drawBitmap(frameB, null, dest, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    canvas.restore()
+                }
+            }
+            ClipTransitionType.WIPE_CIRCLE -> {
+                drawTransformed(frameA)
+                val r = hypot(w * 0.5f, h * 0.5f) * e
+                if (r > 1f) {
+                    val path = Path().apply { addCircle(w * 0.5f, h * 0.5f, r, Path.Direction.CW) }
+                    canvas.save()
+                    canvas.clipPath(path)
+                    canvas.drawBitmap(frameB, null, dest, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    canvas.restore()
+                }
+            }
+        }
     }
 
     private fun drawMainClipCutout(
@@ -799,16 +1054,20 @@ private class TimelineCompositeBitmapOverlay(
     }
 
     private fun drawOverlayItem(canvas: Canvas, item: OverlayItem, projectTimeMs: Long) {
-        val cx = canvasWidth * (0.5f + item.offsetX * 0.5f)
-        val cy = canvasHeight * (0.5f + item.offsetY * 0.5f)
+        val itemLocalTimelineMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
+        val effDurMs = state.effectiveDurationMs(item)
+        val anim = MotionMath.evaluateOverlayAnimation(item.animation, itemLocalTimelineMs, effDurMs)
+        val alphaInt = ((item.opacity * anim.alphaMul).coerceIn(0f, 1f) * 255f).roundToInt()
+        val effScale = (item.scale * anim.scaleMul).coerceIn(0.01f, 8f)
+        if (alphaInt <= 1 || effScale <= 0.015f) return
+
+        val cx = canvasWidth * (0.5f + (item.offsetX + anim.offsetXDelta) * 0.5f)
+        val cy = canvasHeight * (0.5f + (item.offsetY + anim.offsetYDelta) * 0.5f)
 
         canvas.save()
         canvas.translate(cx, cy)
-        canvas.rotate(item.rotationDeg)
-        canvas.scale(item.scale, item.scale)
-
-        val alphaInt = (item.opacity.coerceIn(0f, 1f) * 255f).roundToInt()
-        val itemLocalTimelineMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
+        canvas.rotate(item.rotationDeg + anim.rotationDeltaDeg)
+        canvas.scale(effScale, effScale)
         val srcOffsetMs = if (item.type == OverlayType.VIDEO) {
             state.mapOutputToSourceOffsetMs(
                 clipSpeed = item.speedAutomation,
@@ -865,8 +1124,11 @@ private class TimelineCompositeBitmapOverlay(
 
         when (item.type) {
             OverlayType.TEXT -> {
-                val style = item.textStyle ?: TextStyleConfig()
-                drawStyledText(canvas, style, alphaInt)
+                val rawStyle = item.textStyle ?: TextStyleConfig()
+                val effStyle = rawStyle.copy(
+                    text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio)
+                )
+                drawStyledText(canvas, effStyle, alphaInt)
             }
             OverlayType.IMAGE -> {
                 val path = cutoutPath ?: itemUpscalePath

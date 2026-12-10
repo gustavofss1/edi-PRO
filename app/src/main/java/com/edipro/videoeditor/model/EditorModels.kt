@@ -383,6 +383,7 @@ data class MainClip(
     val stems: StemSeparationData? = null,
     val cutout: BackgroundCutoutData? = null,
     val relight: RelightData? = null,
+    val enhance: VideoEnhanceData? = null,
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
@@ -453,7 +454,8 @@ data class OverlayItem(
     val voiceEffectAudioPath: String? = null,
     val stems: StemSeparationData? = null,
     val cutout: BackgroundCutoutData? = null,
-    val relight: RelightData? = null
+    val relight: RelightData? = null,
+    val enhance: VideoEnhanceData? = null
 ) {
     val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
@@ -508,6 +510,7 @@ enum class ActiveToolTab(val label: String) {
     LAYER("Camada"),
     BG_REMOVE("Fundo IA"),
     RELIGHT("Luz 3D IA"),
+    ENHANCE("Qualidade"),
     VOLUME("Volume"),
     VOICE_FX("Voz FX"),
     STEMS("4 Faixas"),

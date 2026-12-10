@@ -30,6 +30,9 @@ import com.edipro.videoeditor.model.StemKind
 import com.edipro.videoeditor.model.StemSeparationData
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.ColorGradePreset
+import com.edipro.videoeditor.model.SuperResModelVariant
+import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.model.VirtualLight3D
 import com.edipro.videoeditor.model.VoiceEffectType
 import com.edipro.videoeditor.model.VolumeAutomation
@@ -482,6 +485,7 @@ object ProjectSerializer {
         c.stems?.let { put("stems", encodeStems(it)) }
         c.cutout?.let { put("cutout", encodeCutout(it)) }
         c.relight?.let { put("relight", encodeRelight(it)) }
+        c.enhance?.let { put("enhance", encodeEnhance(it)) }
         put("thumbnailPaths", JSONArray(c.thumbnailPaths))
     }
 
@@ -522,6 +526,7 @@ object ProjectSerializer {
             stems = obj.optJSONObject("stems")?.let(::decodeStems),
             cutout = obj.optJSONObject("cutout")?.let(::decodeCutout),
             relight = obj.optJSONObject("relight")?.let(::decodeRelight),
+            enhance = obj.optJSONObject("enhance")?.let(::decodeEnhance),
             thumbnailPaths = thumbs
         )
     }
@@ -550,10 +555,10 @@ object ProjectSerializer {
         val pArr = obj.optJSONArray("waveformPeaks")
         if (pArr != null) {
             for (i in 0 until pArr.length()) {
-                peaks.add(pArr.optDouble(i, 0.3).toFloat())
+                peaks.add(pArr.optDouble(i, 0.2).toFloat())
             }
         }
-        val sourceDur = obj.optLong("sourceDurationMs", 5000L).coerceAtLeast(100L)
+        val sourceDur = obj.optLong("sourceDurationMs", 4000L).coerceAtLeast(100L)
         val (safeStart, safeEnd) = sanitizeTrimBounds(
             rawStart = obj.optLong("trimStartMs", 0L),
             rawEnd = obj.optLong("trimEndMs", sourceDur),
@@ -589,10 +594,10 @@ object ProjectSerializer {
 
     private fun decodeOverlayTrack(obj: JSONObject): OverlayTrack {
         val items = mutableListOf<OverlayItem>()
-        val arr = obj.optJSONArray("items")
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                items.add(decodeOverlayItem(arr.getJSONObject(i)))
+        val iArr = obj.optJSONArray("items")
+        if (iArr != null) {
+            for (i in 0 until iArr.length()) {
+                items.add(decodeOverlayItem(iArr.getJSONObject(i)))
             }
         }
         return OverlayTrack(
@@ -631,6 +636,7 @@ object ProjectSerializer {
         item.stems?.let { put("stems", encodeStems(it)) }
         item.cutout?.let { put("cutout", encodeCutout(it)) }
         item.relight?.let { put("relight", encodeRelight(it)) }
+        item.enhance?.let { put("enhance", encodeEnhance(it)) }
     }
 
     private fun decodeOverlayItem(obj: JSONObject): OverlayItem {
@@ -668,7 +674,48 @@ object ProjectSerializer {
             voiceEffectAudioPath = obj.optStringOrNull("voiceEffectAudioPath"),
             stems = obj.optJSONObject("stems")?.let(::decodeStems),
             cutout = obj.optJSONObject("cutout")?.let(::decodeCutout),
-            relight = obj.optJSONObject("relight")?.let(::decodeRelight)
+            relight = obj.optJSONObject("relight")?.let(::decodeRelight),
+            enhance = obj.optJSONObject("enhance")?.let(::decodeEnhance)
+        )
+    }
+
+    private fun encodeEnhance(e: VideoEnhanceData): JSONObject = JSONObject().apply {
+        put("enabled", e.enabled)
+        put("preset", e.preset.name)
+        put("brightness", e.brightness.toDouble())
+        put("contrast", e.contrast.toDouble())
+        put("saturation", e.saturation.toDouble())
+        put("temperature", e.temperature.toDouble())
+        put("sharpness", e.sharpness.toDouble())
+        put("vignette", e.vignette.toDouble())
+        e.upscaleVariant?.let { put("upscaleVariant", it.name) }
+        put("isVideoSequence", e.isVideoSequence)
+        e.upscaledImagePath?.let { put("upscaledImagePath", it) }
+        e.frameDir?.let { put("frameDir", it) }
+        put("frameFps", e.frameFps)
+        put("frameCount", e.frameCount)
+        put("sourceTrimStartMs", e.sourceTrimStartMs)
+    }
+
+    private fun decodeEnhance(obj: JSONObject): VideoEnhanceData {
+        val variantName = obj.optStringOrNull("upscaleVariant")
+        val variant = variantName?.let { runCatching { SuperResModelVariant.valueOf(it) }.getOrNull() }
+        return VideoEnhanceData(
+            enabled = obj.optBoolean("enabled", true),
+            preset = enumOrDefault(obj.optString("preset"), ColorGradePreset.ORIGINAL),
+            brightness = obj.optDouble("brightness", 0.0).toFloat().coerceIn(-1f, 1f),
+            contrast = obj.optDouble("contrast", 0.0).toFloat().coerceIn(-1f, 1f),
+            saturation = obj.optDouble("saturation", 0.0).toFloat().coerceIn(-1f, 1f),
+            temperature = obj.optDouble("temperature", 0.0).toFloat().coerceIn(-1f, 1f),
+            sharpness = obj.optDouble("sharpness", 0.0).toFloat().coerceIn(0f, 1f),
+            vignette = obj.optDouble("vignette", 0.0).toFloat().coerceIn(0f, 1f),
+            upscaleVariant = variant,
+            isVideoSequence = obj.optBoolean("isVideoSequence", false),
+            upscaledImagePath = obj.optStringOrNull("upscaledImagePath"),
+            frameDir = obj.optStringOrNull("frameDir"),
+            frameFps = obj.optInt("frameFps", 12).coerceIn(6, 24),
+            frameCount = obj.optInt("frameCount", 0).coerceAtLeast(0),
+            sourceTrimStartMs = obj.optLong("sourceTrimStartMs", 0L).coerceAtLeast(0L)
         )
     }
 

@@ -568,6 +568,7 @@ private class TimelineCompositeBitmapOverlay(
             val mainCutout = clip.cutout
             val mainRife = clip.rifeFrames
             val mainRelight = clip.relight?.takeIf { it.enabled }
+            val mainEnhance = clip.enhance?.takeIf { !it.isIdentity() }
 
             val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
                 state.mapOutputToSourceOffsetMs(
@@ -585,18 +586,53 @@ private class TimelineCompositeBitmapOverlay(
                 mainRelight.resolveDepthFramePath(relightLookupMs)
             } else null
 
+            val upscaleFramePath = if (mainEnhance?.hasUpscaledMedia() == true) {
+                val upLookupMs = if (clip.kind == MediaKind.VIDEO && mainEnhance.isVideoSequence) {
+                    (clip.trimStartMs + srcOffsetMs - mainEnhance.sourceTrimStartMs).coerceAtLeast(0L)
+                } else 0L
+                mainEnhance.resolveUpscaledFramePath(upLookupMs)
+            } else null
+
+            fun applyOptionalEnhance(bmp: Bitmap, recycleInput: Boolean): Bitmap {
+                if (mainEnhance == null || !mainEnhance.hasColorAdjustments()) {
+                    return if (recycleInput) bmp else bmp.copy(Bitmap.Config.ARGB_8888, false)
+                }
+                val graded = com.edipro.videoeditor.ai.SuperResolutionEngine.renderEnhancedBitmap(bmp, mainEnhance)
+                if (recycleInput) bmp.recycle()
+                return graded
+            }
+
             if (mainCutout != null) {
                 val cutoutLookupMs = if (clip.kind == MediaKind.VIDEO && mainCutout.isVideoSequence) {
                     (clip.trimStartMs + srcOffsetMs - mainCutout.sourceTrimStartMs).coerceAtLeast(0L)
                 } else {
                     localMs
                 }
-                drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs, mainRelight, relightDepthPath, localMs)
+                drawMainClipCutout(reusableCanvas, mainCutout, cutoutLookupMs, mainRelight, relightDepthPath, localMs, mainEnhance)
+            } else if (!upscaleFramePath.isNullOrBlank()) {
+                val srBmp = BitmapFactory.decodeFile(upscaleFramePath)
+                if (srBmp != null) {
+                    val litBmp = if (mainRelight != null) {
+                        val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
+                            sourceBitmap = srBmp,
+                            depthPngPath = relightDepthPath,
+                            config = mainRelight,
+                            localOutputTimeMs = localMs
+                        )
+                        srBmp.recycle()
+                        lit
+                    } else srBmp
+                    val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
+                    val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
+                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint)
+                    finalBmp.recycle()
+                }
             } else if (mainRife != null) {
                 val rifePath = mainRife.resolveFramePath(localMs)
                 val rifeBmp = rifePath?.let { BitmapFactory.decodeFile(it) }
                 if (rifeBmp != null) {
-                    val toDraw = if (mainRelight != null) {
+                    val litBmp = if (mainRelight != null) {
                         val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
                             sourceBitmap = rifeBmp,
                             depthPngPath = relightDepthPath,
@@ -606,12 +642,13 @@ private class TimelineCompositeBitmapOverlay(
                         rifeBmp.recycle()
                         lit
                     } else rifeBmp
+                    val finalBmp = applyOptionalEnhance(litBmp, recycleInput = true)
                     val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    drawCenterCropBitmap(reusableCanvas, toDraw, fullDest, paint)
-                    toDraw.recycle()
+                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint)
+                    finalBmp.recycle()
                 }
-            } else if (mainRelight != null) {
+            } else if (mainRelight != null || mainEnhance?.hasColorAdjustments() == true) {
                 val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                 val srcBmp: Bitmap?
@@ -619,7 +656,7 @@ private class TimelineCompositeBitmapOverlay(
                 if (clip.kind == MediaKind.IMAGE) {
                     srcBmp = loadImageBitmap(clip.uriString)
                     shouldRecycleSrc = false
-                } else if (mainRelight.isVideoSequence && mainRelight.frameCount > 0) {
+                } else if (mainRelight != null && mainRelight.isVideoSequence && mainRelight.frameCount > 0) {
                     val lookupMs = (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
                     srcBmp = mainRelight.resolveSourceFramePath(lookupMs)?.let { BitmapFactory.decodeFile(it) }
                 } else {
@@ -629,20 +666,26 @@ private class TimelineCompositeBitmapOverlay(
                     srcBmp = extractVideoOverlayFrame(clip.uriString, exactMs)
                 }
                 if (srcBmp != null) {
-                    val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
-                        sourceBitmap = srcBmp,
-                        depthPngPath = relightDepthPath,
-                        config = mainRelight,
-                        localOutputTimeMs = localMs
-                    )
-                    if (shouldRecycleSrc) srcBmp.recycle()
-                    drawCenterCropBitmap(reusableCanvas, lit, fullDest, paint)
-                    lit.recycle()
+                    val lit = if (mainRelight != null) {
+                        val res = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
+                            sourceBitmap = srcBmp,
+                            depthPngPath = relightDepthPath,
+                            config = mainRelight,
+                            localOutputTimeMs = localMs
+                        )
+                        if (shouldRecycleSrc) srcBmp.recycle()
+                        res
+                    } else {
+                        if (shouldRecycleSrc) srcBmp else srcBmp.copy(Bitmap.Config.ARGB_8888, false)
+                    }
+                    val finalBmp = applyOptionalEnhance(lit, recycleInput = true)
+                    drawCenterCropBitmap(reusableCanvas, finalBmp, fullDest, paint)
+                    finalBmp.recycle()
                 }
             }
         }
 
-        // 2. Active Layer Track items (including transparent cutout & 3D relit overlays)
+        // 2. Active Layer Track items (including transparent cutout, 3D relit, & AI enhanced overlays)
         val activeOverlays = state.activeOverlaysAt(timeMs)
         for ((_, item) in activeOverlays) {
             drawOverlayItem(reusableCanvas, item, timeMs)
@@ -656,7 +699,8 @@ private class TimelineCompositeBitmapOverlay(
         localMs: Long,
         relight: com.edipro.videoeditor.model.RelightData? = null,
         relightDepthPath: String? = null,
-        clipLocalOutputMs: Long = localMs
+        clipLocalOutputMs: Long = localMs,
+        enhance: com.edipro.videoeditor.model.VideoEnhanceData? = null
     ) {
         val fullDest = RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat())
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -689,11 +733,11 @@ private class TimelineCompositeBitmapOverlay(
             }
         }
 
-        // Draw crisp cutout person + held object on top (with optional 3D Relight!)
+        // Draw crisp cutout person + held object on top (with optional 3D Relight & Color Studio!)
         val cutoutPath = cutout.resolveCutoutFramePath(localMs)
         val fgBmp = cutoutPath?.let { BitmapFactory.decodeFile(it) }
         if (fgBmp != null) {
-            val toDraw = if (relight != null) {
+            val litBmp = if (relight != null) {
                 val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
                     sourceBitmap = fgBmp,
                     depthPngPath = relightDepthPath,
@@ -703,8 +747,13 @@ private class TimelineCompositeBitmapOverlay(
                 fgBmp.recycle()
                 lit
             } else fgBmp
-            drawCenterCropBitmap(canvas, toDraw, fullDest, paint)
-            toDraw.recycle()
+            val finalBmp = if (enhance != null && enhance.hasColorAdjustments()) {
+                val graded = com.edipro.videoeditor.ai.SuperResolutionEngine.renderEnhancedBitmap(litBmp, enhance)
+                litBmp.recycle()
+                graded
+            } else litBmp
+            drawCenterCropBitmap(canvas, finalBmp, fullDest, paint)
+            finalBmp.recycle()
         }
     }
 
@@ -751,22 +800,36 @@ private class TimelineCompositeBitmapOverlay(
             (item.trimStartMs + srcOffsetMs - itemRelight.sourceTrimStartMs).coerceAtLeast(0L)
         } else 0L
         val itemRelightDepthPath = itemRelight?.resolveDepthFramePath(itemRelightLookupMs)
+        val itemEnhance = item.enhance?.takeIf { !it.isIdentity() }
+        val itemUpscalePath = if (itemEnhance?.hasUpscaledMedia() == true) {
+            val upLookupMs = if (item.type == OverlayType.VIDEO && itemEnhance.isVideoSequence) {
+                (item.trimStartMs + srcOffsetMs - itemEnhance.sourceTrimStartMs).coerceAtLeast(0L)
+            } else 0L
+            itemEnhance.resolveUpscaledFramePath(upLookupMs)
+        } else null
 
-        fun drawWithOptionalRelight(bmp: Bitmap, recycleInput: Boolean) {
+        fun drawWithOptionalRelightAndEnhance(bmp: Bitmap, recycleInput: Boolean) {
+            var working = bmp
+            var ownWorking = recycleInput
             if (itemRelight != null) {
                 val lit = com.edipro.videoeditor.ai.Relight3DEngine.renderRelitBitmap(
-                    sourceBitmap = bmp,
+                    sourceBitmap = working,
                     depthPngPath = itemRelightDepthPath,
                     config = itemRelight,
                     localOutputTimeMs = itemLocalTimelineMs
                 )
-                if (recycleInput) bmp.recycle()
-                drawFittedBitmap(canvas, lit, alphaInt)
-                lit.recycle()
-            } else {
-                drawFittedBitmap(canvas, bmp, alphaInt)
-                if (recycleInput) bmp.recycle()
+                if (ownWorking) working.recycle()
+                working = lit
+                ownWorking = true
             }
+            if (itemEnhance != null && itemEnhance.hasColorAdjustments()) {
+                val graded = com.edipro.videoeditor.ai.SuperResolutionEngine.renderEnhancedBitmap(working, itemEnhance)
+                if (ownWorking) working.recycle()
+                working = graded
+                ownWorking = true
+            }
+            drawFittedBitmap(canvas, working, alphaInt)
+            if (ownWorking) working.recycle()
         }
 
         when (item.type) {
@@ -775,12 +838,13 @@ private class TimelineCompositeBitmapOverlay(
                 drawStyledText(canvas, style, alphaInt)
             }
             OverlayType.IMAGE -> {
-                if (!cutoutPath.isNullOrBlank()) {
-                    val fgBmp = BitmapFactory.decodeFile(cutoutPath)
-                    if (fgBmp != null) drawWithOptionalRelight(fgBmp, recycleInput = true)
+                val path = cutoutPath ?: itemUpscalePath
+                if (!path.isNullOrBlank()) {
+                    val fgBmp = BitmapFactory.decodeFile(path)
+                    if (fgBmp != null) drawWithOptionalRelightAndEnhance(fgBmp, recycleInput = true)
                 } else {
                     val bmp = item.uriString?.let { loadImageBitmap(it) }
-                    if (bmp != null) drawWithOptionalRelight(bmp, recycleInput = false)
+                    if (bmp != null) drawWithOptionalRelightAndEnhance(bmp, recycleInput = false)
                 }
             }
             OverlayType.VIDEO -> {
@@ -788,13 +852,16 @@ private class TimelineCompositeBitmapOverlay(
                 val relightSrcPath = itemRelight?.resolveSourceFramePath(itemRelightLookupMs)
                 if (!cutoutPath.isNullOrBlank()) {
                     val fgBmp = BitmapFactory.decodeFile(cutoutPath)
-                    if (fgBmp != null) drawWithOptionalRelight(fgBmp, recycleInput = true)
+                    if (fgBmp != null) drawWithOptionalRelightAndEnhance(fgBmp, recycleInput = true)
+                } else if (!itemUpscalePath.isNullOrBlank()) {
+                    val srBmp = BitmapFactory.decodeFile(itemUpscalePath)
+                    if (srBmp != null) drawWithOptionalRelightAndEnhance(srBmp, recycleInput = true)
                 } else if (!rifePath.isNullOrBlank()) {
                     val rifeBmp = BitmapFactory.decodeFile(rifePath)
-                    if (rifeBmp != null) drawWithOptionalRelight(rifeBmp, recycleInput = true)
+                    if (rifeBmp != null) drawWithOptionalRelightAndEnhance(rifeBmp, recycleInput = true)
                 } else if (!relightSrcPath.isNullOrBlank()) {
                     val srcBmp = BitmapFactory.decodeFile(relightSrcPath)
-                    if (srcBmp != null) drawWithOptionalRelight(srcBmp, recycleInput = true)
+                    if (srcBmp != null) drawWithOptionalRelightAndEnhance(srcBmp, recycleInput = true)
                 } else {
                     val uriStr = item.uriString
                     if (uriStr != null) {
@@ -802,7 +869,7 @@ private class TimelineCompositeBitmapOverlay(
                         val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
                         val localMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
                         val frame = extractVideoOverlayFrame(uriStr, localMs)
-                        if (frame != null) drawWithOptionalRelight(frame, recycleInput = true)
+                        if (frame != null) drawWithOptionalRelightAndEnhance(frame, recycleInput = true)
                     }
                 }
             }

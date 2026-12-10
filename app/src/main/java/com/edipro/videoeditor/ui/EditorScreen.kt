@@ -76,6 +76,7 @@ import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
 import com.edipro.videoeditor.ui.components.AutoCaptionToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
+import com.edipro.videoeditor.ui.components.EnhanceToolPanel
 import com.edipro.videoeditor.ui.components.ExportProgressDialog
 import com.edipro.videoeditor.ui.components.FpsBoostToolPanel
 import com.edipro.videoeditor.ui.components.LayerAddItemDialog
@@ -106,6 +107,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val relightState by viewModel.relightState.collectAsState()
     val captionState by viewModel.captionState.collectAsState()
     val smartCutState by viewModel.smartCutState.collectAsState()
+    val enhanceState by viewModel.enhanceState.collectAsState()
     val speedState by viewModel.speedState.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val canUndo by viewModel.canUndo.collectAsState()
@@ -213,6 +215,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
             exoPlayer = viewModel.playbackController.mainVideoPlayer,
             selectedRelightLightId = relightState.selectedLightId,
             showRelightHandles = relightState.showLightHandlesOnPreview,
+            compareOriginalEnhance = enhanceState.compareOriginal && state.activeTool == ActiveToolTab.ENHANCE,
             onSelectRelightLight = viewModel::selectRelightLight,
             onMoveRelightHandle = viewModel::moveRelightHandle,
             onAddMainMediaClick = { mainMediaPicker.launch(arrayOf("video/*", "image/*")) },
@@ -426,6 +429,26 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         },
                         onToggleShowHandles = viewModel::toggleRelightHandlesVisibility,
                         onRemoveRelight = viewModel::removeRelightFromSelected,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.ENHANCE -> {
+                    val enhanceCtx = viewModel.resolveActiveEnhanceContext(state)
+                    EnhanceToolPanel(
+                        enhanceState = enhanceState,
+                        enhanceContext = enhanceCtx,
+                        onSelectTab = viewModel::setEnhancePanelTab,
+                        onToggleCompareOriginal = viewModel::toggleEnhanceCompareOriginal,
+                        onApplyColorPreset = viewModel::applyColorGradePreset,
+                        onUpdateColorParams = viewModel::updateEnhanceColorParams,
+                        onResetColor = viewModel::resetEnhanceColor,
+                        onSelectVariant = viewModel::selectSuperResVariant,
+                        onSelectVideoFps = viewModel::setEnhanceVideoFps,
+                        onDownloadModel = viewModel::downloadSuperResModel,
+                        onRunUpscale = viewModel::runSuperResUpscaleOnSelected,
+                        onCancelUpscale = viewModel::cancelSuperResUpscale,
+                        onRemoveUpscale = viewModel::removeUpscaleFromSelected,
                         onClose = viewModel::closeActiveTool
                     )
                 }

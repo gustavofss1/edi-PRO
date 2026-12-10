@@ -122,6 +122,16 @@ data class ActiveCaptionContext(
     val speedAutomation: com.edipro.videoeditor.model.SpeedAutomation = com.edipro.videoeditor.model.SpeedAutomation()
 )
 
+data class ActiveEnhanceContext(
+    val targetId: String?,
+    val targetName: String,
+    val isVideo: Boolean,
+    val sourceUri: Uri?,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
+    val enhance: com.edipro.videoeditor.model.VideoEnhanceData?
+)
+
 enum class UniversalKeyframeTarget {
     NONE,
     VOLUME,
@@ -164,6 +174,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val whisperEngine = com.edipro.videoeditor.ai.WhisperAutoCaptionEngine(appContext, whisperModelManager)
     private val sileroVadModelManager = com.edipro.videoeditor.ai.SileroVadModelManager(appContext)
     private val smartCutEngine = com.edipro.videoeditor.ai.SileroVadAndBeatEngine(appContext, sileroVadModelManager)
+    private val superResModelManager = com.edipro.videoeditor.ai.SuperResModelManager(appContext)
+    private val superResEngine = com.edipro.videoeditor.ai.SuperResolutionEngine(appContext, superResModelManager)
     private val rifeModelManager = com.edipro.videoeditor.ai.RifeModelManager(appContext)
     private val rifeInterpolator = com.edipro.videoeditor.ai.RifeFrameInterpolator(appContext, rifeModelManager)
     private val exportEngine = VideoExportEngine(appContext)
@@ -228,6 +240,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
     val smartCutState: StateFlow<com.edipro.videoeditor.model.SmartCutUiState> = _smartCutState.asStateFlow()
 
+    private val _enhanceState = MutableStateFlow(
+        com.edipro.videoeditor.model.EnhanceUiState(
+            esrganStatus = if (superResModelManager.isModelReady(com.edipro.videoeditor.model.SuperResModelVariant.REALESRGAN_X4_V3)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
+            swin2srStatus = if (superResModelManager.isModelReady(com.edipro.videoeditor.model.SuperResModelVariant.SWIN2SR_X2)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
+        )
+    )
+    val enhanceState: StateFlow<com.edipro.videoeditor.model.EnhanceUiState> = _enhanceState.asStateFlow()
+
     private val _speedState = MutableStateFlow(
         com.edipro.videoeditor.model.SpeedUiState(
             rifeLiteStatus = if (rifeModelManager.isModelReady(com.edipro.videoeditor.model.RifeModelVariant.RIFE_V417_LITE)) AiModelStatus.Ready else AiModelStatus.NotDownloaded,
@@ -257,6 +277,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var relightJob: Job? = null
     private var captionJob: Job? = null
     private var smartCutJob: Job? = null
+    private var enhanceJob: Job? = null
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
 
@@ -3961,6 +3982,322 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // AI Quality & Color Studio (Color Grading + Real-ESRGAN x4v3 & Swin2SR x2 ONNX)
+    // -------------------------------------------------------------------------
+
+    fun setEnhancePanelTab(tab: com.edipro.videoeditor.model.EnhancePanelTab) {
+        _enhanceState.update { it.copy(activeTab = tab, lastError = null) }
+    }
+
+    fun toggleEnhanceCompareOriginal() {
+        _enhanceState.update { it.copy(compareOriginal = !it.compareOriginal) }
+    }
+
+    fun selectSuperResVariant(variant: com.edipro.videoeditor.model.SuperResModelVariant) {
+        _enhanceState.update { it.copy(selectedVariant = variant, lastError = null) }
+    }
+
+    fun setEnhanceVideoFps(fps: Int) {
+        _enhanceState.update { it.copy(videoFps = fps.coerceIn(6, 24)) }
+    }
+
+    fun resolveActiveEnhanceContext(state: ProjectState = _projectState.value): ActiveEnhanceContext {
+        when (val sel = state.selection) {
+            is SelectionTarget.OverlayItemTarget -> {
+                val item = state.overlayTracks
+                    .firstOrNull { it.id == sel.trackId }
+                    ?.items
+                    ?.firstOrNull { it.id == sel.itemId }
+                if (item != null && item.type != OverlayType.TEXT && !item.uriString.isNullOrBlank()) {
+                    return ActiveEnhanceContext(
+                        targetId = item.id,
+                        targetName = item.displayName,
+                        isVideo = item.type == OverlayType.VIDEO,
+                        sourceUri = Uri.parse(item.uriString),
+                        trimStartMs = item.trimStartMs,
+                        trimEndMs = item.trimEndMs,
+                        enhance = item.enhance
+                    )
+                }
+            }
+            is SelectionTarget.MainClipTarget -> {
+                val clip = state.mainClips.firstOrNull { it.id == sel.clipId }
+                if (clip != null) {
+                    return ActiveEnhanceContext(
+                        targetId = clip.id,
+                        targetName = clip.displayName,
+                        isVideo = clip.kind == MediaKind.VIDEO,
+                        sourceUri = Uri.parse(clip.uriString),
+                        trimStartMs = clip.trimStartMs,
+                        trimEndMs = clip.trimEndMs,
+                        enhance = clip.enhance
+                    )
+                }
+            }
+            else -> Unit
+        }
+
+        val activeMain = state.activeMainClipAt(state.playheadMs)?.first ?: state.mainClips.firstOrNull()
+        if (activeMain != null) {
+            return ActiveEnhanceContext(
+                targetId = activeMain.id,
+                targetName = activeMain.displayName,
+                isVideo = activeMain.kind == MediaKind.VIDEO,
+                sourceUri = Uri.parse(activeMain.uriString),
+                trimStartMs = activeMain.trimStartMs,
+                trimEndMs = activeMain.trimEndMs,
+                enhance = activeMain.enhance
+            )
+        }
+
+        val fallbackOverlay = state.overlayTracks
+            .flatMap { it.items }
+            .firstOrNull { it.type != OverlayType.TEXT && !it.uriString.isNullOrBlank() }
+        if (fallbackOverlay != null) {
+            return ActiveEnhanceContext(
+                targetId = fallbackOverlay.id,
+                targetName = fallbackOverlay.displayName,
+                isVideo = fallbackOverlay.type == OverlayType.VIDEO,
+                sourceUri = Uri.parse(fallbackOverlay.uriString),
+                trimStartMs = fallbackOverlay.trimStartMs,
+                trimEndMs = fallbackOverlay.trimEndMs,
+                enhance = fallbackOverlay.enhance
+            )
+        }
+
+        return ActiveEnhanceContext(
+            targetId = null,
+            targetName = "Nenhum vídeo ou foto",
+            isVideo = false,
+            sourceUri = null,
+            trimStartMs = 0L,
+            trimEndMs = 0L,
+            enhance = null
+        )
+    }
+
+    fun applyColorGradePreset(preset: com.edipro.videoeditor.model.ColorGradePreset) {
+        val ctx = resolveActiveEnhanceContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val next = preset.toEnhanceData(ctx.enhance)
+        setTargetEnhance(id, if (next.isIdentity()) null else next, recordUndo = true)
+        _enhanceState.update { it.copy(compareOriginal = false) }
+        showToast("Estilo '${preset.label}' aplicado!")
+    }
+
+    fun updateEnhanceColorParams(
+        brightness: Float,
+        contrast: Float,
+        saturation: Float,
+        temperature: Float,
+        sharpness: Float,
+        vignette: Float
+    ) {
+        val ctx = resolveActiveEnhanceContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val base = ctx.enhance ?: com.edipro.videoeditor.model.VideoEnhanceData()
+        val updated = base.copy(
+            enabled = true,
+            preset = com.edipro.videoeditor.model.ColorGradePreset.ORIGINAL,
+            brightness = brightness.coerceIn(-1f, 1f),
+            contrast = contrast.coerceIn(-1f, 1f),
+            saturation = saturation.coerceIn(-1f, 1f),
+            temperature = temperature.coerceIn(-1f, 1f),
+            sharpness = sharpness.coerceIn(0f, 1f),
+            vignette = vignette.coerceIn(0f, 1f)
+        )
+        setTargetEnhance(id, if (updated.isIdentity()) null else updated, recordUndo = false)
+    }
+
+    fun resetEnhanceColor() {
+        val ctx = resolveActiveEnhanceContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val existing = ctx.enhance ?: return
+        val cleared = existing.copy(
+            preset = com.edipro.videoeditor.model.ColorGradePreset.ORIGINAL,
+            brightness = 0f,
+            contrast = 0f,
+            saturation = 0f,
+            temperature = 0f,
+            sharpness = 0f,
+            vignette = 0f
+        )
+        setTargetEnhance(id, if (cleared.isIdentity()) null else cleared, recordUndo = true)
+        showToast("Ajustes de cor e nitidez resetados.")
+    }
+
+    private fun updateSuperResStatus(
+        variant: com.edipro.videoeditor.model.SuperResModelVariant,
+        status: AiModelStatus
+    ) {
+        _enhanceState.update {
+            when (variant) {
+                com.edipro.videoeditor.model.SuperResModelVariant.REALESRGAN_X4_V3 -> it.copy(esrganStatus = status)
+                com.edipro.videoeditor.model.SuperResModelVariant.SWIN2SR_X2 -> it.copy(swin2srStatus = status)
+            }
+        }
+    }
+
+    fun downloadSuperResModel(
+        variant: com.edipro.videoeditor.model.SuperResModelVariant = _enhanceState.value.selectedVariant
+    ) {
+        if (_enhanceState.value.statusFor(variant) is AiModelStatus.Downloading) return
+        viewModelScope.launch {
+            updateSuperResStatus(variant, AiModelStatus.Downloading(0f, 0f, variant.expectedSizeMb))
+            _enhanceState.update { it.copy(lastError = null) }
+            val res = superResModelManager.downloadModel(variant) { progress, dlMb, totalMb ->
+                updateSuperResStatus(variant, AiModelStatus.Downloading(progress, dlMb, totalMb))
+            }
+            res.fold(
+                onSuccess = {
+                    updateSuperResStatus(variant, AiModelStatus.Ready)
+                    showToast("${variant.shortLabel} pronto para Super-Resolução offline!")
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Erro ao baixar ${variant.shortLabel}."
+                    updateSuperResStatus(variant, AiModelStatus.Error(msg))
+                    _enhanceState.update { it.copy(lastError = msg) }
+                }
+            )
+        }
+    }
+
+    fun runSuperResUpscaleOnSelected() {
+        val state = _projectState.value
+        val ctx = resolveActiveEnhanceContext(state)
+        val targetId = ctx.targetId
+        val uri = ctx.sourceUri
+        if (targetId == null || uri == null) {
+            showToast("Adicione uma foto ou vídeo na timeline primeiro.")
+            return
+        }
+        val ui = _enhanceState.value
+        if (ui.isProcessing) return
+        val variant = ui.selectedVariant
+        if (!superResModelManager.isModelReady(variant)) {
+            showToast("Baixe o modelo ${variant.shortLabel} antes de aplicar.")
+            return
+        }
+
+        pausePlayback()
+        playbackController.stopCompareAudio()
+        val videoFps = ui.videoFps
+        val existingEnhance = ctx.enhance
+
+        enhanceJob?.cancel()
+        enhanceJob = viewModelScope.launch {
+            _enhanceState.update {
+                it.copy(
+                    isProcessing = true,
+                    progress = 0.02f,
+                    stageText = "Preparando memória para ${variant.shortLabel}...",
+                    lastError = null,
+                    compareOriginal = false
+                )
+            }
+            try {
+                playbackController.trimMemoryForHeavyAi()
+                runCatching { coil.Coil.imageLoader(appContext).memoryCache?.clear() }
+                System.gc()
+
+                val res = if (ctx.isVideo) {
+                    superResEngine.upscaleVideo(
+                        sourceUri = uri,
+                        trimStartMs = ctx.trimStartMs,
+                        trimEndMs = ctx.trimEndMs,
+                        videoFps = videoFps,
+                        variant = variant,
+                        existingConfig = existingEnhance,
+                        onProgress = { p, stage ->
+                            _enhanceState.update { it.copy(progress = p, stageText = stage) }
+                        }
+                    )
+                } else {
+                    superResEngine.upscalePhoto(
+                        sourceUri = uri,
+                        variant = variant,
+                        existingConfig = existingEnhance,
+                        onProgress = { p, stage ->
+                            _enhanceState.update { it.copy(progress = p, stageText = stage) }
+                        }
+                    )
+                }
+
+                res.fold(
+                    onSuccess = { data ->
+                        setTargetEnhance(targetId, data, recordUndo = true)
+                        _enhanceState.update {
+                            it.copy(
+                                isProcessing = false,
+                                progress = 1f,
+                                stageText = "Super-Resolução ${variant.shortLabel} concluída!",
+                                lastError = null
+                            )
+                        }
+                        showToast("Qualidade melhorada com ${variant.shortLabel}!")
+                    },
+                    onFailure = { err ->
+                        _enhanceState.update {
+                            it.copy(
+                                isProcessing = false,
+                                progress = 0f,
+                                lastError = err.message ?: "Erro ao melhorar qualidade com IA."
+                            )
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                _enhanceState.update {
+                    it.copy(isProcessing = false, progress = 0f, stageText = "Upscale IA cancelado.")
+                }
+            } finally {
+                enhanceJob = null
+                playbackController.syncState(_projectState.value, forceSeek = true)
+            }
+        }
+    }
+
+    fun cancelSuperResUpscale() {
+        val job = enhanceJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            showToast("Super-Resolução IA cancelada.")
+        } else {
+            _enhanceState.update { it.copy(isProcessing = false) }
+        }
+    }
+
+    fun removeUpscaleFromSelected() {
+        val ctx = resolveActiveEnhanceContext(_projectState.value)
+        val id = ctx.targetId ?: return
+        val existing = ctx.enhance ?: return
+        val cleared = existing.copy(
+            upscaleVariant = null,
+            isVideoSequence = false,
+            upscaledImagePath = null,
+            frameDir = null,
+            frameCount = 0
+        )
+        setTargetEnhance(id, if (cleared.isIdentity()) null else cleared, recordUndo = true)
+        showToast("Upscale IA removido deste clipe.")
+    }
+
+    private fun setTargetEnhance(
+        id: String,
+        data: com.edipro.videoeditor.model.VideoEnhanceData?,
+        recordUndo: Boolean
+    ) {
+        commitMutation(recordUndo = recordUndo) { state ->
+            state.copy(
+                mainClips = state.mainClips.map { if (it.id == id) it.copy(enhance = data) else it },
+                overlayTracks = state.overlayTracks.map { t ->
+                    t.copy(items = t.items.map { if (it.id == id) it.copy(enhance = data) else it })
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Export MP4
     // -------------------------------------------------------------------------
 
@@ -4011,6 +4348,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         relightJob?.cancel()
         captionJob?.cancel()
         smartCutJob?.cancel()
+        enhanceJob?.cancel()
         rifeJob?.cancel()
         playbackController.release()
     }

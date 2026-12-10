@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MusicNote
@@ -502,6 +503,7 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
         Triple(ActiveToolTab.BG_REMOVE, "Fundo IA", Icons.Default.AutoFixHigh),
         Triple(ActiveToolTab.RELIGHT, "Luz 3D IA", Icons.Default.LightMode),
+        Triple(ActiveToolTab.ENHANCE, "Qualidade", Icons.Default.HighQuality),
         Triple(ActiveToolTab.VOLUME, "Volume", Icons.Default.VolumeUp),
         Triple(ActiveToolTab.VOICE_FX, "Voz FX", Icons.Default.RecordVoiceOver),
         Triple(ActiveToolTab.STEMS, "4 Faixas", Icons.Default.Tune),
@@ -528,6 +530,7 @@ fun BottomEditorToolbar(
                 tab == ActiveToolTab.CAPTIONS -> EdiColors.AccentCyan
                 tab == ActiveToolTab.BG_REMOVE -> EdiColors.AccentBlue
                 tab == ActiveToolTab.RELIGHT -> EdiColors.AccentAmber
+                tab == ActiveToolTab.ENHANCE -> EdiColors.AccentTeal
                 tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
                 tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
                 tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber

@@ -49,6 +49,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
@@ -72,6 +74,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DEngine
 import com.edipro.videoeditor.fonts.FontCatalog
 import com.edipro.videoeditor.model.ActiveToolTab
@@ -84,6 +87,7 @@ import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.ui.theme.EdiColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -95,7 +99,7 @@ private val relightSourceBitmapCache = object : LruCache<String, Bitmap>(10) {}
 private val relightLitFrameCache = object : LruCache<String, ImageBitmap>(18) {}
 
 /**
- * Flicker-free frame-sequence renderer for RIFE (30/60/120fps) and AI video cutouts.
+ * Flicker-free frame-sequence renderer for RIFE (30/60/120fps), AI cutouts, and AI Super-Resolution frames.
  * Unlike Coil's AsyncImage (which clears to empty/black on every model path change),
  * this composable keeps the last decoded [ImageBitmap] visible on screen until the
  * next frame finishes decoding off the main thread, then swaps atomically.
@@ -105,6 +109,7 @@ private fun SmoothFrameSequenceImage(
     framePath: String,
     contentDescription: String?,
     contentScale: ContentScale,
+    colorFilter: ColorFilter? = null,
     modifier: Modifier = Modifier
 ) {
     var displayed by remember { mutableStateOf<ImageBitmap?>(previewFrameCache.get(framePath)) }
@@ -133,6 +138,7 @@ private fun SmoothFrameSequenceImage(
             bitmap = img,
             contentDescription = contentDescription,
             contentScale = contentScale,
+            colorFilter = colorFilter,
             modifier = modifier
         )
     }
@@ -152,6 +158,7 @@ private fun RelitPreviewImage(
     localOutputTimeMs: Long,
     contentDescription: String?,
     contentScale: ContentScale,
+    colorFilter: ColorFilter? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -202,8 +209,53 @@ private fun RelitPreviewImage(
             bitmap = img,
             contentDescription = contentDescription,
             contentScale = contentScale,
+            colorFilter = colorFilter,
             modifier = modifier
         )
+    }
+}
+
+private fun buildComposeColorFilter(enhance: VideoEnhanceData?): ColorFilter? {
+    if (enhance == null || !enhance.hasColorAdjustments()) return null
+    return ColorFilter.colorMatrix(ColorMatrix(EnhanceImageMath.buildColorMatrix4x5(enhance)))
+}
+
+@Composable
+private fun EnhanceLiveOverlay(
+    enhance: VideoEnhanceData,
+    isExoPlayerSurface: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        if (isExoPlayerSurface) {
+            val b = enhance.brightness.coerceIn(-1f, 1f)
+            if (b > 0.02f) {
+                drawRect(color = Color.White.copy(alpha = (b * 0.24f).coerceIn(0f, 0.28f)))
+            } else if (b < -0.02f) {
+                drawRect(color = Color.Black.copy(alpha = (-b * 0.42f).coerceIn(0f, 0.50f)))
+            }
+            val temp = enhance.temperature.coerceIn(-1f, 1f)
+            if (temp > 0.03f) {
+                drawRect(color = Color(0xFFFFA538).copy(alpha = (temp * 0.16f).coerceIn(0f, 0.20f)))
+            } else if (temp < -0.03f) {
+                drawRect(color = Color(0xFF38A0FF).copy(alpha = (-temp * 0.16f).coerceIn(0f, 0.20f)))
+            }
+            if (enhance.saturation <= -0.8f) {
+                drawRect(color = Color(0xFF606060).copy(alpha = 0.30f), blendMode = BlendMode.Saturation)
+            }
+        }
+        val vig = enhance.vignette.coerceIn(0f, 1f)
+        if (vig > 0.01f) {
+            val radius = max(size.width, size.height) * 0.72f
+            drawRect(
+                brush = Brush.radialGradient(
+                    0.38f to Color.Transparent,
+                    1.0f to Color.Black.copy(alpha = (vig * 0.78f).coerceIn(0f, 0.85f)),
+                    center = Offset(size.width / 2f, size.height / 2f),
+                    radius = radius.coerceAtLeast(1f)
+                )
+            )
+        }
     }
 }
 
@@ -391,6 +443,7 @@ fun PreviewViewport(
     exoPlayer: ExoPlayer,
     selectedRelightLightId: String? = null,
     showRelightHandles: Boolean = true,
+    compareOriginalEnhance: Boolean = false,
     onSelectRelightLight: (String) -> Unit = {},
     onMoveRelightHandle: (lightId: String, newX: Float, newY: Float) -> Unit = { _, _, _ -> },
     onAddMainMediaClick: () -> Unit,
@@ -425,6 +478,22 @@ fun PreviewViewport(
 
             // 1. Main Track layer (bottom z-order)
             val activeMainRelight = activeMain?.relight?.takeIf { it.enabled }
+            val activeMainEnhance = if (!compareOriginalEnhance) activeMain?.enhance?.takeIf { it.enabled } else null
+            val activeMainColorFilter = buildComposeColorFilter(activeMainEnhance)
+            val activeMainUpscalePath = if (activeMain != null && activeMainEnhance?.hasUpscaledMedia() == true) {
+                val upLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainEnhance.isVideoSequence) {
+                    val srcOff = state.mapOutputToSourceOffsetMs(
+                        clipSpeed = activeMain.speedAutomation,
+                        rawSourceDurationMs = activeMain.rawTrimDurationMs,
+                        clipStartMs = activeMainPair.second,
+                        localOutputMs = activeMainLocalMs
+                    )
+                    (activeMain.trimStartMs + srcOff - activeMainEnhance.sourceTrimStartMs).coerceAtLeast(0L)
+                } else 0L
+                activeMainEnhance.resolveUpscaledFramePath(upLookupMs)
+            } else null
+
+            var mainUsedExoPlayer = false
             when {
                 activeMain == null -> {
                     EmptyPreviewPlaceholder(onAddMainMediaClick = onAddMainMediaClick)
@@ -459,6 +528,7 @@ fun PreviewViewport(
                                     framePath = blurPath,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
+                                    colorFilter = activeMainColorFilter,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             } else {
@@ -479,7 +549,7 @@ fun PreviewViewport(
                         }
                     }
 
-                    // Cutout foreground (optionally relit in 3D!) — flicker-free!
+                    // Cutout foreground (optionally relit in 3D & color graded!) — flicker-free!
                     if (!cutoutPath.isNullOrBlank()) {
                         if (activeMainRelight != null) {
                             val depthLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainRelight.isVideoSequence) {
@@ -499,6 +569,7 @@ fun PreviewViewport(
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
                                 contentScale = ContentScale.Crop,
+                                colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -506,6 +577,7 @@ fun PreviewViewport(
                                 framePath = cutoutPath,
                                 contentDescription = activeMain.displayName,
                                 contentScale = ContentScale.Crop,
+                                colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -521,7 +593,7 @@ fun PreviewViewport(
                         )
                         (activeMain.trimStartMs + srcOff - activeMainRelight.sourceTrimStartMs).coerceAtLeast(0L)
                     } else 0L
-                    val srcFramePath = if (activeMain.kind == MediaKind.VIDEO) {
+                    val srcFramePath = activeMainUpscalePath ?: if (activeMain.kind == MediaKind.VIDEO) {
                         activeMain.rifeFrames?.resolveFramePath(activeMainLocalMs)
                             ?: activeMainRelight.resolveSourceFramePath(relightLookupMs)
                     } else null
@@ -534,8 +606,25 @@ fun PreviewViewport(
                         localOutputTimeMs = activeMainLocalMs,
                         contentDescription = activeMain.displayName,
                         contentScale = ContentScale.Crop,
+                        colorFilter = activeMainColorFilter,
                         modifier = Modifier.fillMaxSize()
                     )
+                }
+                !activeMainUpscalePath.isNullOrBlank() -> {
+                    SmoothFrameSequenceImage(
+                        framePath = activeMainUpscalePath,
+                        contentDescription = activeMain.displayName,
+                        contentScale = ContentScale.Crop,
+                        colorFilter = activeMainColorFilter,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (activeMainRelight != null) {
+                        InstantVideoRelightGlowOverlay(
+                            relight = activeMainRelight,
+                            localOutputTimeMs = activeMainLocalMs,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
                 activeMain.rifeFrames != null -> {
                     val rifePath = activeMain.rifeFrames.resolveFramePath(activeMainLocalMs)
@@ -549,6 +638,7 @@ fun PreviewViewport(
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
                                 contentScale = ContentScale.Crop,
+                                colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -556,12 +646,14 @@ fun PreviewViewport(
                                 framePath = rifePath,
                                 contentDescription = activeMain.displayName,
                                 contentScale = ContentScale.Crop,
+                                colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
                     }
                 }
                 activeMain.kind == MediaKind.VIDEO -> {
+                    mainUsedExoPlayer = true
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
@@ -592,9 +684,19 @@ fun PreviewViewport(
                         model = activeMain.uriString,
                         contentDescription = activeMain.displayName,
                         contentScale = ContentScale.Crop,
+                        colorFilter = activeMainColorFilter,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
+            }
+
+            // Live Color Studio vignette (and live ExoPlayer color mood preview)
+            if (activeMainEnhance != null && activeMainEnhance.hasColorAdjustments()) {
+                EnhanceLiveOverlay(
+                    enhance = activeMainEnhance,
+                    isExoPlayerSurface = mainUsedExoPlayer,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             // 2. Dynamic Layer Tracks (composited ABOVE main video in z-order)
@@ -622,6 +724,11 @@ fun PreviewViewport(
                 } else {
                     0L
                 }
+                val itemEnhanceLookupMs = if (item.type == OverlayType.VIDEO && item.enhance?.isVideoSequence == true) {
+                    (item.trimStartMs + itemSrcOff - item.enhance.sourceTrimStartMs).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
 
                 OverlayCanvasItem(
                     track = track,
@@ -629,6 +736,8 @@ fun PreviewViewport(
                     itemLocalMs = itemLocalMs,
                     itemCutoutLookupMs = itemCutoutLookupMs,
                     itemRelightLookupMs = itemRelightLookupMs,
+                    itemEnhanceLookupMs = itemEnhanceLookupMs,
+                    compareOriginalEnhance = compareOriginalEnhance,
                     isSelected = isSelected,
                     canvasWidthPx = canvasWidthPx,
                     canvasHeightPx = canvasHeightPx,
@@ -738,6 +847,8 @@ private fun OverlayCanvasItem(
     itemLocalMs: Long,
     itemCutoutLookupMs: Long,
     itemRelightLookupMs: Long,
+    itemEnhanceLookupMs: Long,
+    compareOriginalEnhance: Boolean,
     isSelected: Boolean,
     canvasWidthPx: Float,
     canvasHeightPx: Float,
@@ -779,30 +890,37 @@ private fun OverlayCanvasItem(
     ) {
         val cutoutPath = item.cutout?.resolveCutoutFramePath(itemCutoutLookupMs)
         val activeRelight = item.relight?.takeIf { it.enabled }
+        val activeEnhance = if (!compareOriginalEnhance) item.enhance?.takeIf { it.enabled } else null
+        val itemColorFilter = buildComposeColorFilter(activeEnhance)
+        val upscalePath = activeEnhance?.resolveUpscaledFramePath(itemEnhanceLookupMs)
+
         when (item.type) {
             OverlayType.TEXT -> {
                 StyledOverlayText(style = item.textStyle ?: TextStyleConfig())
             }
             OverlayType.IMAGE -> {
+                val chosenPath = cutoutPath ?: upscalePath
                 if (activeRelight != null) {
                     RelitPreviewImage(
-                        sourcePath = cutoutPath,
-                        sourceUriString = if (cutoutPath.isNullOrBlank()) item.uriString else null,
+                        sourcePath = chosenPath,
+                        sourceUriString = if (chosenPath.isNullOrBlank()) item.uriString else null,
                         depthPath = activeRelight.resolveDepthFramePath(0L),
                         relight = activeRelight,
                         localOutputTimeMs = itemLocalMs,
                         contentDescription = item.displayName,
                         contentScale = ContentScale.Fit,
+                        colorFilter = itemColorFilter,
                         modifier = Modifier
                             .size(148.dp)
                             .clip(RoundedCornerShape(6.dp))
                     )
                 } else {
-                    val model: Any? = if (!cutoutPath.isNullOrBlank()) java.io.File(cutoutPath) else item.uriString
+                    val model: Any? = if (!chosenPath.isNullOrBlank()) java.io.File(chosenPath) else item.uriString
                     AsyncImage(
                         model = model,
                         contentDescription = item.displayName,
                         contentScale = ContentScale.Fit,
+                        colorFilter = itemColorFilter,
                         modifier = Modifier
                             .size(148.dp)
                             .clip(RoundedCornerShape(6.dp))
@@ -823,6 +941,7 @@ private fun OverlayCanvasItem(
                             localOutputTimeMs = itemLocalMs,
                             contentDescription = item.displayName,
                             contentScale = ContentScale.Fit,
+                            colorFilter = itemColorFilter,
                             modifier = Modifier.size(width = 148.dp, height = 180.dp)
                         )
                     } else {
@@ -830,18 +949,30 @@ private fun OverlayCanvasItem(
                             framePath = cutoutPath,
                             contentDescription = item.displayName,
                             contentScale = ContentScale.Fit,
+                            colorFilter = itemColorFilter,
                             modifier = Modifier.size(width = 148.dp, height = 180.dp)
                         )
                     }
-                } else if (activeRelight != null && (!relightSrcPath.isNullOrBlank() || !rifePath.isNullOrBlank())) {
+                } else if (activeRelight != null && (!upscalePath.isNullOrBlank() || !relightSrcPath.isNullOrBlank() || !rifePath.isNullOrBlank())) {
                     RelitPreviewImage(
-                        sourcePath = rifePath ?: relightSrcPath,
+                        sourcePath = upscalePath ?: rifePath ?: relightSrcPath,
                         sourceUriString = null,
                         depthPath = relightDepthPath,
                         relight = activeRelight,
                         localOutputTimeMs = itemLocalMs,
                         contentDescription = item.displayName,
                         contentScale = ContentScale.Crop,
+                        colorFilter = itemColorFilter,
+                        modifier = Modifier
+                            .size(width = 128.dp, height = 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                } else if (!upscalePath.isNullOrBlank()) {
+                    SmoothFrameSequenceImage(
+                        framePath = upscalePath,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Crop,
+                        colorFilter = itemColorFilter,
                         modifier = Modifier
                             .size(width = 128.dp, height = 160.dp)
                             .clip(RoundedCornerShape(8.dp))
@@ -851,6 +982,7 @@ private fun OverlayCanvasItem(
                         framePath = rifePath,
                         contentDescription = item.displayName,
                         contentScale = ContentScale.Crop,
+                        colorFilter = itemColorFilter,
                         modifier = Modifier
                             .size(width = 128.dp, height = 160.dp)
                             .clip(RoundedCornerShape(8.dp))
@@ -868,6 +1000,7 @@ private fun OverlayCanvasItem(
                             model = item.uriString,
                             contentDescription = item.displayName,
                             contentScale = ContentScale.Crop,
+                            colorFilter = itemColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
                         Box(

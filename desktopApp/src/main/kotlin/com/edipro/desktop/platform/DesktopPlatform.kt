@@ -38,6 +38,7 @@ object DesktopPaths {
     val freezeDir: File by lazy { File(dataDir, "freeze_frames").apply { mkdirs() } }
     val thumbsDir: File by lazy { File(cacheDir, "thumbnails").apply { mkdirs() } }
     val workerDir: File by lazy { File(cacheDir, "worker").apply { mkdirs() } }
+    val updatesDir: File by lazy { File(cacheDir, "updates").apply { mkdirs() } }
 
     val videosExportDir: File by lazy {
         val ptVideos = File(homeDir, "Vídeos")
@@ -48,6 +49,15 @@ object DesktopPaths {
             else -> ptVideos.apply { mkdirs() }
         }
         File(base, "EdiPRO").apply { mkdirs() }
+    }
+}
+
+object DesktopAppVersion {
+    val current: String by lazy {
+        DesktopAppVersion::class.java.`package`?.implementationVersion
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.let { "2.0.$it" }
+            ?: "2.0.20"
     }
 }
 

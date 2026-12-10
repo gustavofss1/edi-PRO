@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.edipro.desktop.platform.DesktopAppVersion
 import com.edipro.desktop.platform.SystemMemoryInspector
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.videoeditor.model.AspectRatioPreset
@@ -44,6 +45,7 @@ import javax.imageio.ImageIO
 fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
     val projects by controller.savedProjects.collectAsState()
     val banner by controller.statusBanner.collectAsState()
+    val updateState by controller.updateState.collectAsState()
     val memSnap = remember { SystemMemoryInspector.inspect() }
 
     var renameTarget by remember { mutableStateOf<SavedProjectSummary?>(null) }
@@ -89,6 +91,21 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                         ) {
                             Text("Zorin OS Desktop", color = ZorinColors.AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(ZorinColors.AccentTeal.copy(alpha = 0.16f))
+                                .border(1.dp, ZorinColors.AccentTeal.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .clickable(enabled = !updateState.isChecking && !updateState.isDownloading && !updateState.isInstalling) {
+                                    controller.checkForUpdates(manual = true)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("v${DesktopAppVersion.current}", color = ZorinColors.AccentTeal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Icon(Icons.Default.Refresh, "Verificar atualização", tint = ZorinColors.AccentTeal, modifier = Modifier.size(13.dp))
+                        }
                     }
                     Text(
                         "Editor de vídeo com 9 motores de IA offline (Hugging Face ONNX) • Compatível com EdiPRO Android",
@@ -112,6 +129,64 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                     label = "RAM Livre: ${memSnap.availableMb} MB / ${memSnap.totalMb} MB",
                     color = if (memSnap.availableMb >= 2_500L) ZorinColors.TextSecondary else ZorinColors.AccentAmber
                 )
+            }
+        }
+
+        // Auto-Update Banner (when a newer Zorin OS `.deb` release is available)
+        val availRelease = updateState.availableRelease
+        if (availRelease != null && !updateState.dismissed) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ZorinColors.BgCard)
+                    .border(1.2.dp, ZorinColors.AccentCyan.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(Icons.Default.SystemUpdateAlt, null, tint = ZorinColors.AccentCyan, modifier = Modifier.size(24.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Nova atualização disponível: EdiPRO Studio v${availRelease.versionName}",
+                        color = ZorinColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = updateState.errorMessage ?: updateState.statusText.ifBlank { "Baixe e instale automaticamente com 1 clique no Zorin OS." },
+                        color = if (updateState.errorMessage != null) ZorinColors.AccentRed else ZorinColors.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    if (updateState.isDownloading || updateState.isInstalling) {
+                        LinearProgressIndicator(
+                            progress = { if (updateState.isInstalling) 1f else updateState.downloadProgress.coerceIn(0f, 1f) },
+                            color = ZorinColors.AccentCyan,
+                            trackColor = ZorinColors.BgDeep,
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                    }
+                }
+                if (updateState.installSucceeded) {
+                    Button(
+                        onClick = { controller.relaunchAfterUpdate() },
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentEmerald),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Reiniciar EdiPRO", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                } else if (!updateState.isDownloading && !updateState.isInstalling) {
+                    Button(
+                        onClick = { controller.downloadAndInstallUpdate() },
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Atualizar Agora", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                    IconButton(onClick = { controller.dismissUpdateBanner() }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, "Dispensar", tint = ZorinColors.TextMuted, modifier = Modifier.size(16.dp))
+                    }
+                }
             }
         }
 

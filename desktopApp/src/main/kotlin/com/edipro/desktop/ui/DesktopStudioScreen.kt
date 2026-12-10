@@ -38,6 +38,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
     val exportState by controller.exportState.collectAsState()
     val isMediaBinVisible by controller.isMediaBinVisible.collectAsState()
     val mediaBinCount by controller.mediaBin.collectAsState()
+    val updateState by controller.updateState.collectAsState()
     val kfStatus = controller.resolveUniversalKeyframeStatus(state)
     val dragCoordinator = remember { MediaDragCoordinator() }
 
@@ -171,6 +172,34 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                         Icon(
                             Icons.Default.Close, null, tint = ZorinColors.TextMuted,
                             modifier = Modifier.size(13.dp).clickable { controller.dismissBanner() }
+                        )
+                    }
+                }
+
+                updateState.availableRelease?.let { rel ->
+                    OutlinedButton(
+                        onClick = {
+                            if (updateState.installSucceeded) controller.relaunchAfterUpdate()
+                            else controller.downloadAndInstallUpdate()
+                        },
+                        enabled = !updateState.isDownloading && !updateState.isInstalling,
+                        border = BorderStroke(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.8f)),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(Icons.Default.SystemUpdateAlt, null, tint = ZorinColors.AccentAmber, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            when {
+                                updateState.installSucceeded -> "Reiniciar"
+                                updateState.isDownloading -> "${(updateState.downloadProgress * 100f).toInt()}%"
+                                updateState.isInstalling -> "Instalando..."
+                                else -> "Atualizar v${rel.versionName}"
+                            },
+                            color = ZorinColors.AccentAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }

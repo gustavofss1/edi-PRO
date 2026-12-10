@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
             EdiProTheme {
                 val isInEditor by viewModel.isInEditor.collectAsState()
                 val savedProjects by viewModel.savedProjects.collectAsState()
+                val updateState by viewModel.updateState.collectAsState()
                 val toastMsg by viewModel.toastMessage.collectAsState()
                 var pendingExportProjectId by remember { mutableStateOf<String?>(null) }
 
@@ -72,6 +73,10 @@ class MainActivity : ComponentActivity() {
                 } else {
                     ProjectsHomeScreen(
                         projects = savedProjects,
+                        updateState = updateState,
+                        onCheckForUpdates = { viewModel.checkForAppUpdates(manual = true) },
+                        onInstallUpdate = viewModel::startAppUpdateDownloadAndInstall,
+                        onDismissUpdate = viewModel::dismissUpdateBanner,
                         onCreateNewProject = viewModel::createNewProject,
                         onImportProjectBundle = {
                             importBundleLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))

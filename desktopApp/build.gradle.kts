@@ -51,11 +51,13 @@ tasks.register<Jar>("packageUberJar") {
     isZip64 = true
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
+    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 20
+
     manifest {
         attributes(
             "Main-Class" to "com.edipro.desktop.MainKt",
             "Implementation-Title" to "EdiPRO Studio",
-            "Implementation-Version" to "1.0.0"
+            "Implementation-Version" to "2.0.$ciRunNumber"
         )
     }
 

@@ -279,6 +279,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _exportState = MutableStateFlow(ExportUiState())
     val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
 
+    private val _updateState = MutableStateFlow(com.edipro.videoeditor.update.AndroidUpdateUiState())
+    val updateState: StateFlow<com.edipro.videoeditor.update.AndroidUpdateUiState> = _updateState.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
@@ -301,9 +304,111 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var reframeJob: Job? = null
     private var rifeJob: Job? = null
     private var autoSaveJob: Job? = null
+    private var updateJob: Job? = null
 
     init {
         refreshSavedProjects()
+        checkForAppUpdates(manual = false)
+    }
+
+    fun checkForAppUpdates(manual: Boolean = false) {
+        if (_updateState.value.isChecking || _updateState.value.isDownloading) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            _updateState.update { it.copy(isChecking = true, errorMessage = null) }
+            val result = com.edipro.videoeditor.data.AppUpdateChecker.checkForUpdate(
+                platform = com.edipro.videoeditor.data.AppUpdatePlatform.ANDROID_APK,
+                currentVersion = com.edipro.videoeditor.BuildConfig.VERSION_NAME
+            )
+            result.fold(
+                onSuccess = { release ->
+                    _updateState.update {
+                        it.copy(
+                            isChecking = false,
+                            availableRelease = release,
+                            dismissed = if (release != null) false else it.dismissed,
+                            statusText = if (release != null) "Nova versão v${release.versionName} disponível!" else ""
+                        )
+                    }
+                    if (manual) {
+                        if (release != null) {
+                            showToast("Nova versão v${release.versionName} encontrada!")
+                        } else {
+                            showToast("Você já está na versão mais recente (v${com.edipro.videoeditor.BuildConfig.VERSION_NAME}).")
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _updateState.update { it.copy(isChecking = false) }
+                    if (manual) {
+                        showToast("Não foi possível verificar atualizações: ${err.message ?: "sem conexão"}")
+                    }
+                }
+            )
+        }
+    }
+
+    fun startAppUpdateDownloadAndInstall() {
+        val current = _updateState.value
+        val existingPath = current.downloadedApkPath
+        if (existingPath != null) {
+            val existingFile = java.io.File(existingPath)
+            if (existingFile.exists() && existingFile.length() > 1_000_000L) {
+                val launched = com.edipro.videoeditor.update.AndroidAutoUpdater.launchApkInstaller(appContext, existingFile)
+                if (!launched) {
+                    showToast("Ative 'Permitir desta fonte' e toque em Instalar novamente.")
+                }
+                return
+            }
+        }
+        val release = current.availableRelease ?: return
+        if (current.isDownloading) return
+
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            _updateState.update {
+                it.copy(isDownloading = true, downloadProgress = 0f, errorMessage = null, statusText = "Conectando...")
+            }
+            runCatching {
+                com.edipro.videoeditor.update.AndroidAutoUpdater.downloadUpdateApk(
+                    context = appContext,
+                    release = release,
+                    onProgress = { pct, text ->
+                        _updateState.update {
+                            it.copy(downloadProgress = pct, statusText = text)
+                        }
+                    }
+                )
+            }.fold(
+                onSuccess = { apkFile ->
+                    _updateState.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = apkFile.absolutePath,
+                            statusText = "Pronto para instalar v${release.versionName}"
+                        )
+                    }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        val launched = com.edipro.videoeditor.update.AndroidAutoUpdater.launchApkInstaller(appContext, apkFile)
+                        if (!launched) {
+                            showToast("Ative 'Permitir desta fonte' e toque em Instalar APK.")
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _updateState.update {
+                        it.copy(
+                            isDownloading = false,
+                            errorMessage = err.message ?: "Erro ao baixar atualização."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _updateState.update { it.copy(dismissed = true) }
     }
 
     fun refreshSavedProjects() {

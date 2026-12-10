@@ -1,5 +1,8 @@
 name: Build EdiPRO (Android & Zorin OS Desktop)
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ main ]
@@ -60,10 +63,45 @@ jobs:
         run: java -Xmx1024m -Djava.awt.headless=true -jar desktopApp/build/libs/edipro-desktop-1.0.0-linux-x64.jar --self-check
 
       - name: Build Zorin OS .deb package
-        run: ./desktopApp/packaging/zorin/build-deb.sh 1.0.0
+        run: ./desktopApp/packaging/zorin/build-deb.sh "2.0.${{ github.run_number }}"
 
       - name: Upload Zorin OS .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: EdiPRO-zorin-os-deb
-          path: desktopApp/build/distributions/edipro-desktop_1.0.0_amd64.deb
+          path: desktopApp/build/distributions/edipro-desktop_2.0.${{ github.run_number }}_amd64.deb
+
+  publish-release:
+    needs: [build-android, build-zorin-desktop]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EdiPRO-android-v2.0.${{ github.run_number }}-apk
+          path: release-assets
+
+      - name: Download Zorin OS .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EdiPRO-zorin-os-deb
+          path: release-assets
+
+      - name: Create stable latest aliases and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="2.0.${{ github.run_number }}"
+          cp "release-assets/EdiPRO-v${VER}.apk" "release-assets/EdiPRO-android-latest.apk"
+          cp "release-assets/edipro-desktop_${VER}_amd64.deb" "release-assets/edipro-desktop-latest-amd64.deb"
+          gh release delete "v${VER}" --repo "${{ github.repository }}" --cleanup-tag -y || true
+          gh release create "v${VER}" \
+            "release-assets/EdiPRO-v${VER}.apk" \
+            "release-assets/EdiPRO-android-latest.apk" \
+            "release-assets/edipro-desktop_${VER}_amd64.deb" \
+            "release-assets/edipro-desktop-latest-amd64.deb" \
+            --repo "${{ github.repository }}" \
+            --title "EdiPRO Studio v${VER} — Android + Zorin OS" \
+            --notes "Atualização automática v${VER} para EdiPRO Android (.apk) e Zorin OS (.deb)." \
+            --latest

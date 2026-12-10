@@ -172,6 +172,10 @@ class DesktopEditorController(
     private val _previewPanY = MutableStateFlow(0f)
     val previewPanY: StateFlow<Float> = _previewPanY.asStateFlow()
 
+    // Auto-update state (GitHub Releases `.deb`)
+    private val _updateState = MutableStateFlow(com.edipro.desktop.update.DesktopUpdateUiState())
+    val updateState: StateFlow<com.edipro.desktop.update.DesktopUpdateUiState> = _updateState.asStateFlow()
+
     val isVaapiAvailable: Boolean get() = DesktopMediaEngine.isIntelVaapiFunctional
     val isFfmpegAvailable: Boolean get() = DesktopMediaEngine.isFfmpegAvailable
 
@@ -182,10 +186,132 @@ class DesktopEditorController(
     private var activeAiJob: Job? = null
     private var exportJob: Job? = null
     private var bannerJob: Job? = null
+    private var updateJob: Job? = null
 
     init {
         refreshSavedProjects()
         refreshAllModelStatuses()
+        checkForUpdates(manual = false)
+    }
+
+    fun checkForUpdates(manual: Boolean = false) {
+        val cur = _updateState.value
+        if (cur.isChecking || cur.isDownloading || cur.isInstalling) return
+        scope.launch(Dispatchers.IO) {
+            _updateState.update { it.copy(isChecking = true, errorMessage = null) }
+            val currentVer = com.edipro.desktop.platform.DesktopAppVersion.current
+            val res = com.edipro.videoeditor.data.AppUpdateChecker.checkForUpdate(
+                platform = com.edipro.videoeditor.data.AppUpdatePlatform.ZORIN_DEB,
+                currentVersion = currentVer
+            )
+            res.fold(
+                onSuccess = { release ->
+                    _updateState.update {
+                        it.copy(
+                            isChecking = false,
+                            availableRelease = release,
+                            dismissed = if (release != null) false else it.dismissed,
+                            statusText = if (release != null) "Nova versão v${release.versionName} disponível!" else ""
+                        )
+                    }
+                    if (manual) {
+                        if (release != null) {
+                            notifyUser("Nova versão v${release.versionName} disponível para Zorin OS!")
+                        } else {
+                            notifyUser("EdiPRO Studio já está atualizado (v$currentVer).")
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    _updateState.update { it.copy(isChecking = false) }
+                    if (manual) {
+                        notifyUser("Não foi possível verificar atualizações: ${err.message ?: "sem conexão"}")
+                    }
+                }
+            )
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val cur = _updateState.value
+        if (cur.isDownloading || cur.isInstalling) return
+        val release = cur.availableRelease ?: return
+
+        updateJob?.cancel()
+        updateJob = scope.launch(Dispatchers.IO) {
+            val debFile: File = cur.downloadedDebPath
+                ?.let(::File)
+                ?.takeIf { it.exists() && it.length() > 1_000_000L }
+                ?: run {
+                    _updateState.update {
+                        it.copy(isDownloading = true, downloadProgress = 0f, errorMessage = null, statusText = "Conectando...")
+                    }
+                    runCatching {
+                        com.edipro.desktop.update.DesktopAutoUpdater.downloadUpdateDeb(release) { pct, text ->
+                            _updateState.update { it.copy(downloadProgress = pct, statusText = text) }
+                        }
+                    }.getOrElse { err ->
+                        _updateState.update {
+                            it.copy(isDownloading = false, errorMessage = err.message ?: "Erro ao baixar .deb")
+                        }
+                        return@launch
+                    }
+                }
+
+            _updateState.update {
+                it.copy(
+                    isDownloading = false,
+                    isInstalling = true,
+                    downloadProgress = 1f,
+                    downloadedDebPath = debFile.absolutePath,
+                    statusText = "Instalando v${release.versionName} (digite sua senha do Zorin OS se solicitado)..."
+                )
+            }
+
+            when (val res = com.edipro.desktop.update.DesktopAutoUpdater.installDebPackage(debFile)) {
+                is com.edipro.desktop.update.DebInstallResult.InstalledAndReadyToRelaunch -> {
+                    _updateState.update {
+                        it.copy(
+                            isInstalling = false,
+                            installSucceeded = true,
+                            errorMessage = null,
+                            statusText = "EdiPRO v${release.versionName} instalado! Clique em Reiniciar."
+                        )
+                    }
+                    notifyUser("EdiPRO v${release.versionName} instalado com sucesso!")
+                }
+                is com.edipro.desktop.update.DebInstallResult.OpenedInSystemInstaller -> {
+                    _updateState.update {
+                        it.copy(
+                            isInstalling = false,
+                            errorMessage = null,
+                            statusText = "Instalador do Zorin OS aberto para concluir v${release.versionName}."
+                        )
+                    }
+                }
+                is com.edipro.desktop.update.DebInstallResult.Failed -> {
+                    _updateState.update {
+                        it.copy(
+                            isInstalling = false,
+                            errorMessage = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun relaunchAfterUpdate() {
+        shutdown()
+        if (com.edipro.desktop.update.DesktopAutoUpdater.relaunchInstalledApp()) {
+            kotlin.system.exitProcess(0)
+        } else {
+            notifyUser("Feche e abra o EdiPRO Studio novamente pelo menu iniciar.")
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _updateState.update { it.copy(dismissed = true) }
     }
 
     fun shutdown() {

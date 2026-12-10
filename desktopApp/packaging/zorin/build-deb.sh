@@ -11,9 +11,17 @@ PKG_NAME="edipro-desktop"
 ARCH="amd64"
 
 JAR_SRC="$ROOT_DIR/desktopApp/build/libs/edipro-desktop-${VERSION}-linux-x64.jar"
+if [[ ! -f "$JAR_SRC" && -f "$ROOT_DIR/desktopApp/build/libs/edipro-desktop-1.0.0-linux-x64.jar" ]]; then
+  JAR_SRC="$ROOT_DIR/desktopApp/build/libs/edipro-desktop-1.0.0-linux-x64.jar"
+fi
 if [[ ! -f "$JAR_SRC" ]]; then
-  echo "Uber-JAR não encontrado em $JAR_SRC. Compilando :desktopApp:packageUberJar..."
+  echo "Uber-JAR não encontrado. Compilando :desktopApp:packageUberJar..."
   (cd "$ROOT_DIR" && ./gradlew :desktopApp:packageUberJar --no-daemon)
+  if [[ -f "$ROOT_DIR/desktopApp/build/libs/edipro-desktop-${VERSION}-linux-x64.jar" ]]; then
+    JAR_SRC="$ROOT_DIR/desktopApp/build/libs/edipro-desktop-${VERSION}-linux-x64.jar"
+  else
+    JAR_SRC="$ROOT_DIR/desktopApp/build/libs/edipro-desktop-1.0.0-linux-x64.jar"
+  fi
 fi
 
 STAGE_DIR="$ROOT_DIR/desktopApp/build/deb-stage/${PKG_NAME}_${VERSION}_${ARCH}"

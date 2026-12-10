@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -30,7 +31,9 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +41,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -62,6 +66,7 @@ import com.edipro.videoeditor.BuildConfig
 import com.edipro.videoeditor.model.SavedProjectSummary
 import com.edipro.videoeditor.ui.components.formatTimecode
 import com.edipro.videoeditor.ui.theme.EdiColors
+import com.edipro.videoeditor.update.AndroidUpdateUiState
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -70,6 +75,10 @@ import java.util.Locale
 @Composable
 fun ProjectsHomeScreen(
     projects: List<SavedProjectSummary>,
+    updateState: AndroidUpdateUiState = AndroidUpdateUiState(),
+    onCheckForUpdates: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
+    onDismissUpdate: () -> Unit = {},
     onCreateNewProject: () -> Unit,
     onImportProjectBundle: () -> Unit = {},
     onExportProjectBundle: (SavedProjectSummary) -> Unit = {},
@@ -128,18 +137,27 @@ fun ProjectsHomeScreen(
                     )
                 }
                 Spacer(Modifier.width(6.dp))
-                Box(
+                Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(EdiColors.AccentTeal.copy(alpha = 0.16f))
                         .border(0.7.dp, EdiColors.AccentTeal.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .clickable(enabled = !updateState.isChecking && !updateState.isDownloading, onClick = onCheckForUpdates)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "v${BuildConfig.VERSION_NAME}",
                         color = EdiColors.AccentTeal,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Verificar atualização",
+                        tint = EdiColors.AccentTeal,
+                        modifier = Modifier.size(11.dp)
                     )
                 }
             }
@@ -148,6 +166,86 @@ fun ProjectsHomeScreen(
                 color = EdiColors.TextSecondary,
                 fontSize = 12.sp
             )
+        }
+
+        // 1B. In-App Auto-Update Banner (when a newer GitHub Release APK is available)
+        val availRelease = updateState.availableRelease
+        if (availRelease != null && !updateState.dismissed) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(EdiColors.BgPanel)
+                    .border(1.dp, EdiColors.AccentCyan.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = EdiColors.AccentCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Atualização disponível: v${availRelease.versionName}",
+                                color = EdiColors.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = updateState.errorMessage ?: updateState.statusText.ifBlank { "Toque para baixar e instalar automaticamente" },
+                                color = if (updateState.errorMessage != null) EdiColors.AccentRed else EdiColors.TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (!updateState.isDownloading) {
+                        IconButton(onClick = onDismissUpdate, modifier = Modifier.size(24.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Dispensar", tint = EdiColors.TextMuted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+
+                if (updateState.isDownloading) {
+                    LinearProgressIndicator(
+                        progress = { updateState.downloadProgress.coerceIn(0f, 1f) },
+                        color = EdiColors.AccentCyan,
+                        trackColor = EdiColors.BgCard,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                } else {
+                    Button(
+                        onClick = onInstallUpdate,
+                        colors = ButtonDefaults.buttonColors(containerColor = EdiColors.AccentCyan),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().height(36.dp)
+                    ) {
+                        Text(
+                            text = if (updateState.downloadedApkPath != null) "Instalar v${availRelease.versionName}" else "Atualizar Agora",
+                            color = Color.Black,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
         }
 
         // 2. CapCut-style Hero "+ Novo Projeto" Card

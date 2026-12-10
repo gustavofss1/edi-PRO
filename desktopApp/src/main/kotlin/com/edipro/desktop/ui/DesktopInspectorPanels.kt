@@ -67,6 +67,8 @@ fun DesktopInspectorPane(
             when (activeTool) {
                 DesktopToolTab.MEDIA -> MediaInspector(controller)
                 DesktopToolTab.EDIT -> EditInspector(controller)
+                DesktopToolTab.TRANSFORM -> TransformInspector(controller)
+                DesktopToolTab.CANVAS_BG -> CanvasBgInspector(controller)
                 DesktopToolTab.TRANSITION -> TransitionInspector(controller)
                 DesktopToolTab.TEXT -> TextInspector(controller)
                 DesktopToolTab.ANIMATION -> AnimationInspector(controller)

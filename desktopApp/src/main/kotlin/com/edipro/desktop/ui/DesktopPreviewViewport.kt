@@ -75,17 +75,18 @@ fun DesktopPreviewViewport(
     val previewKey = remember(
         state.playheadMs / 40L, // ~25 fps visual bucket keeps CPU light on Core i3
         state.aspectRatio,
+        state.canvasBackground,
         state.mainClips,
         state.overlayTracks,
         enhanceUi.compareOriginal,
         zoomHiResTier
     ) {
-        listOf(state.playheadMs / 40L, state.aspectRatio, state.mainClips, state.overlayTracks, enhanceUi.compareOriginal, zoomHiResTier)
+        listOf(state.playheadMs / 40L, state.aspectRatio, state.canvasBackground, state.mainClips, state.overlayTracks, enhanceUi.compareOriginal, zoomHiResTier)
     }
 
     var currentFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(previewKey) {
-        if (state.mainClips.isEmpty() && state.overlayTracks.all { it.items.isEmpty() }) {
+        if (state.mainClips.isEmpty() && state.overlayTracks.all { it.items.isEmpty() } && state.canvasBackground.isDefault()) {
             currentFrame = null
             return@LaunchedEffect
         }
@@ -175,13 +176,15 @@ fun DesktopPreviewViewport(
                             if (sel is SelectionTarget.OverlayItemTarget && activeTool != DesktopToolTab.RELIGHT) {
                                 val item = state.selectedOverlayItem()?.second ?: return@detectDragGestures
                                 change.consume()
+                                val localMs = (state.playheadMs - item.startMs).coerceIn(0L, state.effectiveDurationMs(item))
+                                val curPose = item.evaluateTransformAt(localMs)
                                 val dx = (dragAmount.x / viewportSize.width.coerceAtLeast(1).toFloat()) * 2f
                                 val dy = (dragAmount.y / viewportSize.height.coerceAtLeast(1).toFloat()) * 2f
                                 controller.updateOverlayTransform(
                                     trackId = sel.trackId,
                                     itemId = sel.itemId,
-                                    offsetX = item.offsetX + dx,
-                                    offsetY = item.offsetY + dy
+                                    offsetX = curPose.offsetX + dx,
+                                    offsetY = curPose.offsetY + dy
                                 )
                             } else if (previewZoom > 1.0f) {
                                 change.consume()

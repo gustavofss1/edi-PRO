@@ -80,6 +80,7 @@ import com.edipro.videoeditor.ui.components.AutoReframeToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
 import com.edipro.videoeditor.ui.components.BlendModeToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
+import com.edipro.videoeditor.ui.components.CanvasBackgroundToolPanel
 import com.edipro.videoeditor.ui.components.ChromaKeyToolPanel
 import com.edipro.videoeditor.ui.components.EnhanceToolPanel
 import com.edipro.videoeditor.ui.components.ExportProgressDialog
@@ -94,6 +95,7 @@ import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
 import com.edipro.videoeditor.ui.components.SmartCutToolPanel
 import com.edipro.videoeditor.ui.components.SpeedToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
+import com.edipro.videoeditor.ui.components.TransformToolPanel
 import com.edipro.videoeditor.ui.components.TransitionToolPanel
 import com.edipro.videoeditor.ui.components.TrimToolPanel
 import com.edipro.videoeditor.ui.components.VideoEffectsToolPanel
@@ -291,6 +293,34 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onFreeze = viewModel::freezeFrameAtPlayhead,
                     onDuplicate = viewModel::duplicateSelected,
                     onDelete = viewModel::deleteSelected,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.TRANSFORM -> {
+                    val transformCtx = viewModel.resolveActiveTransformContext(state)
+                    TransformToolPanel(
+                        transformContext = transformCtx,
+                        onUpdatePose = { ox, oy, sc, rot, op, eas ->
+                            viewModel.updateSelectedTransformPose(ox, oy, sc, rot, op, eas)
+                        },
+                        onUpdateGeometry = { fh, fv, cr ->
+                            viewModel.updateSelectedTransformGeometry(fh, fv, null, cr)
+                        },
+                        onRotate90Cw = viewModel::rotateSelected90Cw,
+                        onApplyCropPreset = viewModel::applySelectedCropPreset,
+                        onToggleKeyframe = viewModel::toggleTransformKeyframeAtPlayhead,
+                        onPrevKeyframe = viewModel::jumpToPreviousTransformKeyframe,
+                        onNextKeyframe = viewModel::jumpToNextTransformKeyframe,
+                        onClearKeyframes = viewModel::clearSelectedTransformKeyframes,
+                        onApplyKenBurnsPreset = viewModel::applyKenBurnsPreset,
+                        onReset = viewModel::resetSelectedTransform,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.CANVAS_BG -> CanvasBackgroundToolPanel(
+                    bg = state.canvasBackground,
+                    onUpdateBackground = { transform -> viewModel.updateCanvasBackground(transform = transform) },
                     onClose = viewModel::closeActiveTool
                 )
 

@@ -706,6 +706,28 @@ private fun MainTrackClipBlock(
             )
         }
 
+        // Transform keyframe diamonds along the bottom edge of MainClip bar
+        if (clip.transform.keyframes.isNotEmpty()) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val totalDur = effectiveDurationMs.coerceAtLeast(1L).toFloat()
+                clip.transform.keyframes.forEach { kf ->
+                    val fx = (kf.timeMs.toFloat() / totalDur).coerceIn(0f, 1f) * size.width
+                    val fy = size.height - 4.dp.toPx()
+                    val r = 3.5.dp.toPx()
+                    drawPath(
+                        path = Path().apply {
+                            moveTo(fx, fy - r)
+                            lineTo(fx + r, fy)
+                            lineTo(fx, fy + r)
+                            lineTo(fx - r, fy)
+                            close()
+                        },
+                        color = EdiColors.AccentAmber
+                    )
+                }
+            }
+        }
+
         // Clip title + AI Voice badge
         Row(
             modifier = Modifier
@@ -713,6 +735,39 @@ private fun MainTrackClipBlock(
                 .padding(horizontal = 5.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (clip.transform.keyframes.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentAmber)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("◆${clip.transform.keyframes.size}", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.transform.crop.isCropped()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentTeal)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("✂", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.transform.flipHorizontal || clip.transform.flipVertical || clip.transform.normalizedQuarterTurns() != 0) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentAmber)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("⇄", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
             if (!clip.enhancedAudioPath.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
@@ -1006,6 +1061,27 @@ private fun LayerTrackRow(
                         modifier = Modifier.fillMaxSize()
                     )
                 }
+                val effT = item.resolvedTransform()
+                if (effT.keyframes.isNotEmpty()) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val totalDur = effDurMs.coerceAtLeast(1L).toFloat()
+                        effT.keyframes.forEach { kf ->
+                            val fx = (kf.timeMs.toFloat() / totalDur).coerceIn(0f, 1f) * size.width
+                            val fy = size.height - 3.dp.toPx()
+                            val r = 2.8.dp.toPx()
+                            drawPath(
+                                path = Path().apply {
+                                    moveTo(fx, fy - r)
+                                    lineTo(fx + r, fy)
+                                    lineTo(fx, fy + r)
+                                    lineTo(fx - r, fy)
+                                    close()
+                                },
+                                color = EdiColors.AccentAmber
+                            )
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
@@ -1020,6 +1096,9 @@ private fun LayerTrackRow(
                     )
                     Spacer(Modifier.width(4.dp))
                     val prefix = buildString {
+                        if (effT.keyframes.isNotEmpty()) append("◆${effT.keyframes.size} ")
+                        if (effT.crop.isCropped()) append("✂ ")
+                        if (effT.flipHorizontal || effT.flipVertical || effT.normalizedQuarterTurns() != 0) append("⇄ ")
                         if (item.animation.isActive()) append("✦ ")
                         if (item.videoEffect.isActive()) append("FX ")
                         if (item.mask.isActive()) append("◐ ")

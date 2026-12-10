@@ -396,6 +396,7 @@ data class MainClip(
     val videoEffect: VideoEffectConfig = VideoEffectConfig(),
     val mask: MaskConfig = MaskConfig(),
     val chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
+    val transform: ClipTransformData = ClipTransformData(),
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
@@ -407,6 +408,9 @@ data class MainClip(
         } else {
             rawTrimDurationMs
         }
+
+    fun evaluateTransformAt(localTimeMs: Long): EvaluatedTransform =
+        transform.evaluateAt(localTimeMs)
 }
 
 /**
@@ -472,7 +476,8 @@ data class OverlayItem(
     val videoEffect: VideoEffectConfig = VideoEffectConfig(),
     val mask: MaskConfig = MaskConfig(),
     val blendMode: BlendModeType = BlendModeType.NORMAL,
-    val chromaKey: ChromaKeyConfig = ChromaKeyConfig()
+    val chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
+    val transform: ClipTransformData = ClipTransformData()
 ) {
     val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
@@ -486,6 +491,32 @@ data class OverlayItem(
 
     val endMs: Long
         get() = startMs + durationMs
+
+    fun resolvedTransform(): ClipTransformData =
+        if (!transform.isActive()) {
+            transform.copy(
+                baseOffsetX = offsetX,
+                baseOffsetY = offsetY,
+                baseScale = scale,
+                baseRotationDeg = rotationDeg,
+                baseOpacity = opacity
+            )
+        } else {
+            transform
+        }
+
+    fun evaluateTransformAt(localTimeMs: Long): EvaluatedTransform {
+        if (!transform.isActive()) {
+            return EvaluatedTransform(
+                offsetX = offsetX,
+                offsetY = offsetY,
+                scale = scale,
+                rotationDeg = rotationDeg,
+                opacity = opacity
+            )
+        }
+        return transform.evaluateAt(localTimeMs)
+    }
 }
 
 /**
@@ -518,6 +549,8 @@ sealed interface TrackReference {
 enum class ActiveToolTab(val label: String) {
     NONE(""),
     TRIM("Recortar"),
+    TRANSFORM("Transformar"),
+    CANVAS_BG("Fundo Tela"),
     TRANSITION("Transição"),
     SMART_CUT("Corte IA"),
     SPEED("Velocidade"),
@@ -663,6 +696,7 @@ data class ProjectState(
     val mainTrackVolume: VolumeAutomation = VolumeAutomation(),
     val audioTrackVolume: VolumeAutomation = VolumeAutomation(),
     val projectSpeed: SpeedAutomation = SpeedAutomation(),
+    val canvasBackground: CanvasBackgroundConfig = CanvasBackgroundConfig(),
     val beatMarkersMs: List<Long> = emptyList(),
     val playheadMs: Long = 0L,
     val isPlaying: Boolean = false,

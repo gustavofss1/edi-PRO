@@ -6,13 +6,20 @@ import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.BackgroundCutoutData
 import com.edipro.videoeditor.model.BgRemovalModelVariant
 import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.CanvasBackgroundConfig
+import com.edipro.videoeditor.model.CanvasBackgroundMode
+import com.edipro.videoeditor.model.CanvasGradientPreset
 import com.edipro.videoeditor.model.ChromaKeyConfig
+import com.edipro.videoeditor.model.ClipTransformData
 import com.edipro.videoeditor.model.ClipTransition
 import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.ColorGradePreset
+import com.edipro.videoeditor.model.CropAspectPreset
+import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MainClipFitMode
 import com.edipro.videoeditor.model.MaskConfig
 import com.edipro.videoeditor.model.MaskShapeType
 import com.edipro.videoeditor.model.MediaKind
@@ -44,6 +51,8 @@ import com.edipro.videoeditor.model.StemSeparationData
 import com.edipro.videoeditor.model.SuperResModelVariant
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.TransformEasing
+import com.edipro.videoeditor.model.TransformKeyframe
 import com.edipro.videoeditor.model.VideoEffectConfig
 import com.edipro.videoeditor.model.VideoEffectType
 import com.edipro.videoeditor.model.VideoEnhanceData
@@ -94,6 +103,9 @@ object ProjectSerializer {
             put("mainTrackVolume", encodeVolume(state.mainTrackVolume))
             put("audioTrackVolume", encodeVolume(state.audioTrackVolume))
             put("projectSpeed", encodeSpeed(state.projectSpeed))
+            if (!state.canvasBackground.isDefault()) {
+                put("canvasBackground", encodeCanvasBackground(state.canvasBackground))
+            }
 
             put("mainClips", buildJsonArray { state.mainClips.forEach { add(encodeMainClip(it)) } })
             put("audioClips", buildJsonArray { state.audioClips.forEach { add(encodeAudioClip(it)) } })
@@ -141,6 +153,7 @@ object ProjectSerializer {
             mainTrackVolume = root.obj("mainTrackVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
             audioTrackVolume = root.obj("audioTrackVolume")?.let(::decodeVolume) ?: VolumeAutomation(),
             projectSpeed = root.obj("projectSpeed")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            canvasBackground = root.obj("canvasBackground")?.let(::decodeCanvasBackground) ?: CanvasBackgroundConfig(),
             beatMarkersMs = beatMarkers,
             playheadMs = playheadMs,
             isPlaying = false,
@@ -561,6 +574,7 @@ object ProjectSerializer {
         if (c.videoEffect.isActive()) put("videoEffect", encodeVideoEffect(c.videoEffect))
         if (c.mask.isActive()) put("mask", encodeMask(c.mask))
         if (c.chromaKey.isActive()) put("chromaKey", encodeChromaKey(c.chromaKey))
+        if (c.transform.isActive()) put("transform", encodeTransform(c.transform))
         put("thumbnailPaths", buildJsonArray { c.thumbnailPaths.forEach { add(JsonPrimitive(it)) } })
     }
 
@@ -602,6 +616,7 @@ object ProjectSerializer {
             videoEffect = obj.obj("videoEffect")?.let(::decodeVideoEffect) ?: VideoEffectConfig(),
             mask = obj.obj("mask")?.let(::decodeMask) ?: MaskConfig(),
             chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig(),
+            transform = obj.obj("transform")?.let(::decodeTransform) ?: ClipTransformData(),
             thumbnailPaths = thumbs
         )
     }
@@ -709,6 +724,7 @@ object ProjectSerializer {
         if (item.mask.isActive()) put("mask", encodeMask(item.mask))
         if (item.blendMode != BlendModeType.NORMAL) put("blendMode", item.blendMode.name)
         if (item.chromaKey.isActive()) put("chromaKey", encodeChromaKey(item.chromaKey))
+        if (item.transform.isActive()) put("transform", encodeTransform(item.transform))
     }
 
     private fun decodeOverlayItem(obj: JsonObject): OverlayItem {
@@ -720,6 +736,18 @@ object ProjectSerializer {
             rawEnd = obj.long("trimEndMs", sourceDur),
             maxDur = maxAllowed
         )
+        val ox = obj.dbl("offsetX", 0.0).toFloat()
+        val oy = obj.dbl("offsetY", 0.0).toFloat()
+        val sc = obj.dbl("scale", 1.0).toFloat()
+        val rot = obj.dbl("rotationDeg", 0.0).toFloat()
+        val op = obj.dbl("opacity", 1.0).toFloat()
+        val decodedTransform = obj.obj("transform")?.let(::decodeTransform) ?: ClipTransformData(
+            baseOffsetX = ox,
+            baseOffsetY = oy,
+            baseScale = sc,
+            baseRotationDeg = rot,
+            baseOpacity = op
+        )
         return OverlayItem(
             id = obj.str("id").ifBlank { newEdiId() },
             type = type,
@@ -729,11 +757,11 @@ object ProjectSerializer {
             sourceDurationMs = sourceDur,
             trimStartMs = safeStart,
             trimEndMs = safeEnd,
-            offsetX = obj.dbl("offsetX", 0.0).toFloat(),
-            offsetY = obj.dbl("offsetY", 0.0).toFloat(),
-            scale = obj.dbl("scale", 1.0).toFloat(),
-            rotationDeg = obj.dbl("rotationDeg", 0.0).toFloat(),
-            opacity = obj.dbl("opacity", 1.0).toFloat(),
+            offsetX = ox,
+            offsetY = oy,
+            scale = sc,
+            rotationDeg = rot,
+            opacity = op,
             textStyle = obj.obj("textStyle")?.let(::decodeTextStyle),
             volumeAutomation = obj.obj("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
             speedAutomation = obj.obj("speedAutomation")?.let(::decodeSpeed) ?: SpeedAutomation(),
@@ -752,7 +780,8 @@ object ProjectSerializer {
             videoEffect = obj.obj("videoEffect")?.let(::decodeVideoEffect) ?: VideoEffectConfig(),
             mask = obj.obj("mask")?.let(::decodeMask) ?: MaskConfig(),
             blendMode = enumOrDefault(obj.str("blendMode"), BlendModeType.NORMAL),
-            chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig()
+            chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig(),
+            transform = decodedTransform
         )
     }
 
@@ -838,6 +867,104 @@ object ProjectSerializer {
         smoothness = obj.dbl("smoothness", 0.14).toFloat().coerceIn(0f, 1f),
         spillSuppression = obj.dbl("spillSuppression", 0.45).toFloat().coerceIn(0f, 1f),
         shadowProtection = obj.dbl("shadowProtection", 0.20).toFloat().coerceIn(0f, 1f)
+    )
+
+    private fun encodeTransform(t: ClipTransformData): JsonObject = buildJsonObject {
+        put("baseOffsetX", t.baseOffsetX.toDouble())
+        put("baseOffsetY", t.baseOffsetY.toDouble())
+        put("baseScale", t.baseScale.toDouble())
+        put("baseRotationDeg", t.baseRotationDeg.toDouble())
+        put("baseOpacity", t.baseOpacity.toDouble())
+        if (t.flipHorizontal) put("flipHorizontal", true)
+        if (t.flipVertical) put("flipVertical", true)
+        val turns = t.normalizedQuarterTurns()
+        if (turns != 0) put("rotateQuarterTurns", turns)
+        val safeCrop = t.crop.sanitized()
+        if (safeCrop.isCropped() || safeCrop.aspectPreset != CropAspectPreset.ORIGINAL) {
+            put("crop", buildJsonObject {
+                put("left", safeCrop.left.toDouble())
+                put("top", safeCrop.top.toDouble())
+                put("right", safeCrop.right.toDouble())
+                put("bottom", safeCrop.bottom.toDouble())
+                put("aspectPreset", safeCrop.aspectPreset.name)
+            })
+        }
+        if (t.keyframes.isNotEmpty()) {
+            put("keyframes", buildJsonArray {
+                t.keyframes.sortedBy { it.timeMs }.forEach { kf ->
+                    add(buildJsonObject {
+                        put("t", kf.timeMs)
+                        put("ox", kf.offsetX.toDouble())
+                        put("oy", kf.offsetY.toDouble())
+                        put("s", kf.scale.toDouble())
+                        put("r", kf.rotationDeg.toDouble())
+                        put("op", kf.opacity.toDouble())
+                        put("e", kf.easing.name)
+                    })
+                }
+            })
+        }
+    }
+
+    private fun decodeTransform(obj: JsonObject): ClipTransformData {
+        val cropObj = obj.obj("crop")
+        val crop = if (cropObj == null) {
+            CropRectConfig()
+        } else {
+            CropRectConfig(
+                left = cropObj.dbl("left", 0.0).toFloat(),
+                top = cropObj.dbl("top", 0.0).toFloat(),
+                right = cropObj.dbl("right", 1.0).toFloat(),
+                bottom = cropObj.dbl("bottom", 1.0).toFloat(),
+                aspectPreset = enumOrDefault(cropObj.str("aspectPreset"), CropAspectPreset.ORIGINAL)
+            ).sanitized()
+        }
+        val kfs = obj.arr("keyframes")?.mapNotNull { el ->
+            val ko = el.asObjOrNull() ?: return@mapNotNull null
+            TransformKeyframe(
+                timeMs = ko.long("t", 0L).coerceAtLeast(0L),
+                offsetX = ko.dbl("ox", 0.0).toFloat().coerceIn(-2f, 2f),
+                offsetY = ko.dbl("oy", 0.0).toFloat().coerceIn(-2f, 2f),
+                scale = ko.dbl("s", 1.0).toFloat().coerceIn(0.05f, 6f),
+                rotationDeg = ko.dbl("r", 0.0).toFloat(),
+                opacity = ko.dbl("op", 1.0).toFloat().coerceIn(0f, 1f),
+                easing = enumOrDefault(ko.str("e"), TransformEasing.EASE_IN_OUT)
+            )
+        }?.sortedBy { it.timeMs } ?: emptyList()
+        return ClipTransformData(
+            baseOffsetX = obj.dbl("baseOffsetX", 0.0).toFloat().coerceIn(-2f, 2f),
+            baseOffsetY = obj.dbl("baseOffsetY", 0.0).toFloat().coerceIn(-2f, 2f),
+            baseScale = obj.dbl("baseScale", 1.0).toFloat().coerceIn(0.05f, 6f),
+            baseRotationDeg = obj.dbl("baseRotationDeg", 0.0).toFloat(),
+            baseOpacity = obj.dbl("baseOpacity", 1.0).toFloat().coerceIn(0f, 1f),
+            flipHorizontal = obj.bool("flipHorizontal", false),
+            flipVertical = obj.bool("flipVertical", false),
+            rotateQuarterTurns = obj.int("rotateQuarterTurns", 0),
+            crop = crop,
+            keyframes = kfs
+        )
+    }
+
+    private fun encodeCanvasBackground(bg: CanvasBackgroundConfig): JsonObject = buildJsonObject {
+        put("mode", bg.mode.name)
+        put("fitMode", bg.fitMode.name)
+        put("solidColorArgb", bg.solidColorArgb)
+        put("gradientStartArgb", bg.gradientStartArgb)
+        put("gradientEndArgb", bg.gradientEndArgb)
+        put("gradientAngleDeg", bg.gradientAngleDeg.toDouble())
+        put("blurIntensity", bg.blurIntensity.toDouble())
+        put("fitPaddingFraction", bg.fitPaddingFraction.toDouble())
+    }
+
+    private fun decodeCanvasBackground(obj: JsonObject): CanvasBackgroundConfig = CanvasBackgroundConfig(
+        mode = enumOrDefault(obj.str("mode"), CanvasBackgroundMode.BLACK),
+        fitMode = enumOrDefault(obj.str("fitMode"), MainClipFitMode.FILL),
+        solidColorArgb = obj.long("solidColorArgb", 0xFF121622L),
+        gradientStartArgb = obj.long("gradientStartArgb", CanvasGradientPreset.OCEAN_DEEP.startColorArgb),
+        gradientEndArgb = obj.long("gradientEndArgb", CanvasGradientPreset.OCEAN_DEEP.endColorArgb),
+        gradientAngleDeg = obj.dbl("gradientAngleDeg", 135.0).toFloat(),
+        blurIntensity = obj.dbl("blurIntensity", 0.68).toFloat().coerceIn(0f, 1f),
+        fitPaddingFraction = obj.dbl("fitPaddingFraction", 0.0).toFloat().coerceIn(0f, 0.25f)
     )
 
     private fun kotlinx.serialization.json.JsonElement.asObjOrNull(): JsonObject? = this as? JsonObject

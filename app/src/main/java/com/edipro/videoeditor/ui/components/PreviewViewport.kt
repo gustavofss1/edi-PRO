@@ -83,6 +83,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.edipro.videoeditor.R
@@ -93,9 +94,13 @@ import com.edipro.videoeditor.export.AndroidVisualFxHelper
 import com.edipro.videoeditor.fonts.FontCatalog
 import com.edipro.videoeditor.model.ActiveToolTab
 import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.CanvasBackgroundConfig
+import com.edipro.videoeditor.model.CanvasBackgroundMode
 import com.edipro.videoeditor.model.ChromaKeyConfig
 import com.edipro.videoeditor.model.ClipTransitionType
+import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MainClipFitMode
 import com.edipro.videoeditor.model.MaskConfig
 import com.edipro.videoeditor.model.MaskShapeType
 import com.edipro.videoeditor.model.MediaKind
@@ -378,6 +383,7 @@ private fun VisualFxPreviewImage(
     enhance: VideoEnhanceData? = null,
     videoEffect: VideoEffectConfig = VideoEffectConfig(),
     mask: MaskConfig = MaskConfig(),
+    crop: CropRectConfig = CropRectConfig(),
     localOutputTimeMs: Long = 0L,
     contentDescription: String?,
     contentScale: ContentScale,
@@ -389,8 +395,11 @@ private fun VisualFxPreviewImage(
     val frameBucket = sourceVideoFrameMs?.div(40L) ?: -1L
     val timeBucket = localOutputTimeMs / 40L
     val relightSig = relight?.takeIf { it.enabled }?.visualSignature(localOutputTimeMs) ?: "rl0"
+    val safeCrop = crop.sanitized()
+    val cropSig = if (safeCrop.isCropped()) "${safeCrop.left}:${safeCrop.top}:${safeCrop.right}:${safeCrop.bottom}" else "c0"
     val cacheKey = buildString {
         append(srcKey).append('|').append(frameBucket)
+        append('|').append(cropSig)
         append('|').append(chromaKey.visualSignature())
         append('|').append(relightSig)
         append('|').append(depthPath ?: "nd")
@@ -424,8 +433,19 @@ private fun VisualFxPreviewImage(
                     }
                 } ?: return@runCatching null
 
-                val outBmp = AndroidVisualFxHelper.applyClipVisualFx(
+                // Crop ONLY here; Compose graphicsLayer applies flip & 90° rotate so orientation is never double-applied
+                val croppedBmp = AndroidVisualFxHelper.applyCropFlipRotateBitmap(
                     src = srcBmp,
+                    crop = safeCrop,
+                    flipH = false,
+                    flipV = false,
+                    rotateQuarterTurns = 0,
+                    recycleInput = ownSrc
+                )
+                val ownsCropped = croppedBmp !== srcBmp || ownSrc
+
+                val outBmp = AndroidVisualFxHelper.applyClipVisualFx(
+                    src = croppedBmp,
                     chromaKey = chromaKey,
                     relight = relight?.takeIf { it.enabled },
                     relightDepthPath = depthPath,
@@ -433,7 +453,7 @@ private fun VisualFxPreviewImage(
                     videoEffect = videoEffect,
                     mask = mask,
                     localTimeMs = localOutputTimeMs,
-                    recycleInput = ownSrc
+                    recycleInput = ownsCropped
                 )
                 outBmp.asImageBitmap()
             }.getOrNull()
@@ -453,6 +473,113 @@ private fun VisualFxPreviewImage(
             colorFilter = colorFilter,
             modifier = modifier
         )
+    }
+}
+
+@Composable
+private fun CanvasBackgroundPreviewLayer(
+    bg: CanvasBackgroundConfig,
+    activeMain: MainClip?,
+    activeMainStartMs: Long,
+    activeMainLocalMs: Long,
+    state: ProjectState,
+    modifier: Modifier = Modifier
+) {
+    when (bg.mode) {
+        CanvasBackgroundMode.BLACK -> {
+            Box(modifier = modifier.background(Color.Black))
+        }
+        CanvasBackgroundMode.COLOR -> {
+            Box(modifier = modifier.background(Color(bg.solidColorArgb or 0xFF000000L)))
+        }
+        CanvasBackgroundMode.GRADIENT -> {
+            val gradBmp = remember(bg.gradientStartArgb, bg.gradientEndArgb, bg.gradientAngleDeg) {
+                val px = VisualFxProcessor.renderGradientBackgroundPixels(
+                    width = 96,
+                    height = 96,
+                    startColorArgb = bg.gradientStartArgb,
+                    endColorArgb = bg.gradientEndArgb,
+                    angleDeg = bg.gradientAngleDeg
+                )
+                Bitmap.createBitmap(px, 96, 96, Bitmap.Config.ARGB_8888).asImageBitmap()
+            }
+            Image(
+                bitmap = gradBmp,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = modifier
+            )
+        }
+        CanvasBackgroundMode.BLUR -> {
+            val context = LocalContext.current
+            if (activeMain == null) {
+                Box(modifier = modifier.background(Color(0xFF141923)))
+                return
+            }
+            val bucketMs = if (activeMain.kind == MediaKind.IMAGE) {
+                0L
+            } else {
+                val srcOff = state.mapOutputToSourceOffsetMs(
+                    clipSpeed = activeMain.speedAutomation,
+                    rawSourceDurationMs = activeMain.rawTrimDurationMs,
+                    clipStartMs = activeMainStartMs,
+                    localOutputMs = activeMainLocalMs
+                )
+                val step = if (state.isPlaying) 200L else 40L
+                ((activeMain.trimStartMs + srcOff) / step) * step
+            }
+            val cacheKey = "canvas_blur|${activeMain.id}|${activeMain.uriString}|$bucketMs|${bg.blurIntensity}|${state.aspectRatio.name}"
+            var blurImg by remember { mutableStateOf<ImageBitmap?>(visualFxFrameCache.get(cacheKey)) }
+            LaunchedEffect(cacheKey) {
+                val cached = visualFxFrameCache.get(cacheKey)
+                if (cached != null) {
+                    blurImg = cached
+                    return@LaunchedEffect
+                }
+                val computed = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val bmp = if (activeMain.kind == MediaKind.IMAGE) {
+                            decodePreviewUriBitmap(context, activeMain.uriString.toUri(), maxDim = 220)
+                        } else {
+                            decodePreviewVideoFrame(context, activeMain.uriString.toUri(), bucketMs, maxDim = 200)
+                        } ?: return@runCatching null
+                        try {
+                            val argb = if (bmp.config == Bitmap.Config.ARGB_8888) bmp else bmp.copy(Bitmap.Config.ARGB_8888, false)
+                            val w = argb.width.coerceAtLeast(1)
+                            val h = argb.height.coerceAtLeast(1)
+                            val px = IntArray(w * h)
+                            argb.getPixels(px, 0, w, 0, 0, w, h)
+                            if (argb !== bmp) argb.recycle()
+                            val blurBuf = VisualFxProcessor.renderSoftBlurSmall(
+                                srcArgb = px,
+                                srcW = w,
+                                srcH = h,
+                                targetW = state.aspectRatio.widthRatio * 100,
+                                targetH = state.aspectRatio.heightRatio * 100,
+                                blurIntensity = bg.blurIntensity
+                            )
+                            Bitmap.createBitmap(blurBuf.pixels, blurBuf.width, blurBuf.height, Bitmap.Config.ARGB_8888).asImageBitmap()
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }.getOrNull()
+                }
+                if (computed != null) {
+                    visualFxFrameCache.put(cacheKey, computed)
+                    blurImg = computed
+                }
+            }
+            if (blurImg != null) {
+                Image(
+                    bitmap = blurImg!!,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = modifier
+                )
+            } else {
+                Box(modifier = modifier.background(Color(0xFF141923)))
+            }
+        }
     }
 }
 
@@ -823,14 +950,30 @@ fun PreviewViewport(
             val canvasWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
             val canvasHeightPx = with(LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-            // 1. Main Track layer (bottom z-order) with optional live AI Auto-Reframe virtual gimbal & Phase 2 FX
+            // 0. Canvas Backdrop (Black, Blur, Solid Color, Gradient)
+            if (activeMain != null || !state.canvasBackground.isDefault()) {
+                CanvasBackgroundPreviewLayer(
+                    bg = state.canvasBackground,
+                    activeMain = activeMain,
+                    activeMainStartMs = activeMainPair?.second ?: 0L,
+                    activeMainLocalMs = activeMainLocalMs,
+                    state = state,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // 1. Main Track layer (bottom z-order) with Phase 3 Transform/Crop/Fit + Auto-Reframe + Phase 2 FX
             val activeMainRelight = activeMain?.relight?.takeIf { it.enabled }
             val activeMainEnhance = if (!compareOriginalEnhance) activeMain?.enhance?.takeIf { it.enabled } else null
             val activeMainReframe = activeMain?.reframe?.takeIf { it.isMeaningful() }
             val activeMainFx = activeMain?.videoEffect ?: VideoEffectConfig()
             val activeMainMask = activeMain?.mask ?: MaskConfig()
             val activeMainChroma = activeMain?.chromaKey ?: ChromaKeyConfig()
-            val activeMainNeedsPixelFx = activeMainFx.isActive() || activeMainChroma.isActive()
+            val activeMainPose = activeMain?.evaluateTransformAt(activeMainLocalMs)
+            val activeMainCrop = activeMainPose?.crop ?: CropRectConfig()
+            val activeMainNeedsPixelFx = activeMainFx.isActive() || activeMainChroma.isActive() || activeMainCrop.isCropped()
+            val mainContentScale = if (state.canvasBackground.fitMode == MainClipFitMode.FIT) ContentScale.Fit else ContentScale.Crop
+            val mainFitPad = if (state.canvasBackground.fitMode == MainClipFitMode.FIT) state.canvasBackground.fitPaddingFraction.coerceIn(0f, 0.25f) else 0f
 
             val reframeTransform = activeMainReframe?.let { rf ->
                 val pose = rf.evaluateAt(activeMainLocalMs)
@@ -870,11 +1013,26 @@ fun PreviewViewport(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
+                        if (mainFitPad > 0f) {
+                            val padFactor = (1f - mainFitPad * 2f).coerceIn(0.4f, 1f)
+                            scaleX *= padFactor
+                            scaleY *= padFactor
+                        }
                         if (reframeTransform != null) {
-                            scaleX = reframeTransform.first
-                            scaleY = reframeTransform.first
+                            scaleX *= reframeTransform.first
+                            scaleY *= reframeTransform.first
                             translationX = reframeTransform.second
                             translationY = reframeTransform.third
+                        }
+                        if (activeMainPose != null) {
+                            val flipSX = if (activeMainPose.flipHorizontal) -1f else 1f
+                            val flipSY = if (activeMainPose.flipVertical) -1f else 1f
+                            scaleX *= activeMainPose.scale * flipSX
+                            scaleY *= activeMainPose.scale * flipSY
+                            translationX += activeMainPose.offsetX * canvasWidthPx * 0.5f
+                            translationY += activeMainPose.offsetY * canvasHeightPx * 0.5f
+                            rotationZ += activeMainPose.totalRotationDeg()
+                            alpha *= activeMainPose.opacity.coerceIn(0f, 1f)
                         }
                         if (shakeTransform != null) {
                             scaleX *= shakeTransform.third
@@ -958,7 +1116,9 @@ fun PreviewViewport(
                     // Background behind the cutout person + held object
                     when (cutout.bgMode) {
                         com.edipro.videoeditor.model.CutoutBackgroundMode.TRANSPARENT -> {
-                            CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                            if (state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                                CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                            }
                         }
                         com.edipro.videoeditor.model.CutoutBackgroundMode.SOLID_COLOR -> {
                             Box(modifier = Modifier.fillMaxSize().background(Color(cutout.bgColorArgb)))
@@ -990,7 +1150,7 @@ fun PreviewViewport(
                         }
                     }
 
-                    // Cutout foreground (optionally chroma-keyed, 3D relit, FX, & color graded!)
+                    // Cutout foreground (optionally crop, chroma-keyed, 3D relit, FX, & color graded!)
                     if (!cutoutPath.isNullOrBlank()) {
                         val depthPath = activeMainRelight?.let { rl ->
                             val depthLookupMs = if (activeMain.kind == MediaKind.VIDEO && rl.isVideoSequence) {
@@ -1011,9 +1171,10 @@ fun PreviewViewport(
                                 relight = activeMainRelight,
                                 depthPath = depthPath,
                                 videoEffect = activeMainFx,
+                                crop = activeMainCrop,
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
-                                contentScale = ContentScale.Crop,
+                                contentScale = mainContentScale,
                                 colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1025,7 +1186,7 @@ fun PreviewViewport(
                                 relight = activeMainRelight,
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
-                                contentScale = ContentScale.Crop,
+                                contentScale = mainContentScale,
                                 colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1033,7 +1194,7 @@ fun PreviewViewport(
                             SmoothFrameSequenceImage(
                                 framePath = cutoutPath,
                                 contentDescription = activeMain.displayName,
-                                contentScale = ContentScale.Crop,
+                                contentScale = mainContentScale,
                                 colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1055,7 +1216,9 @@ fun PreviewViewport(
                             ?: activeMainRelight.resolveSourceFramePath(relightLookupMs)
                     } else null
                     val depthPath = activeMainRelight.resolveDepthFramePath(relightLookupMs)
-                    if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    if (activeMainChroma.isActive() && state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                        CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    }
                     if (activeMainNeedsPixelFx) {
                         VisualFxPreviewImage(
                             sourcePath = srcFramePath,
@@ -1064,9 +1227,10 @@ fun PreviewViewport(
                             relight = activeMainRelight,
                             depthPath = depthPath,
                             videoEffect = activeMainFx,
+                            crop = activeMainCrop,
                             localOutputTimeMs = activeMainLocalMs,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1078,22 +1242,25 @@ fun PreviewViewport(
                             relight = activeMainRelight,
                             localOutputTimeMs = activeMainLocalMs,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
                 !activeMainUpscalePath.isNullOrBlank() -> {
-                    if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    if (activeMainChroma.isActive() && state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                        CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    }
                     if (activeMainNeedsPixelFx) {
                         VisualFxPreviewImage(
                             sourcePath = activeMainUpscalePath,
                             chromaKey = activeMainChroma,
                             videoEffect = activeMainFx,
+                            crop = activeMainCrop,
                             localOutputTimeMs = activeMainLocalMs,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1101,7 +1268,7 @@ fun PreviewViewport(
                         SmoothFrameSequenceImage(
                             framePath = activeMainUpscalePath,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1117,16 +1284,19 @@ fun PreviewViewport(
                 activeMainRife != null -> {
                     val rifePath = activeMainRife.resolveFramePath(activeMainLocalMs)
                     if (!rifePath.isNullOrBlank()) {
-                        if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        if (activeMainChroma.isActive() && state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                            CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        }
                         if (activeMainNeedsPixelFx) {
                             VisualFxPreviewImage(
                                 sourcePath = rifePath,
                                 chromaKey = activeMainChroma,
                                 relight = activeMainRelight,
                                 videoEffect = activeMainFx,
+                                crop = activeMainCrop,
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
-                                contentScale = ContentScale.Crop,
+                                contentScale = mainContentScale,
                                 colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1138,7 +1308,7 @@ fun PreviewViewport(
                                 relight = activeMainRelight,
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
-                                contentScale = ContentScale.Crop,
+                                contentScale = mainContentScale,
                                 colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1146,7 +1316,7 @@ fun PreviewViewport(
                             SmoothFrameSequenceImage(
                                 framePath = rifePath,
                                 contentDescription = activeMain.displayName,
-                                contentScale = ContentScale.Crop,
+                                contentScale = mainContentScale,
                                 colorFilter = activeMainColorFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1164,21 +1334,29 @@ fun PreviewViewport(
                         val safeMin = minOf(activeMain.trimStartMs, activeMain.trimEndMs).coerceAtLeast(0L)
                         val safeMax = maxOf(activeMain.trimStartMs, activeMain.trimEndMs).coerceAtLeast(safeMin)
                         val frameMs = (safeMin + srcOff).coerceIn(safeMin, safeMax)
-                        if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        if (activeMainChroma.isActive() && state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                            CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        }
                         VisualFxPreviewImage(
                             sourceUriString = activeMain.uriString,
                             sourceVideoFrameMs = frameMs,
                             chromaKey = activeMainChroma,
                             relight = activeMainRelight,
                             videoEffect = activeMainFx,
+                            crop = activeMainCrop,
                             localOutputTimeMs = activeMainLocalMs,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
                         mainUsedExoPlayer = true
+                        val desiredResizeMode = if (state.canvasBackground.fitMode == MainClipFitMode.FIT) {
+                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        } else {
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        }
                         AndroidView(
                             factory = { ctx ->
                                 (LayoutInflater.from(ctx).inflate(R.layout.view_edipro_player, null) as PlayerView).apply {
@@ -1186,11 +1364,13 @@ fun PreviewViewport(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
+                                    resizeMode = desiredResizeMode
                                     player = exoPlayer
                                 }
                             },
                             update = { view ->
                                 if (view.player != exoPlayer) view.player = exoPlayer
+                                if (view.resizeMode != desiredResizeMode) view.resizeMode = desiredResizeMode
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1211,15 +1391,18 @@ fun PreviewViewport(
                     }
                 }
                 activeMain.kind == MediaKind.IMAGE -> {
-                    if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    if (activeMainChroma.isActive() && state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                        CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    }
                     if (activeMainNeedsPixelFx) {
                         VisualFxPreviewImage(
                             sourceUriString = activeMain.uriString,
                             chromaKey = activeMainChroma,
                             videoEffect = activeMainFx,
+                            crop = activeMainCrop,
                             localOutputTimeMs = activeMainLocalMs,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1227,7 +1410,7 @@ fun PreviewViewport(
                         AsyncImage(
                             model = activeMain.uriString,
                             contentDescription = activeMain.displayName,
-                            contentScale = ContentScale.Crop,
+                            contentScale = mainContentScale,
                             colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1486,10 +1669,13 @@ private fun OverlayCanvasItem(
     onTransform: (dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit
 ) {
     val anim = MotionMath.evaluateOverlayAnimation(item.animation, itemLocalMs, itemEffectiveDurationMs)
-    val transX = (item.offsetX + anim.offsetXDelta) * (canvasWidthPx * 0.5f)
-    val transY = (item.offsetY + anim.offsetYDelta) * (canvasHeightPx * 0.5f)
-    val effScale = (item.scale * anim.scaleMul).coerceIn(0.02f, 6f)
-    val effAlpha = (item.opacity * anim.alphaMul).coerceIn(0f, 1f)
+    val pose = item.evaluateTransformAt(itemLocalMs)
+    val transX = (pose.offsetX + anim.offsetXDelta) * (canvasWidthPx * 0.5f)
+    val transY = (pose.offsetY + anim.offsetYDelta) * (canvasHeightPx * 0.5f)
+    val effScale = (pose.scale * anim.scaleMul).coerceIn(0.02f, 6f)
+    val effAlpha = (pose.opacity * anim.alphaMul).coerceIn(0f, 1f)
+    val flipSX = if (pose.flipHorizontal) -1f else 1f
+    val flipSY = if (pose.flipVertical) -1f else 1f
     val blendPaint = remember(item.blendMode) {
         if (item.blendMode != BlendModeType.NORMAL) {
             Paint().apply { blendMode = toComposeBlendMode(item.blendMode) }
@@ -1503,9 +1689,9 @@ private fun OverlayCanvasItem(
             .graphicsLayer(
                 translationX = transX,
                 translationY = transY,
-                scaleX = effScale,
-                scaleY = effScale,
-                rotationZ = item.rotationDeg + anim.rotationDeltaDeg
+                scaleX = effScale * flipSX,
+                scaleY = effScale * flipSY,
+                rotationZ = pose.totalRotationDeg() + anim.rotationDeltaDeg
             )
             .then(
                 if (blendPaint != null) {
@@ -1540,7 +1726,7 @@ private fun OverlayCanvasItem(
         val activeEnhance = if (!compareOriginalEnhance) item.enhance?.takeIf { it.enabled } else null
         val itemColorFilter = buildComposeColorFilter(activeEnhance)
         val upscalePath = activeEnhance?.resolveUpscaledFramePath(itemEnhanceLookupMs)
-        val hasPhase2PixelFx = item.chromaKey.isActive() || item.videoEffect.isActive() || item.mask.isActive()
+        val hasPhase2PixelFx = item.chromaKey.isActive() || item.videoEffect.isActive() || item.mask.isActive() || pose.crop.isCropped()
 
         when (item.type) {
             OverlayType.TEXT -> {
@@ -1561,6 +1747,7 @@ private fun OverlayCanvasItem(
                         depthPath = activeRelight?.resolveDepthFramePath(0L),
                         videoEffect = item.videoEffect,
                         mask = item.mask,
+                        crop = pose.crop,
                         localOutputTimeMs = itemLocalMs,
                         contentDescription = item.displayName,
                         contentScale = ContentScale.Fit,
@@ -1611,6 +1798,7 @@ private fun OverlayCanvasItem(
                         depthPath = relightDepthPath,
                         videoEffect = item.videoEffect,
                         mask = item.mask,
+                        crop = pose.crop,
                         localOutputTimeMs = itemLocalMs,
                         contentDescription = item.displayName,
                         contentScale = if (!cutoutPath.isNullOrBlank()) ContentScale.Fit else ContentScale.Crop,

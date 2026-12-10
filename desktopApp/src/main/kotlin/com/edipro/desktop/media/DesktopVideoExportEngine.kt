@@ -6,10 +6,14 @@ import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.ai.VisualFxProcessor
 import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.CanvasBackgroundConfig
+import com.edipro.videoeditor.model.CanvasBackgroundMode
 import com.edipro.videoeditor.model.ChromaKeyConfig
 import com.edipro.videoeditor.model.ClipTransitionType
+import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MainClipFitMode
 import com.edipro.videoeditor.model.MaskConfig
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.MotionMath
@@ -221,12 +225,100 @@ object DesktopFrameCompositor {
         dstCanvas.setRGB(0, 0, w, h, dstPx, 0, w)
     }
 
+    fun applyCropFlipRotateBufferedImage(
+        src: BufferedImage,
+        crop: CropRectConfig = CropRectConfig(),
+        flipH: Boolean = false,
+        flipV: Boolean = false,
+        quarterTurns: Int = 0
+    ): BufferedImage {
+        val turns = ((quarterTurns % 4) + 4) % 4
+        if (!crop.isCropped() && !flipH && !flipV && turns == 0) {
+            return src
+        }
+        val argb = DesktopMediaEngine.toArgb(src)
+        val w = argb.width.coerceAtLeast(1)
+        val h = argb.height.coerceAtLeast(1)
+        val px = IntArray(w * h)
+        argb.getRGB(0, 0, w, h, px, 0, w)
+        val res = VisualFxProcessor.cropAndFlipPixels(
+            srcArgb = px,
+            srcW = w,
+            srcH = h,
+            crop = crop,
+            flipH = flipH,
+            flipV = flipV,
+            rotateQuarterTurns = turns
+        )
+        val out = BufferedImage(res.width, res.height, BufferedImage.TYPE_INT_ARGB)
+        out.setRGB(0, 0, res.width, res.height, res.pixels, 0, res.width)
+        return out
+    }
+
+    fun drawCanvasBackground(
+        g: Graphics2D,
+        w: Int,
+        h: Int,
+        bg: CanvasBackgroundConfig,
+        sourceFrameForBlur: BufferedImage? = null
+    ) {
+        when (bg.mode) {
+            CanvasBackgroundMode.BLACK -> {
+                g.color = Color.BLACK
+                g.fillRect(0, 0, w, h)
+            }
+            CanvasBackgroundMode.COLOR -> {
+                g.color = Color(bg.solidColorArgb.toInt(), false)
+                g.fillRect(0, 0, w, h)
+            }
+            CanvasBackgroundMode.GRADIENT -> {
+                val smallW = min(256, max(48, w / 4))
+                val smallH = min(256, max(48, h / 4))
+                val gradPx = VisualFxProcessor.renderGradientBackgroundPixels(
+                    width = smallW,
+                    height = smallH,
+                    startColorArgb = bg.gradientStartArgb,
+                    endColorArgb = bg.gradientEndArgb,
+                    angleDeg = bg.gradientAngleDeg
+                )
+                val smallImg = BufferedImage(smallW, smallH, BufferedImage.TYPE_INT_ARGB)
+                smallImg.setRGB(0, 0, smallW, smallH, gradPx, 0, smallW)
+                g.drawImage(smallImg, 0, 0, w, h, null)
+            }
+            CanvasBackgroundMode.BLUR -> {
+                if (sourceFrameForBlur != null) {
+                    val smallSrc = DesktopMediaEngine.downscaleToArgb(sourceFrameForBlur, 220)
+                    val sw = smallSrc.width.coerceAtLeast(1)
+                    val sh = smallSrc.height.coerceAtLeast(1)
+                    val sPx = IntArray(sw * sh)
+                    smallSrc.getRGB(0, 0, sw, sh, sPx, 0, sw)
+                    val blurBuf = VisualFxProcessor.renderSoftBlurSmall(
+                        srcArgb = sPx,
+                        srcW = sw,
+                        srcH = sh,
+                        targetW = w,
+                        targetH = h,
+                        blurIntensity = bg.blurIntensity
+                    )
+                    val blurImg = BufferedImage(blurBuf.width, blurBuf.height, BufferedImage.TYPE_INT_ARGB)
+                    blurImg.setRGB(0, 0, blurBuf.width, blurBuf.height, blurBuf.pixels, 0, blurBuf.width)
+                    g.drawImage(blurImg, 0, 0, w, h, null)
+                } else {
+                    g.color = Color(20, 25, 35)
+                    g.fillRect(0, 0, w, h)
+                }
+            }
+        }
+    }
+
     fun drawCenterCrop(
         g: Graphics2D,
         img: BufferedImage,
         canvasW: Int,
         canvasH: Int,
-        reframePose: ReframeCameraPose? = null
+        reframePose: ReframeCameraPose? = null,
+        fitMode: MainClipFitMode = MainClipFitMode.FILL,
+        fitPaddingFraction: Float = 0f
     ) {
         val bw = img.width.coerceAtLeast(1).toFloat()
         val bh = img.height.coerceAtLeast(1).toFloat()
@@ -248,6 +340,16 @@ object DesktopFrameCompositor {
                 (b.bottom - b.top).roundToInt().coerceAtLeast(1),
                 null
             )
+        } else if (fitMode == MainClipFitMode.FIT) {
+            val pad = fitPaddingFraction.coerceIn(0f, 0.25f)
+            val availW = (canvasW * (1f - pad * 2f)).coerceAtLeast(8f)
+            val availH = (canvasH * (1f - pad * 2f)).coerceAtLeast(8f)
+            val scale = min(availW / bw, availH / bh)
+            val drawW = (bw * scale).roundToInt().coerceAtLeast(1)
+            val drawH = (bh * scale).roundToInt().coerceAtLeast(1)
+            val left = (canvasW - drawW) / 2
+            val top = (canvasH - drawH) / 2
+            g.drawImage(img, left, top, drawW, drawH, null)
         } else {
             val scale = max(canvasW / bw, canvasH / bh)
             val drawW = (bw * scale).roundToInt()
@@ -747,6 +849,8 @@ class DesktopVideoExportEngine {
                         drawCheckerboardForTransparent = drawCheckerboardForTransparent
                     )
                     g.drawImage(rendered, 0, 0, null)
+                } else if (state.canvasBackground.mode != CanvasBackgroundMode.BLACK) {
+                    DesktopFrameCompositor.drawCanvasBackground(g, w, h, state.canvasBackground, null)
                 }
             }
 
@@ -785,17 +889,12 @@ class DesktopVideoExportEngine {
         try {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-            if (drawCheckerboardForTransparent && (clip.chromaKey.isActive() || clip.mask.isActive())) {
-                drawCheckerboard(g, w, h)
-            } else {
-                g.color = Color.BLACK
-                g.fillRect(0, 0, w, h)
-            }
 
             val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
                 state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs)
             } else 0L
 
+            val pose = clip.evaluateTransformAt(localMs)
             val cutout = clip.cutout
             val relight = clip.relight?.takeIf { it.enabled }
             val enhance = if (compareOriginalEnhance) null else clip.enhance?.takeIf { !it.isIdentity() }
@@ -814,6 +913,37 @@ class DesktopVideoExportEngine {
                 en.resolveUpscaledFramePath(lookup)
             }
 
+            val cLookup = if (cutout != null && clip.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
+                (clip.trimStartMs + srcOffsetMs - cutout.sourceTrimStartMs).coerceAtLeast(0L)
+            } else localMs
+
+            val baseImg: BufferedImage? = if (cutout != null) {
+                cutout.resolveCutoutFramePath(cLookup)?.let(loadImage)
+            } else {
+                when {
+                    !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
+                    clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                    clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
+                    else -> {
+                        val exactMs = (clip.trimStartMs + srcOffsetMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
+                        DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, max(w, h))
+                    }
+                }
+            }
+
+            if (state.canvasBackground.mode != CanvasBackgroundMode.BLACK) {
+                DesktopFrameCompositor.drawCanvasBackground(g, w, h, state.canvasBackground, baseImg)
+            } else if (drawCheckerboardForTransparent && (clip.chromaKey.isActive() || clip.mask.isActive())) {
+                drawCheckerboard(g, w, h)
+            } else {
+                g.color = Color.BLACK
+                g.fillRect(0, 0, w, h)
+            }
+
+            if (pose.opacity <= 0.005f || pose.scale <= 0.01f) {
+                return out
+            }
+
             val contentTarget: BufferedImage
             val contentG: Graphics2D
             if (clip.mask.isActive()) {
@@ -828,8 +958,15 @@ class DesktopVideoExportEngine {
             }
 
             fun processAndDraw(rawImg: BufferedImage) {
-                val working = DesktopFrameCompositor.applyVisualFxBufferedImage(
+                val oriented = DesktopFrameCompositor.applyCropFlipRotateBufferedImage(
                     src = rawImg,
+                    crop = pose.crop,
+                    flipH = pose.flipHorizontal,
+                    flipV = pose.flipVertical,
+                    quarterTurns = pose.rotateQuarterTurns
+                )
+                val working = DesktopFrameCompositor.applyVisualFxBufferedImage(
+                    src = oriented,
                     chromaKey = clip.chromaKey,
                     relight = relight,
                     relightDepthPath = depthPath,
@@ -838,20 +975,46 @@ class DesktopVideoExportEngine {
                     mask = MaskConfig(),
                     localTimeMs = localMs
                 )
-                DesktopFrameCompositor.drawCenterCrop(contentG, working, w, h, reframePose)
+                val savedTx = AffineTransform(contentG.transform)
+                val savedComp = contentG.composite
+                try {
+                    val cx = w * 0.5 + pose.offsetX * w * 0.5
+                    val cy = h * 0.5 + pose.offsetY * h * 0.5
+                    val tx = AffineTransform(savedTx)
+                    tx.translate(cx, cy)
+                    if (kotlin.math.abs(pose.rotationDeg) > 0.01f) {
+                        tx.rotate(Math.toRadians(pose.rotationDeg.toDouble()))
+                    }
+                    if (kotlin.math.abs(pose.scale - 1f) > 0.001f) {
+                        tx.scale(pose.scale.toDouble(), pose.scale.toDouble())
+                    }
+                    tx.translate(-w * 0.5, -h * 0.5)
+                    contentG.transform = tx
+                    contentG.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, pose.opacity.coerceIn(0f, 1f))
+                    DesktopFrameCompositor.drawCenterCrop(
+                        g = contentG,
+                        img = working,
+                        canvasW = w,
+                        canvasH = h,
+                        reframePose = reframePose,
+                        fitMode = state.canvasBackground.fitMode,
+                        fitPaddingFraction = state.canvasBackground.fitPaddingFraction
+                    )
+                } finally {
+                    contentG.composite = savedComp
+                    contentG.transform = savedTx
+                }
             }
 
             try {
                 if (cutout != null) {
-                    val cLookup = if (clip.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
-                        (clip.trimStartMs + srcOffsetMs - cutout.sourceTrimStartMs).coerceAtLeast(0L)
-                    } else localMs
                     when (cutout.bgMode) {
                         CutoutBackgroundMode.TRANSPARENT -> {
-                            if (drawCheckerboardForTransparent) {
-                                drawCheckerboard(contentG, w, h)
-                            } else {
-                                contentG.color = Color.BLACK; contentG.fillRect(0, 0, w, h)
+                            if (state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
+                                if (drawCheckerboardForTransparent) drawCheckerboard(contentG, w, h)
+                                else {
+                                    contentG.color = Color.BLACK; contentG.fillRect(0, 0, w, h)
+                                }
                             }
                         }
                         CutoutBackgroundMode.SOLID_COLOR -> {
@@ -869,18 +1032,9 @@ class DesktopVideoExportEngine {
                             }
                         }
                     }
-                    cutout.resolveCutoutFramePath(cLookup)?.let(loadImage)?.let(::processAndDraw)
-                } else {
-                    val baseImg: BufferedImage? = when {
-                        !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                        clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
-                        clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
-                        else -> {
-                            val exactMs = (clip.trimStartMs + srcOffsetMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
-                            DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, max(w, h))
-                        }
-                    }
-                    if (baseImg != null) processAndDraw(baseImg)
+                    baseImg?.let(::processAndDraw)
+                } else if (baseImg != null) {
+                    processAndDraw(baseImg)
                 }
             } finally {
                 if (clip.mask.isActive()) {
@@ -911,8 +1065,9 @@ class DesktopVideoExportEngine {
         val localMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
         val effDurMs = state.effectiveDurationMs(item)
         val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, effDurMs)
-        val alpha = (item.opacity * anim.alphaMul).coerceIn(0f, 1f)
-        val effScale = (item.scale * anim.scaleMul).coerceIn(0.01f, 8f)
+        val pose = item.evaluateTransformAt(localMs)
+        val alpha = (pose.opacity * anim.alphaMul).coerceIn(0f, 1f)
+        val effScale = (pose.scale * anim.scaleMul).coerceIn(0.01f, 8f)
         if (alpha <= 0.005f || effScale <= 0.015f) return
 
         val srcOff = if (item.type == OverlayType.VIDEO) {
@@ -947,11 +1102,18 @@ class DesktopVideoExportEngine {
             }
 
             if (rawImg != null) {
+                val oriented = DesktopFrameCompositor.applyCropFlipRotateBufferedImage(
+                    src = rawImg,
+                    crop = pose.crop,
+                    flipH = pose.flipHorizontal,
+                    flipV = pose.flipVertical,
+                    quarterTurns = pose.rotateQuarterTurns
+                )
                 val dLookup = if (relight != null && item.type == OverlayType.VIDEO && relight.isVideoSequence) {
                     (item.trimStartMs + srcOff - relight.sourceTrimStartMs).coerceAtLeast(0L)
                 } else 0L
                 DesktopFrameCompositor.applyVisualFxBufferedImage(
-                    src = rawImg,
+                    src = oriented,
                     chromaKey = item.chromaKey,
                     relight = relight,
                     relightDepthPath = relight?.resolveDepthFramePath(dLookup),
@@ -963,15 +1125,18 @@ class DesktopVideoExportEngine {
             } else null
         }
 
-        val cx = canvasW * (0.5 + (item.offsetX + anim.offsetXDelta) * 0.5)
-        val cy = canvasH * (0.5 + (item.offsetY + anim.offsetYDelta) * 0.5)
-        val rotRad = Math.toRadians((item.rotationDeg + anim.rotationDeltaDeg).toDouble())
+        val cx = canvasW * (0.5 + (pose.offsetX + anim.offsetXDelta) * 0.5)
+        val cy = canvasH * (0.5 + (pose.offsetY + anim.offsetYDelta) * 0.5)
+        val totalRotDeg = if (item.type == OverlayType.TEXT) pose.totalRotationDeg() else pose.rotationDeg
+        val rotRad = Math.toRadians((totalRotDeg + anim.rotationDeltaDeg).toDouble())
+        val sx = if (item.type == OverlayType.TEXT && pose.flipHorizontal) -effScale.toDouble() else effScale.toDouble()
+        val sy = if (item.type == OverlayType.TEXT && pose.flipVertical) -effScale.toDouble() else effScale.toDouble()
 
         fun drawTransformedContent(targetG: Graphics2D, drawAlpha: Float) {
             val savedTx = AffineTransform(targetG.transform)
             targetG.translate(cx, cy)
             targetG.rotate(rotRad)
-            targetG.scale(effScale.toDouble(), effScale.toDouble())
+            targetG.scale(sx, sy)
             try {
                 when (item.type) {
                     OverlayType.TEXT -> {

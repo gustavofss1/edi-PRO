@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Vignette
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -504,6 +506,8 @@ fun BottomEditorToolbar(
 ) {
     val tools = listOf(
         Triple(ActiveToolTab.TRIM, "Recortar", Icons.Default.ContentCut),
+        Triple(ActiveToolTab.TRANSFORM, "Transformar", Icons.Default.OpenWith),
+        Triple(ActiveToolTab.CANVAS_BG, "Fundo Tela", Icons.Default.Wallpaper),
         Triple(ActiveToolTab.TRANSITION, "Transição", Icons.Default.CompareArrows),
         Triple(ActiveToolTab.SMART_CUT, "Corte IA", Icons.Default.GraphicEq),
         Triple(ActiveToolTab.SPEED, "Velocidade", Icons.Default.Speed),
@@ -548,6 +552,8 @@ fun BottomEditorToolbar(
                 val isSelected = activeTool == tab
                 val tint = when {
                     isSelected -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.TRANSFORM -> EdiColors.AccentAmber
+                    tab == ActiveToolTab.CANVAS_BG -> EdiColors.AccentTeal
                     tab == ActiveToolTab.TRANSITION -> EdiColors.AccentCyan
                     tab == ActiveToolTab.ANIMATION -> EdiColors.AccentPurple
                     tab == ActiveToolTab.EFFECTS -> EdiColors.AccentCyan

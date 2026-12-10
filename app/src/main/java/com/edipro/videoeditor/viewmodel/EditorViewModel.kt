@@ -17,8 +17,13 @@ import com.edipro.videoeditor.model.AiModelStatus
 import com.edipro.videoeditor.model.AiVoiceUiState
 import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.AudioClip
+import com.edipro.videoeditor.model.CanvasBackgroundConfig
+import com.edipro.videoeditor.model.ClipTransformData
+import com.edipro.videoeditor.model.CropAspectPreset
+import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.ExportUiState
+import com.edipro.videoeditor.model.KenBurnsPreset
 import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayItem
@@ -32,6 +37,8 @@ import com.edipro.videoeditor.model.StemSeparationData
 import com.edipro.videoeditor.model.StemSeparationUiState
 import com.edipro.videoeditor.model.TextStyleConfig
 import com.edipro.videoeditor.model.TrackReference
+import com.edipro.videoeditor.model.TransformEasing
+import com.edipro.videoeditor.model.TransformKeyframe
 import com.edipro.videoeditor.model.VoiceEffectType
 import com.edipro.videoeditor.model.VoiceFxUiState
 import com.edipro.videoeditor.model.VolumeAutomation
@@ -148,8 +155,22 @@ enum class UniversalKeyframeTarget {
     VOLUME,
     SPEED,
     STEM,
-    RELIGHT
+    RELIGHT,
+    TRANSFORM
 }
+
+data class ActiveTransformContext(
+    val label: String,
+    val isOverlay: Boolean,
+    val isText: Boolean,
+    val clipId: String,
+    val trackId: String? = null,
+    val clipStartMs: Long,
+    val clipDurationMs: Long,
+    val localTimeMs: Long,
+    val transform: com.edipro.videoeditor.model.ClipTransformData,
+    val evaluated: com.edipro.videoeditor.model.EvaluatedTransform
+)
 
 data class UniversalKeyframeState(
     val target: UniversalKeyframeTarget = UniversalKeyframeTarget.NONE,
@@ -1197,11 +1218,41 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         t.copy(
                             items = t.items.map { item ->
                                 if (item.id == itemId) {
+                                    val curT = item.resolvedTransform()
+                                    val effDur = state.effectiveDurationMs(item)
+                                    val localMs = (state.playheadMs - item.startMs).coerceIn(0L, effDur)
+                                    val pose = curT.evaluateAt(localMs)
+                                    val nx = (pose.offsetX + deltaX).coerceIn(-1.2f, 1.2f)
+                                    val ny = (pose.offsetY + deltaY).coerceIn(-1.2f, 1.2f)
+                                    val ns = (pose.scale * zoomFactor).coerceIn(0.15f, 5.0f)
+                                    val nr = pose.rotationDeg + rotationDelta
+                                    val nextT = if (curT.hasKeyframes()) {
+                                        val nearEasing = curT.nearestKeyframeAt(localMs)?.easing ?: TransformEasing.EASE_IN_OUT
+                                        curT.upsertKeyframe(
+                                            TransformKeyframe(
+                                                timeMs = localMs,
+                                                offsetX = nx,
+                                                offsetY = ny,
+                                                scale = ns,
+                                                rotationDeg = nr,
+                                                opacity = pose.opacity,
+                                                easing = nearEasing
+                                            )
+                                        )
+                                    } else {
+                                        curT.copy(
+                                            baseOffsetX = nx,
+                                            baseOffsetY = ny,
+                                            baseScale = ns,
+                                            baseRotationDeg = nr
+                                        )
+                                    }
                                     item.copy(
-                                        offsetX = (item.offsetX + deltaX).coerceIn(-0.95f, 0.95f),
-                                        offsetY = (item.offsetY + deltaY).coerceIn(-0.95f, 0.95f),
-                                        scale = (item.scale * zoomFactor).coerceIn(0.25f, 4.0f),
-                                        rotationDeg = (item.rotationDeg + rotationDelta) % 360f
+                                        offsetX = nx,
+                                        offsetY = ny,
+                                        scale = ns,
+                                        rotationDeg = nr,
+                                        transform = nextT
                                     )
                                 } else item
                             }
@@ -1466,6 +1517,225 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     }) else tr
                 }
             )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Motion Keyframes, Flip/Rotate/Crop & Canvas Background
+    // -------------------------------------------------------------------------
+
+    fun resolveActiveTransformContext(state: ProjectState = _projectState.value): ActiveTransformContext? {
+        val ov = state.selectedOverlayItem()
+        if (ov != null) {
+            val (track, item) = ov
+            val effDur = state.effectiveDurationMs(item)
+            val localMs = (state.playheadMs - item.startMs).coerceIn(0L, effDur)
+            val resolved = item.resolvedTransform()
+            return ActiveTransformContext(
+                label = "Camada: ${item.displayName}",
+                isOverlay = true,
+                isText = item.type == OverlayType.TEXT,
+                clipId = item.id,
+                trackId = track.id,
+                clipStartMs = item.startMs,
+                clipDurationMs = effDur,
+                localTimeMs = localMs,
+                transform = resolved,
+                evaluated = resolved.evaluateAt(localMs)
+            )
+        }
+        val mainPair = (state.selection as? SelectionTarget.MainClipTarget)?.let { t ->
+            state.mainClips.firstOrNull { it.id == t.clipId }?.let { it to state.mainClipStartMs(it.id) }
+        } ?: state.activeMainClipAt(state.playheadMs) ?: state.mainClips.firstOrNull()?.let { it to 0L }
+        if (mainPair != null) {
+            val (clip, clipStart) = mainPair
+            val effDur = state.effectiveDurationMs(clip, clipStart)
+            val localMs = (state.playheadMs - clipStart).coerceIn(0L, effDur)
+            return ActiveTransformContext(
+                label = "Principal: ${clip.displayName}",
+                isOverlay = false,
+                isText = false,
+                clipId = clip.id,
+                trackId = null,
+                clipStartMs = clipStart,
+                clipDurationMs = effDur,
+                localTimeMs = localMs,
+                transform = clip.transform,
+                evaluated = clip.transform.evaluateAt(localMs)
+            )
+        }
+        return null
+    }
+
+    private fun mutateSelectedTransform(
+        recordUndo: Boolean,
+        block: (ActiveTransformContext, ClipTransformData) -> ClipTransformData
+    ) {
+        commitMutation(recordUndo = recordUndo) { st ->
+            val ctx = resolveActiveTransformContext(st) ?: return@commitMutation st
+            val nextTransform = block(ctx, ctx.transform)
+            if (ctx.isOverlay && ctx.trackId != null) {
+                val poseAtPlayhead = nextTransform.evaluateAt(ctx.localTimeMs)
+                st.copy(
+                    overlayTracks = st.overlayTracks.map { tr ->
+                        if (tr.id == ctx.trackId) tr.copy(items = tr.items.map { item ->
+                            if (item.id == ctx.clipId) item.copy(
+                                offsetX = poseAtPlayhead.offsetX,
+                                offsetY = poseAtPlayhead.offsetY,
+                                scale = poseAtPlayhead.scale,
+                                rotationDeg = poseAtPlayhead.rotationDeg,
+                                opacity = poseAtPlayhead.opacity,
+                                transform = nextTransform
+                            ) else item
+                        }) else tr
+                    }
+                )
+            } else {
+                st.copy(
+                    mainClips = st.mainClips.map { c ->
+                        if (c.id == ctx.clipId) c.copy(transform = nextTransform) else c
+                    }
+                )
+            }
+        }
+    }
+
+    fun updateSelectedTransformPose(
+        offsetX: Float? = null,
+        offsetY: Float? = null,
+        scale: Float? = null,
+        rotationDeg: Float? = null,
+        opacity: Float? = null,
+        easing: TransformEasing? = null,
+        recordUndo: Boolean = false
+    ) {
+        mutateSelectedTransform(recordUndo = recordUndo) { ctx, cur ->
+            val t = ctx.localTimeMs
+            val pose = cur.evaluateAt(t)
+            val nearKf = cur.nearestKeyframeAt(t)
+            val nx = (offsetX ?: pose.offsetX).coerceIn(-1.5f, 1.5f)
+            val ny = (offsetY ?: pose.offsetY).coerceIn(-1.5f, 1.5f)
+            val ns = (scale ?: pose.scale).coerceIn(0.05f, 6f)
+            val nr = rotationDeg ?: pose.rotationDeg
+            val no = (opacity ?: pose.opacity).coerceIn(0f, 1f)
+            val ne = easing ?: nearKf?.easing ?: TransformEasing.EASE_IN_OUT
+            if (cur.hasKeyframes()) {
+                cur.upsertKeyframe(
+                    TransformKeyframe(
+                        timeMs = t,
+                        offsetX = nx,
+                        offsetY = ny,
+                        scale = ns,
+                        rotationDeg = nr,
+                        opacity = no,
+                        easing = ne
+                    )
+                )
+            } else {
+                cur.copy(
+                    baseOffsetX = nx,
+                    baseOffsetY = ny,
+                    baseScale = ns,
+                    baseRotationDeg = nr,
+                    baseOpacity = no
+                )
+            }
+        }
+    }
+
+    fun updateSelectedTransformGeometry(
+        flipH: Boolean? = null,
+        flipV: Boolean? = null,
+        rotateQuarterTurns: Int? = null,
+        crop: CropRectConfig? = null,
+        recordUndo: Boolean = true
+    ) {
+        mutateSelectedTransform(recordUndo = recordUndo) { _, cur ->
+            cur.copy(
+                flipHorizontal = flipH ?: cur.flipHorizontal,
+                flipVertical = flipV ?: cur.flipVertical,
+                rotateQuarterTurns = rotateQuarterTurns?.let { ((it % 4) + 4) % 4 } ?: cur.normalizedQuarterTurns(),
+                crop = crop?.sanitized() ?: cur.crop
+            )
+        }
+    }
+
+    fun rotateSelected90Cw() {
+        mutateSelectedTransform(recordUndo = true) { _, cur ->
+            cur.copy(rotateQuarterTurns = (cur.normalizedQuarterTurns() + 1) % 4)
+        }
+    }
+
+    fun applySelectedCropPreset(preset: CropAspectPreset) {
+        val st = _projectState.value
+        val canvasAspect = st.aspectRatio.widthRatio.toFloat() / st.aspectRatio.heightRatio.toFloat()
+        mutateSelectedTransform(recordUndo = true) { _, cur ->
+            cur.copy(crop = preset.computeCenteredCrop(canvasAspect))
+        }
+    }
+
+    fun toggleTransformKeyframeAtPlayhead() {
+        var msg = ""
+        mutateSelectedTransform(recordUndo = true) { ctx, cur ->
+            val t = ctx.localTimeMs
+            if (cur.hasKeyframeAt(t)) {
+                msg = "Chave de movimento removida."
+                cur.removeKeyframeAt(t)
+            } else {
+                val pose = cur.evaluateAt(t)
+                msg = "Chave de movimento adicionada em ${t}ms!"
+                cur.upsertKeyframe(
+                    TransformKeyframe(
+                        timeMs = t,
+                        offsetX = pose.offsetX,
+                        offsetY = pose.offsetY,
+                        scale = pose.scale,
+                        rotationDeg = pose.rotationDeg,
+                        opacity = pose.opacity
+                    )
+                )
+            }
+        }
+        if (msg.isNotEmpty()) showToast(msg)
+    }
+
+    fun jumpToPreviousTransformKeyframe() {
+        val ctx = resolveActiveTransformContext() ?: return
+        val prev = ctx.transform.previousKeyframe(ctx.localTimeMs) ?: return
+        seekTo(ctx.clipStartMs + prev.timeMs)
+    }
+
+    fun jumpToNextTransformKeyframe() {
+        val ctx = resolveActiveTransformContext() ?: return
+        val next = ctx.transform.nextKeyframe(ctx.localTimeMs) ?: return
+        seekTo(ctx.clipStartMs + next.timeMs)
+    }
+
+    fun clearSelectedTransformKeyframes() {
+        mutateSelectedTransform(recordUndo = true) { ctx, cur ->
+            cur.clearKeyframes(keepAtTimeMs = ctx.localTimeMs)
+        }
+        showToast("Todas as chaves de movimento foram limpas.")
+    }
+
+    fun applyKenBurnsPreset(preset: KenBurnsPreset) {
+        mutateSelectedTransform(recordUndo = true) { ctx, cur ->
+            cur.applyKenBurnsPreset(preset, ctx.clipDurationMs)
+        }
+        showToast("Preset '${preset.label}' aplicado com chaves automáticas!")
+    }
+
+    fun resetSelectedTransform() {
+        mutateSelectedTransform(recordUndo = true) { _, _ -> ClipTransformData() }
+        showToast("Transformação e recorte restaurados.")
+    }
+
+    fun updateCanvasBackground(
+        recordUndo: Boolean = true,
+        transform: (CanvasBackgroundConfig) -> CanvasBackgroundConfig
+    ) {
+        commitMutation(recordUndo = recordUndo) { st ->
+            st.copy(canvasBackground = transform(st.canvasBackground))
         }
     }
 
@@ -1810,6 +2080,34 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
+            ActiveToolTab.TRANSFORM -> {
+                val ctx = resolveActiveTransformContext(state) ?: return UniversalKeyframeState()
+                UniversalKeyframeState(
+                    target = UniversalKeyframeTarget.TRANSFORM,
+                    label = "Transformar",
+                    hasKeyframeAtPlayhead = ctx.transform.hasKeyframeAt(ctx.localTimeMs),
+                    hasPrevious = ctx.transform.previousKeyframe(ctx.localTimeMs) != null,
+                    hasNext = ctx.transform.nextKeyframe(ctx.localTimeMs) != null,
+                    keyframeCount = ctx.transform.keyframes.size
+                )
+            }
+
+            ActiveToolTab.LAYER -> {
+                val ctx = resolveActiveTransformContext(state)
+                if (ctx != null && ctx.isOverlay) {
+                    UniversalKeyframeState(
+                        target = UniversalKeyframeTarget.TRANSFORM,
+                        label = "Camada",
+                        hasKeyframeAtPlayhead = ctx.transform.hasKeyframeAt(ctx.localTimeMs),
+                        hasPrevious = ctx.transform.previousKeyframe(ctx.localTimeMs) != null,
+                        hasNext = ctx.transform.nextKeyframe(ctx.localTimeMs) != null,
+                        keyframeCount = ctx.transform.keyframes.size
+                    )
+                } else {
+                    UniversalKeyframeState()
+                }
+            }
+
             else -> UniversalKeyframeState()
         }
     }
@@ -1846,8 +2144,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     addOrUpdateRelightKeyframeAtPlayhead()
                 }
             }
+            UniversalKeyframeTarget.TRANSFORM -> {
+                toggleTransformKeyframeAtPlayhead()
+            }
             UniversalKeyframeTarget.NONE -> {
-                showToast("Abra Volume, Velocidade, 4 Faixas ou Luz 3D IA para usar chaves.")
+                showToast("Abra Transformar, Volume, Velocidade, 4 Faixas ou Luz 3D IA para usar chaves.")
             }
         }
     }
@@ -1858,6 +2159,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             UniversalKeyframeTarget.SPEED -> jumpToPreviousSpeedKeyframe()
             UniversalKeyframeTarget.STEM -> jumpToPreviousStemKeyframe(_stemsState.value.selectedStemForKeyframes)
             UniversalKeyframeTarget.RELIGHT -> jumpToPreviousRelightKeyframe()
+            UniversalKeyframeTarget.TRANSFORM -> jumpToPreviousTransformKeyframe()
             UniversalKeyframeTarget.NONE -> Unit
         }
     }
@@ -1868,6 +2170,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             UniversalKeyframeTarget.SPEED -> jumpToNextSpeedKeyframe()
             UniversalKeyframeTarget.STEM -> jumpToNextStemKeyframe(_stemsState.value.selectedStemForKeyframes)
             UniversalKeyframeTarget.RELIGHT -> jumpToNextRelightKeyframe()
+            UniversalKeyframeTarget.TRANSFORM -> jumpToNextTransformKeyframe()
             UniversalKeyframeTarget.NONE -> Unit
         }
     }
@@ -1892,6 +2195,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             UniversalKeyframeTarget.RELIGHT -> {
                 clearRelightKeyframes()
                 showToast("Todas as chaves de ${ukf.label} foram limpas.")
+            }
+            UniversalKeyframeTarget.TRANSFORM -> {
+                clearSelectedTransformKeyframes()
             }
             UniversalKeyframeTarget.NONE -> Unit
         }

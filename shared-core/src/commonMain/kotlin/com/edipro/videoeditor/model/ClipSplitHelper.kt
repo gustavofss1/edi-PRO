@@ -128,6 +128,7 @@ object ClipSplitHelper {
             rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
             relight = clip.relight?.sliceForClip(0L, splitOffsetOut),
             reframe = clip.reframe?.sliceForClip(0L, splitOffsetOut),
+            transform = clip.transform.sliceForClip(0L, splitOffsetOut),
             transitionOut = null
         )
 
@@ -141,6 +142,7 @@ object ClipSplitHelper {
             rifeFrames = clip.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
             relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
             reframe = clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration),
+            transform = clip.transform.sliceForClip(splitOffsetOut, secondOutDuration),
             transitionOut = clip.transitionOut
         )
 
@@ -264,6 +266,7 @@ object ClipSplitHelper {
             stems = item.stems?.sliceForClip(0L, splitOffsetOut),
             rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
             relight = item.relight?.sliceForClip(0L, splitOffsetOut),
+            transform = item.resolvedTransform().sliceForClip(0L, splitOffsetOut),
             animation = item.animation.copy(outType = OverlayInOutAnimType.NONE)
         )
         val secondPart = item.copy(
@@ -276,6 +279,7 @@ object ClipSplitHelper {
             stems = item.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
             rifeFrames = item.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
             relight = item.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
+            transform = item.resolvedTransform().sliceForClip(splitOffsetOut, secondOutDuration),
             animation = item.animation.copy(inType = OverlayInOutAnimType.NONE)
         )
 

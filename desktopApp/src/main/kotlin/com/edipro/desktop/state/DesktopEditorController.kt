@@ -50,6 +50,8 @@ enum class DesktopSpeedScope {
 enum class DesktopToolTab(val label: String) {
     MEDIA("Mídia"),
     EDIT("Recortar"),
+    TRANSFORM("Transformar"),
+    CANVAS_BG("Fundo Tela"),
     TRANSITION("Transição"),
     TEXT("Texto"),
     ANIMATION("Animação"),
@@ -76,6 +78,19 @@ data class DesktopKeyframeStatus(
     val label: String,
     val hasKeyframeHere: Boolean,
     val count: Int
+)
+
+data class DesktopTransformTarget(
+    val label: String,
+    val isOverlay: Boolean,
+    val isText: Boolean,
+    val clipId: String,
+    val trackId: String? = null,
+    val clipStartMs: Long,
+    val clipDurationMs: Long,
+    val localTimeMs: Long,
+    val transform: ClipTransformData,
+    val evaluated: EvaluatedTransform
 )
 
 /**
@@ -1272,13 +1287,47 @@ class DesktopEditorController(
         commitMutation(recordUndo = false) { st ->
             st.copy(overlayTracks = st.overlayTracks.map { tr ->
                 if (tr.id == trackId) tr.copy(items = tr.items.map { it ->
-                    if (it.id == itemId) it.copy(
-                        offsetX = (offsetX ?: it.offsetX).coerceIn(-0.48f, 0.48f),
-                        offsetY = (offsetY ?: it.offsetY).coerceIn(-0.48f, 0.48f),
-                        scale = (scale ?: it.scale).coerceIn(0.15f, 3.0f),
-                        rotationDeg = rotation ?: it.rotationDeg,
-                        opacity = (opacity ?: it.opacity).coerceIn(0f, 1f)
-                    ) else it
+                    if (it.id == itemId) {
+                        val curT = it.resolvedTransform()
+                        val effDur = st.effectiveDurationMs(it)
+                        val localMs = (st.playheadMs - it.startMs).coerceIn(0L, effDur)
+                        val curPose = curT.evaluateAt(localMs)
+                        val nx = (offsetX ?: curPose.offsetX).coerceIn(-1.0f, 1.0f)
+                        val ny = (offsetY ?: curPose.offsetY).coerceIn(-1.0f, 1.0f)
+                        val ns = (scale ?: curPose.scale).coerceIn(0.1f, 5.0f)
+                        val nr = rotation ?: curPose.rotationDeg
+                        val no = (opacity ?: curPose.opacity).coerceIn(0f, 1f)
+                        val nextT = if (curT.hasKeyframes()) {
+                            val nearEasing = curT.nearestKeyframeAt(localMs)?.easing ?: TransformEasing.EASE_IN_OUT
+                            curT.upsertKeyframe(
+                                TransformKeyframe(
+                                    timeMs = localMs,
+                                    offsetX = nx,
+                                    offsetY = ny,
+                                    scale = ns,
+                                    rotationDeg = nr,
+                                    opacity = no,
+                                    easing = nearEasing
+                                )
+                            )
+                        } else {
+                            curT.copy(
+                                baseOffsetX = nx,
+                                baseOffsetY = ny,
+                                baseScale = ns,
+                                baseRotationDeg = nr,
+                                baseOpacity = no
+                            )
+                        }
+                        it.copy(
+                            offsetX = nx,
+                            offsetY = ny,
+                            scale = ns,
+                            rotationDeg = nr,
+                            opacity = no,
+                            transform = nextT
+                        )
+                    } else it
                 }) else tr
             })
         }
@@ -1513,6 +1562,218 @@ class DesktopEditorController(
     }
 
     // -------------------------------------------------------------------------
+    // Phase 3: Motion Keyframes (Position/Scale/Rotation/Opacity), Flip/Rotate/Crop & Canvas Background
+    // -------------------------------------------------------------------------
+
+    fun resolveTransformTarget(st: ProjectState = _projectState.value): DesktopTransformTarget? {
+        val ov = st.selectedOverlayItem()
+        if (ov != null) {
+            val (track, item) = ov
+            val effDur = st.effectiveDurationMs(item)
+            val localMs = (st.playheadMs - item.startMs).coerceIn(0L, effDur)
+            val resolved = item.resolvedTransform()
+            return DesktopTransformTarget(
+                label = "Camada: ${item.displayName}",
+                isOverlay = true,
+                isText = item.type == OverlayType.TEXT,
+                clipId = item.id,
+                trackId = track.id,
+                clipStartMs = item.startMs,
+                clipDurationMs = effDur,
+                localTimeMs = localMs,
+                transform = resolved,
+                evaluated = resolved.evaluateAt(localMs)
+            )
+        }
+        val mainPair = (st.selection as? SelectionTarget.MainClipTarget)?.let { t ->
+            st.mainClips.firstOrNull { it.id == t.clipId }?.let { it to st.mainClipStartMs(it.id) }
+        } ?: st.activeMainClipAt(st.playheadMs) ?: st.mainClips.firstOrNull()?.let { it to 0L }
+        if (mainPair != null) {
+            val (clip, clipStart) = mainPair
+            val effDur = st.effectiveDurationMs(clip, clipStart)
+            val localMs = (st.playheadMs - clipStart).coerceIn(0L, effDur)
+            return DesktopTransformTarget(
+                label = "Principal: ${clip.displayName}",
+                isOverlay = false,
+                isText = false,
+                clipId = clip.id,
+                trackId = null,
+                clipStartMs = clipStart,
+                clipDurationMs = effDur,
+                localTimeMs = localMs,
+                transform = clip.transform,
+                evaluated = clip.transform.evaluateAt(localMs)
+            )
+        }
+        return null
+    }
+
+    private fun mutateSelectedTransform(
+        recordUndo: Boolean,
+        block: (DesktopTransformTarget, ClipTransformData) -> ClipTransformData
+    ) {
+        commitMutation(recordUndo = recordUndo) { st ->
+            val target = resolveTransformTarget(st) ?: return@commitMutation st
+            val nextTransform = block(target, target.transform)
+            if (target.isOverlay && target.trackId != null) {
+                val poseAtPlayhead = nextTransform.evaluateAt(target.localTimeMs)
+                st.copy(overlayTracks = st.overlayTracks.map { tr ->
+                    if (tr.id == target.trackId) tr.copy(items = tr.items.map { item ->
+                        if (item.id == target.clipId) item.copy(
+                            offsetX = poseAtPlayhead.offsetX,
+                            offsetY = poseAtPlayhead.offsetY,
+                            scale = poseAtPlayhead.scale,
+                            rotationDeg = poseAtPlayhead.rotationDeg,
+                            opacity = poseAtPlayhead.opacity,
+                            transform = nextTransform
+                        ) else item
+                    }) else tr
+                })
+            } else {
+                st.copy(mainClips = st.mainClips.map { c ->
+                    if (c.id == target.clipId) c.copy(transform = nextTransform) else c
+                })
+            }
+        }
+    }
+
+    fun updateSelectedTransformPose(
+        offsetX: Float? = null,
+        offsetY: Float? = null,
+        scale: Float? = null,
+        rotationDeg: Float? = null,
+        opacity: Float? = null,
+        easing: TransformEasing? = null,
+        recordUndo: Boolean = false
+    ) {
+        mutateSelectedTransform(recordUndo = recordUndo) { target, cur ->
+            val t = target.localTimeMs
+            val pose = cur.evaluateAt(t)
+            val nearKf = cur.nearestKeyframeAt(t)
+            val nx = (offsetX ?: pose.offsetX).coerceIn(-1.5f, 1.5f)
+            val ny = (offsetY ?: pose.offsetY).coerceIn(-1.5f, 1.5f)
+            val ns = (scale ?: pose.scale).coerceIn(0.05f, 6f)
+            val nr = rotationDeg ?: pose.rotationDeg
+            val no = (opacity ?: pose.opacity).coerceIn(0f, 1f)
+            val ne = easing ?: nearKf?.easing ?: TransformEasing.EASE_IN_OUT
+            if (cur.hasKeyframes()) {
+                cur.upsertKeyframe(
+                    TransformKeyframe(
+                        timeMs = t,
+                        offsetX = nx,
+                        offsetY = ny,
+                        scale = ns,
+                        rotationDeg = nr,
+                        opacity = no,
+                        easing = ne
+                    )
+                )
+            } else {
+                cur.copy(
+                    baseOffsetX = nx,
+                    baseOffsetY = ny,
+                    baseScale = ns,
+                    baseRotationDeg = nr,
+                    baseOpacity = no
+                )
+            }
+        }
+    }
+
+    fun updateSelectedTransformGeometry(
+        flipH: Boolean? = null,
+        flipV: Boolean? = null,
+        rotateQuarterTurns: Int? = null,
+        crop: CropRectConfig? = null,
+        recordUndo: Boolean = true
+    ) {
+        mutateSelectedTransform(recordUndo = recordUndo) { _, cur ->
+            cur.copy(
+                flipHorizontal = flipH ?: cur.flipHorizontal,
+                flipVertical = flipV ?: cur.flipVertical,
+                rotateQuarterTurns = rotateQuarterTurns?.let { ((it % 4) + 4) % 4 } ?: cur.normalizedQuarterTurns(),
+                crop = crop?.sanitized() ?: cur.crop
+            )
+        }
+    }
+
+    fun rotateSelected90Cw() {
+        mutateSelectedTransform(recordUndo = true) { _, cur ->
+            cur.copy(rotateQuarterTurns = (cur.normalizedQuarterTurns() + 1) % 4)
+        }
+    }
+
+    fun applySelectedCropPreset(preset: CropAspectPreset) {
+        val st = _projectState.value
+        val canvasAspect = st.aspectRatio.widthRatio.toFloat() / st.aspectRatio.heightRatio.toFloat()
+        mutateSelectedTransform(recordUndo = true) { _, cur ->
+            cur.copy(crop = preset.computeCenteredCrop(canvasAspect))
+        }
+    }
+
+    fun toggleTransformKeyframeAtPlayhead() {
+        var toastMsg = ""
+        mutateSelectedTransform(recordUndo = true) { target, cur ->
+            val t = target.localTimeMs
+            if (cur.hasKeyframeAt(t)) {
+                toastMsg = "Chave de movimento removida."
+                cur.removeKeyframeAt(t)
+            } else {
+                val pose = cur.evaluateAt(t)
+                toastMsg = "Chave de movimento adicionada em ${t}ms!"
+                cur.upsertKeyframe(
+                    TransformKeyframe(
+                        timeMs = t,
+                        offsetX = pose.offsetX,
+                        offsetY = pose.offsetY,
+                        scale = pose.scale,
+                        rotationDeg = pose.rotationDeg,
+                        opacity = pose.opacity
+                    )
+                )
+            }
+        }
+        if (toastMsg.isNotEmpty()) notifyUser(toastMsg)
+    }
+
+    fun jumpToPreviousTransformKeyframe() {
+        val target = resolveTransformTarget() ?: return
+        val prev = target.transform.previousKeyframe(target.localTimeMs) ?: return
+        seekTo(target.clipStartMs + prev.timeMs)
+    }
+
+    fun jumpToNextTransformKeyframe() {
+        val target = resolveTransformTarget() ?: return
+        val next = target.transform.nextKeyframe(target.localTimeMs) ?: return
+        seekTo(target.clipStartMs + next.timeMs)
+    }
+
+    fun clearSelectedTransformKeyframes() {
+        mutateSelectedTransform(recordUndo = true) { target, cur ->
+            cur.clearKeyframes(keepAtTimeMs = target.localTimeMs)
+        }
+        notifyUser("Todas as chaves de movimento foram limpas.")
+    }
+
+    fun applyKenBurnsPreset(preset: KenBurnsPreset) {
+        mutateSelectedTransform(recordUndo = true) { target, cur ->
+            cur.applyKenBurnsPreset(preset, target.clipDurationMs)
+        }
+        notifyUser("Preset '${preset.label}' aplicado com chaves automáticas!")
+    }
+
+    fun resetSelectedTransform() {
+        mutateSelectedTransform(recordUndo = true) { _, _ -> ClipTransformData() }
+        notifyUser("Transformação e recorte restaurados.")
+    }
+
+    fun updateCanvasBackground(recordUndo: Boolean = true, transform: (CanvasBackgroundConfig) -> CanvasBackgroundConfig) {
+        commitMutation(recordUndo = recordUndo) { st ->
+            st.copy(canvasBackground = transform(st.canvasBackground))
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Volume & Speed Automation + Universal Keyframes (◆)
     // -------------------------------------------------------------------------
 
@@ -1665,6 +1926,17 @@ class DesktopEditorController(
                     DesktopKeyframeStatus(true, light.name, light.hasKeyframeAt(localMs), light.keyframes.size)
                 } else DesktopKeyframeStatus(false, "Chave", false, 0)
             }
+            DesktopToolTab.TRANSFORM -> {
+                val target = resolveTransformTarget(st)
+                if (target != null) {
+                    DesktopKeyframeStatus(
+                        supported = true,
+                        label = "Transformar",
+                        hasKeyframeHere = target.transform.hasKeyframeAt(target.localTimeMs),
+                        count = target.transform.keyframes.size
+                    )
+                } else DesktopKeyframeStatus(false, "Chave", false, 0)
+            }
             else -> DesktopKeyframeStatus(false, "Chave", false, 0)
         }
     }
@@ -1693,7 +1965,8 @@ class DesktopEditorController(
                     })
                 }
             }
-            else -> notifyUser("Abra Volume, Velocidade ou Luz 3D para adicionar chaves (◆).")
+            DesktopToolTab.TRANSFORM -> toggleTransformKeyframeAtPlayhead()
+            else -> notifyUser("Abra Transformar, Volume, Velocidade ou Luz 3D para adicionar chaves (◆).")
         }
     }
 

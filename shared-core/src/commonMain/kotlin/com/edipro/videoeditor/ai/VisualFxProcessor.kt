@@ -1,7 +1,9 @@
 package com.edipro.videoeditor.ai
 
 import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.CanvasBackgroundConfig
 import com.edipro.videoeditor.model.ChromaKeyConfig
+import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.MaskConfig
 import com.edipro.videoeditor.model.MaskShapeType
 import com.edipro.videoeditor.model.VideoEffectConfig
@@ -809,4 +811,163 @@ object VisualFxProcessor {
             }
         }
     }.coerceIn(0f, 1f)
+
+    class PixelImageBuffer(
+        val pixels: IntArray,
+        val width: Int,
+        val height: Int
+    )
+
+    /**
+     * Pure Kotlin crop + horizontal/vertical flip + 90-degree clockwise quarter turns (`0..3`).
+     * Order matches intuitive non-destructive compositing: Crop source region -> Flip -> Rotate CW 90°.
+     */
+    fun cropAndFlipPixels(
+        srcArgb: IntArray,
+        srcW: Int,
+        srcH: Int,
+        crop: CropRectConfig = CropRectConfig(),
+        flipH: Boolean = false,
+        flipV: Boolean = false,
+        rotateQuarterTurns: Int = 0
+    ): PixelImageBuffer {
+        if (srcW <= 0 || srcH <= 0 || srcArgb.size < srcW * srcH) {
+            return PixelImageBuffer(srcArgb, max(1, srcW), max(1, srcH))
+        }
+        val safeCrop = crop.sanitized()
+        val turns = ((rotateQuarterTurns % 4) + 4) % 4
+        if (!safeCrop.isCropped() && !flipH && !flipV && turns == 0) {
+            return PixelImageBuffer(srcArgb, srcW, srcH)
+        }
+        val x0 = (safeCrop.left * srcW).roundToInt().coerceIn(0, max(0, srcW - 1))
+        val y0 = (safeCrop.top * srcH).roundToInt().coerceIn(0, max(0, srcH - 1))
+        val x1 = (safeCrop.right * srcW).roundToInt().coerceIn(x0 + 1, srcW)
+        val y1 = (safeCrop.bottom * srcH).roundToInt().coerceIn(y0 + 1, srcH)
+        val cw = (x1 - x0).coerceAtLeast(1)
+        val ch = (y1 - y0).coerceAtLeast(1)
+
+        val outW = if (turns == 1 || turns == 3) ch else cw
+        val outH = if (turns == 1 || turns == 3) cw else ch
+        val out = IntArray(outW * outH)
+
+        for (oy in 0 until outH) {
+            val outRow = oy * outW
+            for (ox in 0 until outW) {
+                val (lx, ly) = when (turns) {
+                    1 -> oy to (ch - 1 - ox) // 90° CW
+                    2 -> (cw - 1 - ox) to (ch - 1 - oy) // 180°
+                    3 -> (cw - 1 - oy) to ox // 270° CW
+                    else -> ox to oy
+                }
+                val fx = if (flipH) (cw - 1 - lx) else lx
+                val fy = if (flipV) (ch - 1 - ly) else ly
+                val sx = (x0 + fx).coerceIn(0, srcW - 1)
+                val sy = (y0 + fy).coerceIn(0, srcH - 1)
+                out[outRow + ox] = srcArgb[sy * srcW + sx]
+            }
+        }
+        return PixelImageBuffer(out, outW, outH)
+    }
+
+    /**
+     * Renders an ARGB gradient canvas backdrop buffer purely in Kotlin.
+     */
+    fun renderGradientBackgroundPixels(
+        width: Int,
+        height: Int,
+        startColorArgb: Long,
+        endColorArgb: Long,
+        angleDeg: Float
+    ): IntArray {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val out = IntArray(w * h)
+        val rad = (angleDeg.toDouble() * PI) / 180.0
+        val dx = cos(rad).toFloat()
+        val dy = sin(rad).toFloat()
+
+        val sa = ((startColorArgb ushr 24) and 0xFFL).toInt()
+        val sr = ((startColorArgb ushr 16) and 0xFFL).toInt()
+        val sg = ((startColorArgb ushr 8) and 0xFFL).toInt()
+        val sb = (startColorArgb and 0xFFL).toInt()
+        val ea = ((endColorArgb ushr 24) and 0xFFL).toInt()
+        val er = ((endColorArgb ushr 16) and 0xFFL).toInt()
+        val eg = ((endColorArgb ushr 8) and 0xFFL).toInt()
+        val eb = (endColorArgb and 0xFFL).toInt()
+
+        val invW = if (w > 1) 1f / (w - 1).toFloat() else 0f
+        val invH = if (h > 1) 1f / (h - 1).toFloat() else 0f
+
+        for (y in 0 until h) {
+            val yCentered = y * invH - 0.5f
+            val row = y * w
+            for (x in 0 until w) {
+                val xCentered = x * invW - 0.5f
+                val t = (xCentered * dx + yCentered * dy + 0.5f).coerceIn(0f, 1f)
+                val a = (sa + (ea - sa) * t).roundToInt().coerceIn(0, 255)
+                val r = (sr + (er - sr) * t).roundToInt().coerceIn(0, 255)
+                val g = (sg + (eg - sg) * t).roundToInt().coerceIn(0, 255)
+                val b = (sb + (eb - sb) * t).roundToInt().coerceIn(0, 255)
+                out[row + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return out
+    }
+
+    /**
+     * Generates a fast, smooth center-cropped blurred backdrop thumbnail for [CanvasBackgroundMode.BLUR].
+     * Downscales source to <=144px long edge matching [targetAspect] (`targetW / targetH`) and applies 2-pass blur.
+     */
+    fun renderSoftBlurSmall(
+        srcArgb: IntArray,
+        srcW: Int,
+        srcH: Int,
+        targetW: Int,
+        targetH: Int,
+        blurIntensity: Float
+    ): PixelImageBuffer {
+        if (srcW <= 0 || srcH <= 0 || srcArgb.size < srcW * srcH) {
+            return PixelImageBuffer(IntArray(1) { -0x1000000 }, 1, 1)
+        }
+        val safeTargetAspect = (targetW.toFloat().coerceAtLeast(1f)) / targetH.toFloat().coerceAtLeast(1f)
+        val maxEdge = 136
+        val smallW: Int
+        val smallH: Int
+        if (safeTargetAspect >= 1f) {
+            smallW = maxEdge
+            smallH = max(32, (maxEdge / safeTargetAspect).roundToInt())
+        } else {
+            smallH = maxEdge
+            smallW = max(32, (maxEdge * safeTargetAspect).roundToInt())
+        }
+
+        // Center-crop mapping from source onto target aspect so blurred backdrop never has dark borders
+        val srcAspect = srcW.toFloat() / srcH.toFloat()
+        val cropW: Float
+        val cropH: Float
+        if (srcAspect > safeTargetAspect) {
+            cropH = srcH.toFloat()
+            cropW = srcH.toFloat() * safeTargetAspect
+        } else {
+            cropW = srcW.toFloat()
+            cropH = srcW.toFloat() / safeTargetAspect
+        }
+        val cropX0 = (srcW - cropW) * 0.5f
+        val cropY0 = (srcH - cropH) * 0.5f
+
+        val sampled = IntArray(smallW * smallH)
+        for (y in 0 until smallH) {
+            val sy = (cropY0 + ((y + 0.5f) / smallH) * cropH).toInt().coerceIn(0, srcH - 1)
+            val srcRow = sy * srcW
+            val dstRow = y * smallW
+            for (x in 0 until smallW) {
+                val sx = (cropX0 + ((x + 0.5f) / smallW) * cropW).toInt().coerceIn(0, srcW - 1)
+                sampled[dstRow + x] = -0x1000000 or (srcArgb[srcRow + sx] and 0x00FFFFFF)
+            }
+        }
+        val radius = (3 + blurIntensity.coerceIn(0f, 1f) * 14f).roundToInt().coerceIn(2, 22)
+        val pass1 = boxBlurArgb(sampled, smallW, smallH, radius)
+        val pass2 = boxBlurArgb(pass1, smallW, smallH, radius)
+        return PixelImageBuffer(pass2, smallW, smallH)
+    }
 }

@@ -280,6 +280,26 @@ fun DesktopTimeline(
                                             .clickable { controller.setSelection(SelectionTarget.MainClipTarget(clip.id)) }
                                             .padding(horizontal = 6.dp, vertical = 4.dp)
                                     ) {
+                                        if (clip.transform.keyframes.isNotEmpty()) {
+                                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                                val totalDur = effDur.coerceAtLeast(1L).toFloat()
+                                                clip.transform.keyframes.forEach { kf ->
+                                                    val fx = (kf.timeMs.toFloat() / totalDur).coerceIn(0f, 1f) * size.width
+                                                    val fy = size.height - 3.dp.toPx()
+                                                    val r = 3.2.dp.toPx()
+                                                    drawPath(
+                                                        path = androidx.compose.ui.graphics.Path().apply {
+                                                            moveTo(fx, fy - r)
+                                                            lineTo(fx + r, fy)
+                                                            lineTo(fx, fy + r)
+                                                            lineTo(fx - r, fy)
+                                                            close()
+                                                        },
+                                                        color = ZorinColors.AccentAmber
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Column(verticalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxSize()) {
                                             Text(
                                                 clip.displayName,
@@ -290,6 +310,11 @@ fun DesktopTimeline(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                if (clip.transform.keyframes.isNotEmpty()) MiniBadge("◆${clip.transform.keyframes.size}", ZorinColors.AccentAmber)
+                                                if (clip.transform.crop.isCropped()) MiniBadge("✂", ZorinColors.AccentEmerald)
+                                                if (clip.transform.flipHorizontal || clip.transform.flipVertical || clip.transform.normalizedQuarterTurns() != 0) {
+                                                    MiniBadge("⇄", ZorinColors.AccentAmber)
+                                                }
                                                 if (!clip.speedAutomation.isIdentity()) MiniBadge("${String.format(java.util.Locale.US, "%.1f", clip.speedAutomation.baseSpeed)}x", ZorinColors.AccentTeal)
                                                 clip.rifeFrames?.let { MiniBadge("RIFE ${it.outputFps}fps", Color.White) }
                                                 clip.cutout?.let { MiniBadge("Fundo", ZorinColors.AccentPink) }
@@ -465,7 +490,31 @@ fun DesktopTimeline(
                                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
+                                            val effT = item.resolvedTransform()
+                                            if (effT.keyframes.isNotEmpty()) {
+                                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                                    val totalDur = effDur.coerceAtLeast(1L).toFloat()
+                                                    effT.keyframes.forEach { kf ->
+                                                        val fx = (kf.timeMs.toFloat() / totalDur).coerceIn(0f, 1f) * size.width
+                                                        val fy = size.height - 2.5.dp.toPx()
+                                                        val r = 2.8.dp.toPx()
+                                                        drawPath(
+                                                            path = androidx.compose.ui.graphics.Path().apply {
+                                                                moveTo(fx, fy - r)
+                                                                lineTo(fx + r, fy)
+                                                                lineTo(fx, fy + r)
+                                                                lineTo(fx - r, fy)
+                                                                close()
+                                                            },
+                                                            color = ZorinColors.AccentAmber
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             val prefix = buildString {
+                                                if (effT.keyframes.isNotEmpty()) append("◆${effT.keyframes.size} ")
+                                                if (effT.crop.isCropped()) append("✂ ")
+                                                if (effT.flipHorizontal || effT.flipVertical || effT.normalizedQuarterTurns() != 0) append("⇄ ")
                                                 if (item.animation.isActive()) append("✦ ")
                                                 if (item.videoEffect.isActive()) append("FX ")
                                                 if (item.mask.isActive()) append("◐ ")

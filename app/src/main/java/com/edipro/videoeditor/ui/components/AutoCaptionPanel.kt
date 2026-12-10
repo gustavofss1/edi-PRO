@@ -320,8 +320,8 @@ fun AutoCaptionToolPanel(
                             }
                         }
                     } else {
-                        if (!captionState.lastError.isNullOrBlank()) {
-                            Text(captionState.lastError, color = EdiColors.AccentRed, fontSize = 10.sp)
+                        captionState.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                            Text(err, color = EdiColors.AccentRed, fontSize = 10.sp)
                         }
                         Button(
                             onClick = onGenerateCaptions,

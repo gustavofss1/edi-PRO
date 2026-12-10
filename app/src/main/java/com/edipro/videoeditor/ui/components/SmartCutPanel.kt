@@ -147,9 +147,9 @@ fun SmartCutToolPanel(
                 )
             }
 
-            if (!smartCutState.lastError.isNullOrBlank()) {
+            smartCutState.lastError?.takeIf { it.isNotBlank() }?.let { err ->
                 Text(
-                    text = smartCutState.lastError,
+                    text = err,
                     color = EdiColors.AccentRed,
                     fontSize = 11.sp
                 )

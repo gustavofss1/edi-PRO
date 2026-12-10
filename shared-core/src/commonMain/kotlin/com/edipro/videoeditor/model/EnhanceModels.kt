@@ -1,5 +1,9 @@
 package com.edipro.videoeditor.model
 
+import com.edipro.videoeditor.platform.currentEpochMs
+import com.edipro.videoeditor.platform.newEdiId
+import com.edipro.videoeditor.platform.pad5
+
 /**
  * Verified Hugging Face Super-Resolution ONNX models (tested on CPU ONNX Runtime for exact RGB fidelity):
  *  - Real-ESRGAN General x4v3 (4.65 MB): ultra-fast 4x CNN restoration (deblur, denoise, crisp edges).
@@ -109,7 +113,8 @@ data class VideoEnhanceData(
     val frameDir: String? = null,
     val frameFps: Int = 12,
     val frameCount: Int = 0,
-    val sourceTrimStartMs: Long = 0L
+    val sourceTrimStartMs: Long = 0L,
+    val frameExt: String = "webp"
 ) {
     fun hasColorAdjustments(): Boolean {
         if (!enabled) return false
@@ -140,7 +145,8 @@ data class VideoEnhanceData(
         val idx = ((localSourceTimeMs.coerceAtLeast(0L) * frameFps) / 1000L)
             .toInt()
             .coerceIn(0, frameCount - 1)
-        return "$dir/sr_${String.format("%05d", idx)}.webp"
+        val ext = frameExt.ifBlank { "webp" }
+        return "$dir/sr_${pad5(idx)}.$ext"
     }
 }
 

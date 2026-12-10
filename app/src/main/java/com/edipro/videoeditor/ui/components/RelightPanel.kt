@@ -311,8 +311,8 @@ fun RelightToolPanel(
                                 Text("Cancelar Análise 3D", color = EdiColors.AccentRed, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         } else {
-                            if (!relightState.lastError.isNullOrBlank()) {
-                                Text(relightState.lastError, color = EdiColors.AccentRed, fontSize = 10.sp)
+                            relightState.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                                Text(err, color = EdiColors.AccentRed, fontSize = 10.sp)
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),

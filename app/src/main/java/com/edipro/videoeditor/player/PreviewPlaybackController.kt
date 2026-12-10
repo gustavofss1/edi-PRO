@@ -112,8 +112,9 @@ class PreviewPlaybackController(private val context: Context) {
                 clipStartMs = clipStartMs
             )
 
+            val clipStems = clip.stems
             val customPath = resolveCustomAudioPath(clip.voiceEffectAudioPath, clip.enhancedAudioPath)
-            val replaceOriginalWithStems = clip.stems != null && !clip.stems.keepOriginalAudio
+            val replaceOriginalWithStems = clipStems != null && !clipStems.keepOriginalAudio
 
             if (replaceOriginalWithStems) {
                 mainVideoPlayer.volume = 0f
@@ -138,8 +139,8 @@ class PreviewPlaybackController(private val context: Context) {
                 mainVideoPlayer.volume = effectiveGain.coerceIn(0f, 1f)
             }
 
-            if (clip.stems != null) {
-                syncStems(clip.id, clip.stems, clipLocalOutputMs, localMediaPosMs, effectiveGain, instantSpeed)
+            if (clipStems != null) {
+                syncStems(clip.id, clipStems, clipLocalOutputMs, localMediaPosMs, effectiveGain, instantSpeed)
             }
 
             mainVideoPlayer.playWhenReady = state.isPlaying
@@ -162,15 +163,16 @@ class PreviewPlaybackController(private val context: Context) {
                     projectTimeMs = state.playheadMs,
                     clipStartMs = audioClip.startMs
                 )
-                val replaceWithStems = audioClip.stems != null && !audioClip.stems.keepOriginalAudio
+                val audioStems = audioClip.stems
+                val replaceWithStems = audioStems != null && !audioStems.keepOriginalAudio
                 if (!replaceWithStems) {
                     activeAudioIds.add(audioClip.id)
                     val customPath = resolveCustomAudioPath(audioClip.voiceEffectAudioPath, audioClip.enhancedAudioPath)
                     val uri = if (customPath != null) Uri.fromFile(File(customPath)) else audioClip.uriString.toUri()
                     syncSecondaryAudio(audioClip.id, uri, localPos, gain, state.isPlaying, forceSeek, 1.0f)
                 }
-                if (audioClip.stems != null) {
-                    syncStems(audioClip.id, audioClip.stems, clipLocalTimelineMs, localPos, gain, 1.0f)
+                if (audioStems != null) {
+                    syncStems(audioClip.id, audioStems, clipLocalTimelineMs, localPos, gain, 1.0f)
                 }
             }
         }
@@ -179,7 +181,8 @@ class PreviewPlaybackController(private val context: Context) {
             if (!track.isVisible) continue
             for (item in track.items) {
                 val itemEndMs = state.effectiveEndMs(item)
-                if (item.type == OverlayType.VIDEO && item.uriString != null &&
+                val itemUriStr = item.uriString
+                if (item.type == OverlayType.VIDEO && itemUriStr != null &&
                     state.playheadMs in item.startMs until itemEndMs
                 ) {
                     val clipLocalTimelineMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
@@ -205,15 +208,16 @@ class PreviewPlaybackController(private val context: Context) {
                         projectTimeMs = state.playheadMs,
                         clipStartMs = item.startMs
                     )
-                    val replaceWithStems = item.stems != null && !item.stems.keepOriginalAudio
+                    val itemStems = item.stems
+                    val replaceWithStems = itemStems != null && !itemStems.keepOriginalAudio
                     if (!replaceWithStems) {
                         activeAudioIds.add(item.id)
                         val customPath = resolveCustomAudioPath(item.voiceEffectAudioPath, item.enhancedAudioPath)
-                        val uri = if (customPath != null) Uri.fromFile(File(customPath)) else item.uriString.toUri()
+                        val uri = if (customPath != null) Uri.fromFile(File(customPath)) else itemUriStr.toUri()
                         syncSecondaryAudio(item.id, uri, localPos, gain, state.isPlaying, forceSeek, overlaySpeed)
                     }
-                    if (item.stems != null) {
-                        syncStems(item.id, item.stems, clipLocalTimelineMs, localPos, gain, overlaySpeed)
+                    if (itemStems != null) {
+                        syncStems(item.id, itemStems, clipLocalTimelineMs, localPos, gain, overlaySpeed)
                     }
                 }
             }

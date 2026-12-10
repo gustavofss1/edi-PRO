@@ -23,4 +23,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "EdiPRO"
+include(":shared-core")
 include(":app")
+include(":desktopApp")

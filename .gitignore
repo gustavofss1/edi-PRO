@@ -5,10 +5,14 @@
 .DS_Store
 /build
 /app/build
+/shared-core/build
+/desktopApp/build
+.kotlin/
 /captures
 .externalNativeBuild
 .cxx
 *.apk
 *.aab
+*.deb
 *.keystore
 *.jks

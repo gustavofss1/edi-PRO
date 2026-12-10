@@ -517,12 +517,14 @@ fun PreviewViewport(
                         }
                     }
             ) {
+            val activeMainCutout = activeMain?.cutout
+            val activeMainRife = activeMain?.rifeFrames
             when {
                 activeMain == null -> {
                     EmptyPreviewPlaceholder(onAddMainMediaClick = onAddMainMediaClick)
                 }
-                activeMain.cutout != null -> {
-                    val cutout = activeMain.cutout
+                activeMainCutout != null -> {
+                    val cutout = activeMainCutout
                     val cutoutLookupMs = if (activeMain.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
                         val srcOff = state.mapOutputToSourceOffsetMs(
                             clipSpeed = activeMain.speedAutomation,
@@ -617,7 +619,7 @@ fun PreviewViewport(
                         (activeMain.trimStartMs + srcOff - activeMainRelight.sourceTrimStartMs).coerceAtLeast(0L)
                     } else 0L
                     val srcFramePath = activeMainUpscalePath ?: if (activeMain.kind == MediaKind.VIDEO) {
-                        activeMain.rifeFrames?.resolveFramePath(activeMainLocalMs)
+                        activeMainRife?.resolveFramePath(activeMainLocalMs)
                             ?: activeMainRelight.resolveSourceFramePath(relightLookupMs)
                     } else null
                     val depthPath = activeMainRelight.resolveDepthFramePath(relightLookupMs)
@@ -649,8 +651,8 @@ fun PreviewViewport(
                         )
                     }
                 }
-                activeMain.rifeFrames != null -> {
-                    val rifePath = activeMain.rifeFrames.resolveFramePath(activeMainLocalMs)
+                activeMainRife != null -> {
+                    val rifePath = activeMainRife.resolveFramePath(activeMainLocalMs)
                     if (!rifePath.isNullOrBlank()) {
                         if (activeMainRelight != null) {
                             RelitPreviewImage(
@@ -738,18 +740,21 @@ fun PreviewViewport(
                 } else {
                     itemLocalMs
                 }
-                val itemCutoutLookupMs = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
-                    (item.trimStartMs + itemSrcOff - item.cutout.sourceTrimStartMs).coerceAtLeast(0L)
+                val itemCutout = item.cutout
+                val itemCutoutLookupMs = if (item.type == OverlayType.VIDEO && itemCutout?.isVideoSequence == true) {
+                    (item.trimStartMs + itemSrcOff - itemCutout.sourceTrimStartMs).coerceAtLeast(0L)
                 } else {
                     itemLocalMs
                 }
-                val itemRelightLookupMs = if (item.type == OverlayType.VIDEO && item.relight?.isVideoSequence == true) {
-                    (item.trimStartMs + itemSrcOff - item.relight.sourceTrimStartMs).coerceAtLeast(0L)
+                val itemRelight = item.relight
+                val itemRelightLookupMs = if (item.type == OverlayType.VIDEO && itemRelight?.isVideoSequence == true) {
+                    (item.trimStartMs + itemSrcOff - itemRelight.sourceTrimStartMs).coerceAtLeast(0L)
                 } else {
                     0L
                 }
-                val itemEnhanceLookupMs = if (item.type == OverlayType.VIDEO && item.enhance?.isVideoSequence == true) {
-                    (item.trimStartMs + itemSrcOff - item.enhance.sourceTrimStartMs).coerceAtLeast(0L)
+                val itemEnhance = item.enhance
+                val itemEnhanceLookupMs = if (item.type == OverlayType.VIDEO && itemEnhance?.isVideoSequence == true) {
+                    (item.trimStartMs + itemSrcOff - itemEnhance.sourceTrimStartMs).coerceAtLeast(0L)
                 } else {
                     0L
                 }

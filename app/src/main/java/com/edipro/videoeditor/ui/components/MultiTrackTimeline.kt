@@ -749,18 +749,18 @@ private fun MainTrackClipBlock(
                 }
                 Spacer(Modifier.width(3.dp))
             }
-            if (clip.rifeFrames != null) {
+            clip.rifeFrames?.let { rife ->
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .background(Color.White)
                         .padding(horizontal = 4.dp, vertical = 1.dp)
                 ) {
-                    Text("RIFE ${clip.rifeFrames.outputFps}fps", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                    Text("RIFE ${rife.outputFps}fps", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.width(3.dp))
             }
-            if (clip.relight?.enabled == true) {
+            clip.relight?.takeIf { it.enabled }?.let { relight ->
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
@@ -768,7 +768,7 @@ private fun MainTrackClipBlock(
                         .padding(horizontal = 4.dp, vertical = 1.dp)
                 ) {
                     Text(
-                        text = if (clip.relight.hasAiDepthMap) "Luz 3D" else "Luz",
+                        text = if (relight.hasAiDepthMap) "Luz 3D" else "Luz",
                         color = Color.Black,
                         fontSize = 8.sp,
                         fontWeight = FontWeight.Bold

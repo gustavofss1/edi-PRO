@@ -5,12 +5,17 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import com.edipro.videoeditor.ui.EditorScreen
 import com.edipro.videoeditor.ui.ProjectsHomeScreen
 import com.edipro.videoeditor.ui.theme.EdiProTheme
@@ -31,6 +36,25 @@ class MainActivity : ComponentActivity() {
                 val isInEditor by viewModel.isInEditor.collectAsState()
                 val savedProjects by viewModel.savedProjects.collectAsState()
                 val toastMsg by viewModel.toastMessage.collectAsState()
+                var pendingExportProjectId by remember { mutableStateOf<String?>(null) }
+
+                val importBundleLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.importPortableProjectBundle(uri)
+                    }
+                }
+
+                val exportBundleLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/zip")
+                ) { uri ->
+                    val pid = pendingExportProjectId
+                    pendingExportProjectId = null
+                    if (uri != null && pid != null) {
+                        viewModel.exportPortableProjectBundle(pid, uri)
+                    }
+                }
 
                 LaunchedEffect(toastMsg, isInEditor) {
                     if (!isInEditor && toastMsg != null) {
@@ -49,6 +73,14 @@ class MainActivity : ComponentActivity() {
                     ProjectsHomeScreen(
                         projects = savedProjects,
                         onCreateNewProject = viewModel::createNewProject,
+                        onImportProjectBundle = {
+                            importBundleLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                        },
+                        onExportProjectBundle = { summary ->
+                            pendingExportProjectId = summary.projectId
+                            val safeName = summary.projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "projeto" }
+                            exportBundleLauncher.launch("${safeName}.edipro.zip")
+                        },
                         onOpenProject = viewModel::openSavedProject,
                         onRenameProject = viewModel::renameSavedProject,
                         onDuplicateProject = viewModel::duplicateSavedProject,

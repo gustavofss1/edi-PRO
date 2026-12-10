@@ -1,42 +1,50 @@
-# EdiPRO — Editor de Vídeo Profissional para Android
+# EdiPRO Studio — Editor de Vídeo com 9 Motores de IA Offline (Android + Zorin OS Desktop)
 
-Editor de vídeo nativo Android (Kotlin + Jetpack Compose + Media3 Transformer + ONNX Runtime) com interface inspirada no CapCut: simples de entender e equipado com ferramentas profissionais.
+Editor de vídeo multiplataforma construído em **Kotlin Multiplatform + Compose Multiplatform (`:shared-core` + `:app` Android + `:desktopApp` Zorin OS Linux)**, pronto para futuras versões **macOS** e **iOS**, com interface intuitiva estilo CapCut e **9 modelos reais de Inteligência Artificial do Hugging Face (ONNX Runtime)** rodando **100% offline**.
 
-## Recursos
+## Arquitetura Multiplataforma (KMP + CMP)
 
-- **Tela Inicial de Projetos Salvos:** lista todos os seus projetos salvos automaticamente com miniatura, duração, proporção, resolução e opções de **Novo Projeto**, **Abrir**, **Renomear**, **Duplicar** e **Excluir**.
-- **Faixa Principal (topo da timeline):** adicione vídeos e fotos em sequência com miniaturas em strip e botão `+` direto na faixa.
-- **Faixa de Áudio:** importe trilhas sonoras ou narrações com visualização de forma de onda e posicionamento livre na timeline.
-- **Camadas Dinâmicas (`Nova Camada`):** cada camada criada adiciona sua própria linha na timeline com um botão `+` dedicado para inserir **Vídeo**, **Foto** ou **Texto** sobreposto ao vídeo principal, com suporte a arrastar, pinça (escala), rotação, opacidade, reordenação e visibilidade.
-- **Recortar & Editar (`Dividir`, `Congelar`, `Duplicar`, `Excluir`):** divisão exata na agulha branca (preservando chaves de volume em ambas as metades), **Congelar** (captura a foto do momento exato em que o vídeo está parado e insere direto na faixa atual — Principal ou Camada), duplicar e excluir.
-- **Texto com 90 Fontes Públicas e Gratuitas:** 90 fontes Google Fonts (SIL OFL / Apache-2.0) embutidas 100% offline, busca por nome, filtro por 7 categorias, seletor completo de cores (texto, contorno e fundo com paleta + matiz/opacidade), tamanho, alinhamento, negrito, itálico e sombra.
-- **Sistema Universal de Chaves (`◆` ao lado de Desfazer/Refazer):**
-  - Um único botão universal de chave (`◆+` / `◆−`, com setas `‹ ›` de navegação e toque longo para limpar) posicionado fora dos menus, ao lado de **Desfazer** e **Refazer**, que funciona automaticamente com todas as ferramentas compatíveis (**Volume Geral/Faixa/Objeto**, **Velocidade Geral/Clipe** e cada faixa do **Separador em 4 Faixas SCNet**).
-- **Controle de Volume em 3 Níveis (`Geral`, `Faixa`, `Objeto`):** gráfico de curva interativo e interpolação automática suave entre chaves, tanto na pré-visualização quanto na exportação MP4.
-- **IA de Voz do Hugging Face (`MossFormer2-SE-48K ONNX INT8`):**
-  - Modelo neural full-band **48 kHz** (Alibaba ClearerVoice-Studio, Apache-2.0) hospedado em `ipsilondev/MossFormer2-SE-48K-ONNX` (~94 MB).
-  - Baixa uma única vez do Hugging Face com barra de progresso e roda **100% offline** no celular via ONNX Runtime Android.
-  - Inclui front-end DSP completo (Kaldi 60-mel fbank + deltas + STFT/ISTFT 1920 pontos), controle de intensidade Dry/Wet, realce de fala e comparação instantânea **Original vs Com IA**.
-- **Efeitos de Voz (`Voz FX`):**
-  - **Esquilo (fininho)** e **Gigante (grosso)** com mudança de pitch via WSOLA preservando a duração exata do vídeo (zero dessincronização), além de **Robô** (modulação em anel + ressonador metálico) e **Eco** (multi-tap hall), com controle de intensidade e prévia.
-- **Separação em 4 Faixas com IA SCNet (`starrytong` — `4 Faixas`):**
-  - Escolha entre **SCNet Celular 2.75s** (`t4t2k1m/yt-precount-scnet-tran-onnx`, 45 MB, ~560 MB de RAM — **recomendado para celulares como Galaxy S23**), **SCNet 11s** (`audiojs/scnet`, 12.9 MB, ~1.2 GB RAM) ou **SCNet-Large 11s** (`audiojs/scnet-large`, 45.1 MB, ~3.3 GB RAM, 12 GB+ RAM), todos rodando offline via ONNX Runtime.
-  - Pipeline de **streaming direto em disco + leitura zero-copy de tensores + Modo Seguro Celular** (1 núcleo em baixa prioridade + pausas curtas entre blocos + botão Cancelar) para processar com segurança sem travar nem fechar o aplicativo.
-  - Separa o arquivo selecionado em **Vocal, Bateria, Baixo e Outros**, permitindo escolher entre **substituir o áudio do arquivo pelas 4 faixas** ou **manter o áudio original + as 4 faixas**.
-  - Mixer individual com volume (`0%–200%`), Mute/Solo e o **mesmo sistema de chaves (keyframes)** para automatizar o volume de cada uma das 4 faixas ao longo do vídeo (no preview e na exportação MP4).
-- **Recorte Automático de Fundo com IA (`Fundo IA` — Chroma Key / Cenários até 30 fps):**
-  - Escolha entre **BRIA RMBG-1.4** (`briaai/RMBG-1.4`, 42.3 MB) ou **BiRefNet-Lite** (`shozebDev/birefnet-lite-512-onnx`, 93.9 MB, MIT), rodando 100% offline via ONNX Runtime.
-  - **Remove totalmente o plano de fundo** (estilo Chroma Key, sem fundo desfocado), mantendo a pessoa inteira e objetos segurados nas mãos, com suporte a vídeo em **12, 20, 24 ou 30 fps**.
-  - Coloque a pessoa em outros cenários escolhendo **Transparente**, **Cenário (Foto)**, **Chroma / Cor** (Verde Chroma, Azul Chroma, etc.) ou toque em **Enviar para Camada** para posicionar a pessoa recortada por cima de qualquer outro vídeo de cenário na Faixa Principal.
-- **Controle de Velocidade (`Velocidade`) & Aumentar FPS com IA (`FPS IA` — 30 / 60 / 120 fps):**
-  - Ajuste de `0.1x` até `4.0x` (Geral ou Clipe) com curvas usando o botão universal de chaves `◆`, mais câmera lenta suave via **RIFE ONNX**.
-  - **Botão dedicado `FPS IA` (sem precisar de câmera lenta):** eleva qualquer vídeo em velocidade normal para **30 fps**, **60 fps** ou **120 fps** gerando quadros intermediários por fluxo óptico (`RIFE v4.17 Lite` 11 MB / `RIFE v4.26 Full` 23 MB), com exportação real em 30 / 60 / 120 fps no MP4.
-- **Exportação Real em MP4:** renderização acelerada por hardware via AndroidX Media3 Transformer em `720p`, `1080p` ou `4K` (`9:16`, `16:9`, `1:1`), salvando em `Movies/EdiPRO/`.
+- **`:shared-core`**: código único compartilhado entre Android, Zorin OS Linux (e futuros macOS / iOS) — modelos da timeline, curvas de velocidade/volume, sistema universal de chaves (`◆`), matemática pura de IA (Relight 3D, Whisper, Silero VAD, Super-Resolução, YuNet Auto-Reframe), catálogo de 90 Google Fonts, serializador JSON e empacotador portátil `.edipro.zip`.
+- **`:app` (Android)**: Jetpack Compose + Media3 Transformer + ONNX Runtime Android.
+- **`:desktopApp` (Zorin OS / Linux PC)**: Compose Desktop em layout profissional de **3 painéis** (Barra de Ferramentas + Preview WYSIWYG + Inspetor + Timeline Multi-faixa horizontal), atalhos de teclado, arrastar e soltar arquivos direto do Gerenciador de Arquivos (Nautilus), diálogos nativos GTK (`zenity`), aceleração **Intel Quick Sync VA-API** (com fallback automático para `libx264`) e **worker isolado de IA (`--ai-worker`)** para máxima segurança em PCs com **8 GB de RAM**.
 
-## Como compilar o APK
+## Transferência Portátil de Projetos (Celular ↔ PC)
+
+- Use **Enviar p/ PC / Celular (`.edipro.zip`)** para empacotar automaticamente `project.json` + vídeos, fotos e áudios originais num único arquivo portátil.
+- Abra o `.edipro.zip` no **EdiPRO Android** ou no **EdiPRO Studio no Zorin OS** (ou arraste o arquivo diretamente para a janela do programa no PC) para continuar a edição exatamente de onde parou.
+
+## 9 Motores de IA Offline (Hugging Face ONNX)
+
+1. **IA Voz (`MossFormer2-SE-48K INT8`)**: remoção de ruído de fundo, vento e eco em 48 kHz + Dry/Wet e realce vocal.
+2. **Efeitos de Voz (`Voz FX` WSOLA)**: Esquilo, Gigante, Robô e Eco mantendo 100% de sincronia com o vídeo.
+3. **Separar em 4 Faixas (`SCNet`)**: separa Vocal, Bateria, Baixo e Outros com mixer individual (Mute/Solo/Volume/Chaves) e proteção automática de RAM (`/proc/meminfo` no Linux).
+4. **Recortar Fundo (`BRIA RMBG-1.4` / `BiRefNet-Lite`)**: recorte transparente (Chroma Key / Cenário / Desfocar) mantendo a pessoa e objetos nas mãos em até 30 fps.
+5. **Velocidade + Câmera Lenta & Aumentar FPS (`RIFE v4.17 / v4.26`)**: velocidade `0.1x–4.0x` com curvas (`◆`) + interpolação óptica de câmera lenta e modo dedicado **FPS IA (30 / 60 / 120 fps)**.
+6. **Iluminação Artificial 3D (`Depth Anything V2 Small`)**: mapa de profundidade 3D + até 4 luzes virtuais arrastáveis ao vivo sobre o vídeo com presets de estúdio, cores, alcance e chaves.
+7. **Legendas Automáticas PT-BR (`Whisper Tiny / Base INT8`)**: transcrição offline com detecção de idioma e 6 estilos virais (CapCut / Reels / Shorts).
+8. **Corte Inteligente & Ritmo (`Silero VAD v5` + `Auto-Batidas BPM`)**: remove silêncios automaticamente em 1 clique e marca batidas douradas na timeline para cortar no ritmo da música.
+9. **Qualidade, Cor & Auto-Enquadramento (`Real-ESRGAN x4v3`, `Swin2SR x2`, `OpenCV YuNet`)**: estúdio de cor com 8 presets + nitidez Unsharp Mask + super-resolução 2×/4× + rastreamento facial com gimbal suave para converter vídeos `16:9` em `9:16`.
+
+## Como instalar no Zorin OS (PC)
+
+Baixe o instalador `edipro-desktop_1.0.0_amd64.deb` na aba **Releases** do GitHub e instale com dois cliques ou no terminal:
 
 ```bash
-./gradlew testDebugUnitTest assembleDebug
+sudo apt install ./edipro-desktop_1.0.0_amd64.deb
 ```
 
-O APK gerado fica em `app/build/outputs/apk/debug/app-debug.apk` (e também é gerado automaticamente via GitHub Actions a cada push).
+Depois abra **EdiPRO Studio** pelo menu de aplicativos do Zorin OS (ou rodando `edipro` no terminal). Compatível com **Zorin OS 17 e Zorin OS 18**.
+
+## Como compilar do código-fonte
+
+```bash
+# Testar módulo compartilhado + Android + Desktop
+./gradlew :shared-core:jvmTest :app:testDebugUnitTest :desktopApp:test --no-daemon
+
+# Gerar APK Android
+./gradlew :app:assembleDebug --no-daemon
+
+# Gerar instalador .deb para Zorin OS
+./gradlew :desktopApp:packageUberJar --no-daemon
+./desktopApp/packaging/zorin/build-deb.sh 1.0.0
+```

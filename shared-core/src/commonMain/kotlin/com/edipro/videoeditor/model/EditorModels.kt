@@ -1,6 +1,11 @@
 package com.edipro.videoeditor.model
 
-import java.util.UUID
+import com.edipro.videoeditor.platform.currentEpochMs
+import com.edipro.videoeditor.platform.newEdiId
+import com.edipro.videoeditor.platform.pad5
+
+import kotlin.math.roundToLong
+
 
 enum class MediaKind {
     VIDEO,
@@ -259,7 +264,8 @@ data class BackgroundCutoutData(
     val bgMode: CutoutBackgroundMode = CutoutBackgroundMode.TRANSPARENT,
     val bgColorArgb: Long = 0xFF00D148L, // Studio Chroma Green default when switching to Solid Color
     val bgImageUriString: String? = null,
-    val edgeSoftness: Float = 0.25f
+    val edgeSoftness: Float = 0.25f,
+    val frameExt: String = "webp"
 ) {
     fun resolveCutoutFramePath(localClipTimeMs: Long): String? {
         if (!isVideoSequence) return cutoutImagePath
@@ -268,7 +274,8 @@ data class BackgroundCutoutData(
         val frameIdx = ((localClipTimeMs.coerceAtLeast(0L) * frameFps) / 1000L)
             .toInt()
             .coerceIn(0, frameCount - 1)
-        return "$dir/cutout_${String.format("%05d", frameIdx)}.webp"
+        val ext = frameExt.ifBlank { "webp" }
+        return "$dir/cutout_${pad5(frameIdx)}.$ext"
     }
 
     fun resolveBlurredFramePath(localClipTimeMs: Long): String? {
@@ -278,7 +285,7 @@ data class BackgroundCutoutData(
         val frameIdx = ((localClipTimeMs.coerceAtLeast(0L) * frameFps) / 1000L)
             .toInt()
             .coerceIn(0, frameCount - 1)
-        return "$dir/blur_${String.format("%05d", frameIdx)}.jpg"
+        return "$dir/blur_${pad5(frameIdx)}.jpg"
     }
 }
 
@@ -338,7 +345,7 @@ data class RifeInterpolationData(
             ((t * outputFps) / 1000L).toInt().coerceIn(0, frameCount - 1)
         }
         val absIdx = (startFrameIndex + relIdx).coerceAtLeast(0)
-        return "$frameDir/rife_${String.format("%05d", absIdx)}.jpg"
+        return "$frameDir/rife_${pad5(absIdx)}.jpg"
     }
 
     /**
@@ -364,7 +371,7 @@ data class RifeInterpolationData(
  * Video or photo clip on the top Main Track.
  */
 data class MainClip(
-    val id: String = UUID.randomUUID().toString(),
+    val id: String = newEdiId(),
     val uriString: String,
     val displayName: String,
     val kind: MediaKind,
@@ -402,7 +409,7 @@ data class MainClip(
  * Audio clip on the Audio Track.
  */
 data class AudioClip(
-    val id: String = UUID.randomUUID().toString(),
+    val id: String = newEdiId(),
     val uriString: String,
     val displayName: String,
     val startMs: Long = 0L,
@@ -430,7 +437,7 @@ data class AudioClip(
  * and composited on top of the main video in the preview and exported MP4.
  */
 data class OverlayItem(
-    val id: String = UUID.randomUUID().toString(),
+    val id: String = newEdiId(),
     val type: OverlayType,
     val uriString: String? = null,
     val displayName: String,
@@ -478,7 +485,7 @@ data class OverlayItem(
  * button to add Video, Photo, or Text onto that layer.
  */
 data class OverlayTrack(
-    val id: String = UUID.randomUUID().toString(),
+    val id: String = newEdiId(),
     val name: String,
     val items: List<OverlayItem> = emptyList(),
     val volumeAutomation: VolumeAutomation = VolumeAutomation(),
@@ -626,10 +633,10 @@ data class SavedProjectSummary(
 )
 
 data class ProjectState(
-    val projectId: String = UUID.randomUUID().toString(),
+    val projectId: String = newEdiId(),
     val projectName: String = "Novo Projeto",
-    val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis(),
+    val createdAtMs: Long = currentEpochMs(),
+    val updatedAtMs: Long = currentEpochMs(),
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.PORTRAIT_9_16,
     val exportResolution: ExportResolution = ExportResolution.FHD_1080,
     val mainClips: List<MainClip> = emptyList(),
@@ -707,7 +714,7 @@ data class ProjectState(
             val segOut = stepSrc / s.toDouble()
             if (accOut + segOut >= safeOut) {
                 val frac = ((safeOut - accOut) / segOut).coerceIn(0.0, 1.0)
-                return Math.round((i + frac) * stepSrc).coerceIn(0L, safeSrc)
+                return ((i + frac) * stepSrc).roundToLong().coerceIn(0L, safeSrc)
             }
             accOut += segOut
         }
@@ -742,7 +749,7 @@ data class ProjectState(
             val s = (cSpeed * pSpeed).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
             accOut += stepSrc / s.toDouble()
         }
-        return Math.round(accOut).coerceAtLeast(40L)
+        return (accOut).roundToLong().coerceAtLeast(40L)
     }
 
     /**

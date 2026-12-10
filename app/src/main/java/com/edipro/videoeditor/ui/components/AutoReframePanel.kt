@@ -326,9 +326,9 @@ fun AutoReframeToolPanel(
                 }
             }
 
-            if (!reframeState.lastError.isNullOrBlank()) {
+            reframeState.lastError?.takeIf { it.isNotBlank() }?.let { err ->
                 Text(
-                    text = reframeState.lastError,
+                    text = err,
                     color = EdiColors.AccentRed,
                     fontSize = 11.sp
                 )

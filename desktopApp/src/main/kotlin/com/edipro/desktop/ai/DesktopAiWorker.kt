@@ -1,0 +1,608 @@
+package com.edipro.desktop.ai
+
+import com.edipro.desktop.platform.DesktopPaths
+import com.edipro.videoeditor.model.AutoReframeData
+import com.edipro.videoeditor.model.BackgroundCutoutData
+import com.edipro.videoeditor.model.BeatAnalysisResult
+import com.edipro.videoeditor.model.BeatDensityMode
+import com.edipro.videoeditor.model.BgRemovalModelVariant
+import com.edipro.videoeditor.model.CaptionLanguage
+import com.edipro.videoeditor.model.CaptionSegment
+import com.edipro.videoeditor.model.CutoutBackgroundMode
+import com.edipro.videoeditor.model.ReframeFramingMode
+import com.edipro.videoeditor.model.ReframeKeyframe
+import com.edipro.videoeditor.model.ReframeSmoothness
+import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.RelightDepthModelVariant
+import com.edipro.videoeditor.model.RifeInterpolationData
+import com.edipro.videoeditor.model.RifeModelVariant
+import com.edipro.videoeditor.model.ScNetModelVariant
+import com.edipro.videoeditor.model.SeparatedStem
+import com.edipro.videoeditor.model.SilenceAnalysisResult
+import com.edipro.videoeditor.model.SpeechInterval
+import com.edipro.videoeditor.model.SpeedAutomation
+import com.edipro.videoeditor.model.SpeedKeyframe
+import com.edipro.videoeditor.model.StemKind
+import com.edipro.videoeditor.model.StemSeparationData
+import com.edipro.videoeditor.model.SuperResModelVariant
+import com.edipro.videoeditor.model.VideoEnhanceData
+import com.edipro.videoeditor.model.VoiceEffectType
+import com.edipro.videoeditor.model.WhisperModelVariant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.UUID
+
+/**
+ * Serializable job specification passed to the isolated child JVM (`--ai-worker <job.json>`).
+ * Running heavyweight ONNX Runtime sessions in a dedicated worker process guarantees that
+ * Linux immediately reclaims 100% of native ONNX/glibc memory on exit (crucial for 8 GB RAM PCs)
+ * and prevents an OOM kill (exit code 137) from ever crashing the main EdiPRO Desktop UI.
+ */
+@Serializable
+data class AiWorkerRequest(
+    val jobType: String,
+    val resultFilePath: String,
+    val clipId: String = "",
+    val sourceFilePath: String = "",
+    val isVideo: Boolean = true,
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = 0L,
+    val clipStartMs: Long = 0L,
+    val variantName: String = "",
+    val mixAmount: Float = 0.85f,
+    val speechBoost: Boolean = true,
+    val effectName: String = "NONE",
+    val intensity: Float = 0.85f,
+    val keepOriginalAudio: Boolean = false,
+    val languageName: String = "PORTUGUESE",
+    val maxWordsPerCaption: Int = 5,
+    val vadThreshold: Float = 0.45f,
+    val minSilenceMs: Long = 450L,
+    val paddingMs: Long = 100L,
+    val beatDensityName: String = "MAIN_BEATS",
+    val fps: Int = 20,
+    val edgeSoftness: Float = 0.25f,
+    val bgModeName: String = "TRANSPARENT",
+    val isFpsBoostMode: Boolean = false,
+    val projectSpeedMultiplier: Float = 1.0f,
+    val baseSpeed: Float = 1.0f,
+    val speedKeyframeTimesMs: List<Long> = emptyList(),
+    val speedKeyframeValues: List<Float> = emptyList(),
+    val smoothnessName: String = "SMOOTH",
+    val framingModeName: String = "PORTRAIT_9_16",
+    val manualZoomBoost: Float = 1.0f
+)
+
+@Serializable
+data class AiWorkerResponse(
+    val success: Boolean,
+    val errorMessage: String? = null,
+    val outputFilePath: String? = null,
+    val stemsVocalsPath: String? = null,
+    val stemsDrumsPath: String? = null,
+    val stemsBassPath: String? = null,
+    val stemsOtherPath: String? = null,
+    val stemsVariant: String? = null,
+    val stemsKeepOriginal: Boolean = false,
+    val captionStarts: List<Long> = emptyList(),
+    val captionEnds: List<Long> = emptyList(),
+    val captionTexts: List<String> = emptyList(),
+    val silenceKeepStarts: List<Long> = emptyList(),
+    val silenceKeepEnds: List<Long> = emptyList(),
+    val silenceTotalDurMs: Long = 0L,
+    val silenceRemovedMs: Long = 0L,
+    val silenceCount: Int = 0,
+    val beatBpm: Int = 0,
+    val beatTimesMs: List<Long> = emptyList(),
+    val cutoutImagePath: String? = null,
+    val cutoutBlurPath: String? = null,
+    val frameDir: String? = null,
+    val frameFps: Int = 0,
+    val frameCount: Int = 0,
+    val frameExt: String = "png",
+    val outputDurationMs: Long = 0L,
+    val depthImagePath: String? = null,
+    val isVideoSequence: Boolean = false,
+    val upscaledImagePath: String? = null,
+    val reframeKfTimes: List<Long> = emptyList(),
+    val reframeKfX: List<Float> = emptyList(),
+    val reframeKfY: List<Float> = emptyList(),
+    val reframeKfZoom: List<Float> = emptyList(),
+    val reframeKfConf: List<Float> = emptyList(),
+    val reframeFacesDetected: Int = 0,
+    val reframeTotalFrames: Int = 0
+)
+
+/**
+ * Entry point executed inside the isolated `--ai-worker <job.json>` child JVM process.
+ */
+object DesktopAiWorkerMain {
+
+    val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    const val JOB_VOICE_ENHANCE = "VOICE_ENHANCE"
+    const val JOB_VOICE_FX = "VOICE_FX"
+    const val JOB_SCNET = "SCNET"
+    const val JOB_WHISPER = "WHISPER"
+    const val JOB_SILERO_VAD = "SILERO_VAD"
+    const val JOB_AUTO_BEATS = "AUTO_BEATS"
+    const val JOB_BG_REMOVAL = "BG_REMOVAL"
+    const val JOB_RIFE = "RIFE"
+    const val JOB_RELIGHT = "RELIGHT"
+    const val JOB_SUPER_RES = "SUPER_RES"
+    const val JOB_AUTO_REFRAME = "AUTO_REFRAME"
+
+    fun runFromCli(jobFilePath: String): Int {
+        val jobFile = File(jobFilePath)
+        if (!jobFile.exists()) {
+            System.err.println("Worker job file not found: $jobFilePath")
+            return 2
+        }
+        val req = runCatching { json.decodeFromString(AiWorkerRequest.serializer(), jobFile.readText(Charsets.UTF_8)) }
+            .getOrElse { e ->
+                System.err.println("Invalid worker job JSON: ${e.message}")
+                return 3
+            }
+
+        val response = runBlocking {
+            executeRequest(req) { p, stage ->
+                val cleanStage = stage.replace('\n', ' ').replace('|', '/')
+                println("PROGRESS|$p|$cleanStage")
+                System.out.flush()
+            }
+        }
+
+        File(req.resultFilePath).writeText(json.encodeToString(AiWorkerResponse.serializer(), response), Charsets.UTF_8)
+        return if (response.success) 0 else 1
+    }
+
+    suspend fun executeRequest(
+        req: AiWorkerRequest,
+        onProgress: (Float, String) -> Unit
+    ): AiWorkerResponse {
+        val models = DesktopModelManager()
+        val srcFile = File(req.sourceFilePath)
+
+        return try {
+            when (req.jobType) {
+                JOB_VOICE_ENHANCE -> {
+                    val r = DesktopMossFormer2Engine(models).enhanceClipAudio(
+                        req.clipId, srcFile, req.mixAmount, req.speechBoost, onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(success = true, outputFilePath = r.absolutePath)
+                }
+
+                JOB_VOICE_FX -> {
+                    val fx = runCatching { VoiceEffectType.valueOf(req.effectName) }.getOrDefault(VoiceEffectType.NONE)
+                    val r = DesktopVoiceEffectsEngine().applyVoiceEffect(
+                        req.clipId, srcFile, fx, req.intensity, onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(success = true, outputFilePath = r?.absolutePath)
+                }
+
+                JOB_SCNET -> {
+                    val variant = runCatching { ScNetModelVariant.valueOf(req.variantName) }
+                        .getOrDefault(ScNetModelVariant.SCNET_MOBILE_2_75S)
+                    val data = DesktopScNetEngine(models).separateClipTo4Stems(
+                        req.clipId, srcFile, variant, req.keepOriginalAudio, onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(
+                        success = true,
+                        stemsVocalsPath = data.vocals.wavPath,
+                        stemsDrumsPath = data.drums.wavPath,
+                        stemsBassPath = data.bass.wavPath,
+                        stemsOtherPath = data.other.wavPath,
+                        stemsVariant = variant.name,
+                        stemsKeepOriginal = data.keepOriginalAudio
+                    )
+                }
+
+                JOB_WHISPER -> {
+                    val variant = runCatching { WhisperModelVariant.valueOf(req.variantName) }
+                        .getOrDefault(WhisperModelVariant.WHISPER_TINY_INT8)
+                    val lang = runCatching { CaptionLanguage.valueOf(req.languageName) }
+                        .getOrDefault(CaptionLanguage.PORTUGUESE)
+                    val speedAuto = reconstructSpeed(req)
+                    val rawDur = (req.trimEndMs - req.trimStartMs).coerceAtLeast(100L)
+                    val segs = DesktopWhisperEngine(models).transcribeClip(
+                        sourceFile = srcFile,
+                        trimStartMs = req.trimStartMs,
+                        trimEndMs = req.trimEndMs,
+                        variant = variant,
+                        language = lang,
+                        maxWordsPerCaption = req.maxWordsPerCaption,
+                        mapSourceToTimelineMs = { srcOff ->
+                            req.clipStartMs + speedAuto.mapSourceToOutputMs(srcOff, rawDur, req.projectSpeedMultiplier)
+                        },
+                        onProgress = onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(
+                        success = true,
+                        captionStarts = segs.map { it.startMs },
+                        captionEnds = segs.map { it.endMs },
+                        captionTexts = segs.map { it.text }
+                    )
+                }
+
+                JOB_SILERO_VAD -> {
+                    val res = DesktopSmartCutEngine(models).analyzeSilencesWithVad(
+                        req.clipId, srcFile, req.trimStartMs, req.trimEndMs,
+                        req.vadThreshold, req.minSilenceMs, req.paddingMs, onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(
+                        success = true,
+                        silenceKeepStarts = res.keepIntervals.map { it.startMs },
+                        silenceKeepEnds = res.keepIntervals.map { it.endMs },
+                        silenceTotalDurMs = res.totalSourceDurationMs,
+                        silenceRemovedMs = res.removedDurationMs,
+                        silenceCount = res.silenceCount
+                    )
+                }
+
+                JOB_AUTO_BEATS -> {
+                    val density = runCatching { BeatDensityMode.valueOf(req.beatDensityName) }
+                        .getOrDefault(BeatDensityMode.STRONG_BEATS)
+                    val speedAuto = reconstructSpeed(req)
+                    val rawDur = (req.trimEndMs - req.trimStartMs).coerceAtLeast(100L)
+                    val res = DesktopSmartCutEngine(models).analyzeBeats(
+                        targetId = req.clipId,
+                        sourceFile = srcFile,
+                        trimStartMs = req.trimStartMs,
+                        trimEndMs = req.trimEndMs,
+                        clipStartMs = req.clipStartMs,
+                        density = density,
+                        mapSourceToTimelineMs = { srcOff ->
+                            speedAuto.mapSourceToOutputMs(srcOff, rawDur, req.projectSpeedMultiplier)
+                        },
+                        onProgress = onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(success = true, beatBpm = res.estimatedBpm, beatTimesMs = res.timelineBeatsMs)
+                }
+
+                JOB_BG_REMOVAL -> {
+                    val variant = runCatching { BgRemovalModelVariant.valueOf(req.variantName) }
+                        .getOrDefault(BgRemovalModelVariant.RMBG_1_4)
+                    val bgMode = runCatching { CutoutBackgroundMode.valueOf(req.bgModeName) }
+                        .getOrDefault(CutoutBackgroundMode.TRANSPARENT)
+                    val engine = DesktopBgRemovalEngine(models)
+                    val data = if (req.isVideo) {
+                        engine.removeBackgroundFromVideo(
+                            req.clipId, srcFile, req.trimStartMs, req.trimEndMs,
+                            variant, req.fps, req.edgeSoftness, bgMode, onProgress
+                        ).getOrThrow()
+                    } else {
+                        engine.removeBackgroundFromPhoto(
+                            req.clipId, srcFile, variant, req.edgeSoftness, bgMode, onProgress
+                        ).getOrThrow()
+                    }
+                    AiWorkerResponse(
+                        success = true,
+                        isVideoSequence = data.isVideoSequence,
+                        cutoutImagePath = data.cutoutImagePath,
+                        cutoutBlurPath = data.blurredImagePath,
+                        frameDir = data.frameDir,
+                        frameFps = data.frameFps,
+                        frameCount = data.frameCount,
+                        frameExt = data.frameExt
+                    )
+                }
+
+                JOB_RIFE -> {
+                    val variant = runCatching { RifeModelVariant.valueOf(req.variantName) }
+                        .getOrDefault(RifeModelVariant.RIFE_V417_LITE)
+                    val speedAuto = reconstructSpeed(req)
+                    val data = DesktopRifeEngine(models).interpolateClip(
+                        req.clipId, srcFile, req.trimStartMs, req.trimEndMs,
+                        speedAuto, req.projectSpeedMultiplier, variant, req.fps, req.isFpsBoostMode, onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(
+                        success = true,
+                        frameDir = data.frameDir,
+                        frameFps = data.outputFps,
+                        frameCount = data.frameCount,
+                        outputDurationMs = data.outputDurationMs
+                    )
+                }
+
+                JOB_RELIGHT -> {
+                    val variant = runCatching { RelightDepthModelVariant.valueOf(req.variantName) }
+                        .getOrDefault(RelightDepthModelVariant.DEPTH_ANYTHING_V2_SMALL_INT8)
+                    val engine = DesktopRelightEngine(models)
+                    val data = if (req.isVideo) {
+                        engine.analyzeVideoDepth(
+                            req.clipId, srcFile, req.trimStartMs, req.trimEndMs, variant, req.fps, null, onProgress
+                        ).getOrThrow()
+                    } else {
+                        engine.analyzePhotoDepth(req.clipId, srcFile, variant, null, onProgress).getOrThrow()
+                    }
+                    AiWorkerResponse(
+                        success = true,
+                        isVideoSequence = data.isVideoSequence,
+                        depthImagePath = data.depthImagePath,
+                        frameDir = data.frameDir,
+                        frameFps = data.frameFps,
+                        frameCount = data.frameCount
+                    )
+                }
+
+                JOB_SUPER_RES -> {
+                    val variant = runCatching { SuperResModelVariant.valueOf(req.variantName) }
+                        .getOrDefault(SuperResModelVariant.REALESRGAN_X4_V3)
+                    val engine = DesktopSuperResEngine(models)
+                    val data = if (req.isVideo) {
+                        engine.upscaleVideo(
+                            srcFile, req.trimStartMs, req.trimEndMs, req.fps, variant, null, onProgress
+                        ).getOrThrow()
+                    } else {
+                        engine.upscalePhoto(srcFile, variant, null, onProgress).getOrThrow()
+                    }
+                    AiWorkerResponse(
+                        success = true,
+                        isVideoSequence = data.isVideoSequence,
+                        upscaledImagePath = data.upscaledImagePath,
+                        frameDir = data.frameDir,
+                        frameFps = data.frameFps,
+                        frameCount = data.frameCount,
+                        frameExt = data.frameExt
+                    )
+                }
+
+                JOB_AUTO_REFRAME -> {
+                    val smooth = runCatching { ReframeSmoothness.valueOf(req.smoothnessName) }.getOrDefault(ReframeSmoothness.BALANCED)
+                    val framing = runCatching { ReframeFramingMode.valueOf(req.framingModeName) }.getOrDefault(ReframeFramingMode.FOLLOW_FACE)
+                    val speedAuto = reconstructSpeed(req)
+                    val rawDur = (req.trimEndMs - req.trimStartMs).coerceAtLeast(100L)
+                    val data = DesktopAutoReframeEngine(models).trackClip(
+                        sourceFile = srcFile,
+                        isVideo = req.isVideo,
+                        trimStartMs = req.trimStartMs,
+                        trimEndMs = req.trimEndMs,
+                        smoothness = smooth,
+                        framingMode = framing,
+                        existingManualZoom = req.manualZoomBoost,
+                        mapSourceToOutputMs = { srcOff -> speedAuto.mapSourceToOutputMs(srcOff, rawDur, req.projectSpeedMultiplier) },
+                        onProgress = onProgress
+                    ).getOrThrow()
+                    AiWorkerResponse(
+                        success = true,
+                        reframeKfTimes = data.keyframes.map { it.localOutputTimeMs },
+                        reframeKfX = data.keyframes.map { it.focusX },
+                        reframeKfY = data.keyframes.map { it.focusY },
+                        reframeKfZoom = data.keyframes.map { it.zoom },
+                        reframeKfConf = data.keyframes.map { it.faceConfidence },
+                        reframeFacesDetected = data.facesDetectedFrames,
+                        reframeTotalFrames = data.totalAnalyzedFrames
+                    )
+                }
+
+                else -> AiWorkerResponse(success = false, errorMessage = "Tipo de trabalho IA desconhecido: ${req.jobType}")
+            }
+        } catch (t: Throwable) {
+            AiWorkerResponse(success = false, errorMessage = t.message ?: "Erro ao processar IA (${req.jobType}).")
+        }
+    }
+
+    private fun reconstructSpeed(req: AiWorkerRequest): SpeedAutomation {
+        val kfs = req.speedKeyframeTimesMs.zip(req.speedKeyframeValues).map { (t, s) -> SpeedKeyframe(t, s) }
+        return SpeedAutomation(baseSpeed = req.baseSpeed, keyframes = kfs)
+    }
+}
+
+/**
+ * Spawns the isolated `--ai-worker` child JVM subprocess for every ONNX task, streaming progress
+ * back to Compose UI, terminating immediately on cancellation, and cleanly reporting OOM kills.
+ */
+object DesktopAiWorkerClient {
+
+    fun parseProgressLine(line: String): Pair<Float, String>? {
+        if (!line.startsWith("PROGRESS|")) return null
+        val firstBar = line.indexOf('|')
+        val secondBar = line.indexOf('|', firstBar + 1)
+        if (firstBar < 0 || secondBar < 0) return null
+        val p = line.substring(firstBar + 1, secondBar).toFloatOrNull()?.coerceIn(0f, 1f) ?: return null
+        val stage = line.substring(secondBar + 1)
+        return p to stage
+    }
+
+    suspend fun runIsolatedJob(
+        request: AiWorkerRequest,
+        maxHeapMb: Int = 2048,
+        onProgress: (Float, String) -> Unit
+    ): Result<AiWorkerResponse> = withContext(Dispatchers.IO) {
+        val workDir = DesktopPaths.workerDir.apply { mkdirs() }
+        val uid = UUID.randomUUID().toString()
+        val jobFile = File(workDir, "job_$uid.json")
+        val resultFile = File(workDir, "res_$uid.json")
+        val finalReq = request.copy(resultFilePath = resultFile.absolutePath)
+        jobFile.writeText(DesktopAiWorkerMain.json.encodeToString(AiWorkerRequest.serializer(), finalReq), Charsets.UTF_8)
+
+        val javaBin = File(System.getProperty("java.home"), "bin/java").absolutePath
+        val classpath = System.getProperty("java.class.path")
+
+        if (!File(javaBin).exists() || classpath.isNullOrBlank()) {
+            // Safe fallback (e.g., restricted test runner) -> run in-process
+            val resp = DesktopAiWorkerMain.executeRequest(finalReq, onProgress)
+            runCatching { jobFile.delete() }
+            runCatching { resultFile.delete() }
+            return@withContext if (resp.success) Result.success(resp) else Result.failure(IllegalStateException(resp.errorMessage ?: "Erro na IA."))
+        }
+
+        val cmd = listOf(
+            javaBin,
+            "-Xmx${maxHeapMb.coerceIn(768, 3072)}m",
+            "-Djava.awt.headless=true",
+            "-cp", classpath,
+            "com.edipro.desktop.MainKt",
+            "--ai-worker", jobFile.absolutePath
+        )
+
+        var proc: Process? = null
+        try {
+            val pb = ProcessBuilder(cmd).redirectErrorStream(false)
+            pb.environment()["MALLOC_ARENA_MAX"] = "2"
+            proc = pb.start()
+            val errLines = mutableListOf<String>()
+            val errThread = Thread {
+                runCatching {
+                    proc.errorStream.bufferedReader().forEachLine { line ->
+                        if (errLines.size < 40) errLines.add(line)
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            proc.inputStream.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    parseProgressLine(line)?.let { (p, stage) -> onProgress(p, stage) }
+                }
+            }
+            val exitCode = proc.waitFor()
+            runCatching { errThread.join(1000L) }
+
+            if (exitCode == 137 || exitCode == 134) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "O sistema interrompeu o processo da IA por falta de memória RAM livre (código $exitCode). " +
+                            "Feche abas do navegador ou use um modelo mais leve — seu projeto continua intacto!"
+                    )
+                )
+            }
+
+            if (resultFile.exists()) {
+                val resp = DesktopAiWorkerMain.json.decodeFromString(
+                    AiWorkerResponse.serializer(),
+                    resultFile.readText(Charsets.UTF_8)
+                )
+                return@withContext if (resp.success) {
+                    Result.success(resp)
+                } else {
+                    Result.failure(IllegalStateException(resp.errorMessage ?: "Erro no processamento de IA."))
+                }
+            }
+
+            val errTail = errLines.takeLast(3).joinToString(" | ").ifBlank { "código $exitCode" }
+            Result.failure(IllegalStateException("Falha ao executar processo isolado de IA ($errTail)."))
+        } catch (ce: CancellationException) {
+            proc?.destroyForcibly()
+            throw ce
+        } catch (t: Throwable) {
+            proc?.destroyForcibly()
+            Result.failure(IllegalStateException(t.message ?: "Erro ao executar IA."))
+        } finally {
+            runCatching { proc?.destroyForcibly() }
+            runCatching { jobFile.delete() }
+            runCatching { resultFile.delete() }
+        }
+    }
+
+    // ---- Helper mappers from AiWorkerResponse back into shared-core domain models ----
+
+    fun toStemSeparationData(resp: AiWorkerResponse): StemSeparationData {
+        val variant = runCatching { ScNetModelVariant.valueOf(resp.stemsVariant ?: "") }
+            .getOrDefault(ScNetModelVariant.SCNET_MOBILE_2_75S)
+        return StemSeparationData(
+            modelVariant = variant,
+            keepOriginalAudio = resp.stemsKeepOriginal,
+            vocals = SeparatedStem(StemKind.VOCALS, resp.stemsVocalsPath ?: ""),
+            drums = SeparatedStem(StemKind.DRUMS, resp.stemsDrumsPath ?: ""),
+            bass = SeparatedStem(StemKind.BASS, resp.stemsBassPath ?: ""),
+            other = SeparatedStem(StemKind.OTHER, resp.stemsOtherPath ?: "")
+        )
+    }
+
+    fun toCaptionSegments(resp: AiWorkerResponse): List<CaptionSegment> {
+        val n = minOf(resp.captionStarts.size, resp.captionEnds.size, resp.captionTexts.size)
+        return (0 until n).map { i -> CaptionSegment(resp.captionStarts[i], resp.captionEnds[i], resp.captionTexts[i]) }
+    }
+
+    fun toSilenceResult(targetId: String, resp: AiWorkerResponse): SilenceAnalysisResult {
+        val n = minOf(resp.silenceKeepStarts.size, resp.silenceKeepEnds.size)
+        val intervals = (0 until n).map { i -> SpeechInterval(resp.silenceKeepStarts[i], resp.silenceKeepEnds[i]) }
+        return SilenceAnalysisResult(
+            targetId = targetId,
+            keepIntervals = intervals,
+            silenceCount = resp.silenceCount,
+            removedDurationMs = resp.silenceRemovedMs,
+            totalSourceDurationMs = resp.silenceTotalDurMs
+        )
+    }
+
+    fun toBeatResult(targetId: String, resp: AiWorkerResponse): BeatAnalysisResult =
+        BeatAnalysisResult(targetId, resp.beatBpm, resp.beatTimesMs)
+
+    fun toCutoutData(variant: BgRemovalModelVariant, bgMode: CutoutBackgroundMode, edgeSoftness: Float, trimStartMs: Long, resp: AiWorkerResponse): BackgroundCutoutData =
+        BackgroundCutoutData(
+            modelVariant = variant,
+            isVideoSequence = resp.isVideoSequence,
+            cutoutImagePath = resp.cutoutImagePath,
+            blurredImagePath = resp.cutoutBlurPath,
+            frameDir = resp.frameDir,
+            frameFps = resp.frameFps.coerceAtLeast(8),
+            frameCount = resp.frameCount,
+            sourceTrimStartMs = trimStartMs,
+            bgMode = bgMode,
+            edgeSoftness = edgeSoftness,
+            frameExt = resp.frameExt.ifBlank { "png" }
+        )
+
+    fun toRifeData(variant: RifeModelVariant, resp: AiWorkerResponse): RifeInterpolationData =
+        RifeInterpolationData(
+            modelVariant = variant,
+            frameDir = resp.frameDir ?: "",
+            outputFps = resp.frameFps.coerceAtLeast(24),
+            frameCount = resp.frameCount,
+            outputDurationMs = resp.outputDurationMs
+        )
+
+    fun toRelightData(variant: RelightDepthModelVariant, trimStartMs: Long, existing: RelightData?, resp: AiWorkerResponse): RelightData {
+        val base = existing ?: RelightData()
+        return base.copy(
+            enabled = true,
+            hasAiDepthMap = true,
+            modelVariant = variant,
+            isVideoSequence = resp.isVideoSequence,
+            depthImagePath = resp.depthImagePath,
+            frameDir = resp.frameDir,
+            frameFps = resp.frameFps.coerceIn(12, 30),
+            frameCount = resp.frameCount,
+            startFrameIndex = 0,
+            sourceTrimStartMs = trimStartMs
+        )
+    }
+
+    fun toEnhanceData(variant: SuperResModelVariant, trimStartMs: Long, existing: VideoEnhanceData?, resp: AiWorkerResponse): VideoEnhanceData {
+        val base = existing ?: VideoEnhanceData()
+        return base.copy(
+            enabled = true,
+            upscaleVariant = variant,
+            isVideoSequence = resp.isVideoSequence,
+            upscaledImagePath = resp.upscaledImagePath,
+            frameDir = resp.frameDir,
+            frameFps = resp.frameFps.coerceIn(6, 24),
+            frameCount = resp.frameCount,
+            sourceTrimStartMs = trimStartMs,
+            frameExt = resp.frameExt.ifBlank { "png" }
+        )
+    }
+
+    fun toAutoReframeData(smoothness: ReframeSmoothness, framingMode: ReframeFramingMode, manualZoom: Float, resp: AiWorkerResponse): AutoReframeData {
+        val n = minOf(resp.reframeKfTimes.size, resp.reframeKfX.size, resp.reframeKfY.size, resp.reframeKfZoom.size, resp.reframeKfConf.size)
+        val kfs = (0 until n).map { i ->
+            ReframeKeyframe(resp.reframeKfTimes[i], resp.reframeKfX[i], resp.reframeKfY[i], resp.reframeKfZoom[i], resp.reframeKfConf[i])
+        }
+        return AutoReframeData(
+            enabled = true,
+            smoothness = smoothness,
+            framingMode = framingMode,
+            manualZoomBoost = manualZoom.coerceIn(1f, 2f),
+            keyframes = kfs,
+            facesDetectedFrames = resp.reframeFacesDetected,
+            totalAnalyzedFrames = resp.reframeTotalFrames
+        )
+    }
+}

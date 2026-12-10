@@ -150,8 +150,9 @@ class VideoExportEngine(private val context: Context) {
             val deferredStems = mutableListOf<() -> Unit>()
 
             for (clip in state.mainClips) {
+                val clipStems = clip.stems
                 val customAudioPath = resolveCustomAudioPath(clip.voiceEffectAudioPath, clip.enhancedAudioPath)
-                val replaceOriginalWithStems = clip.stems != null && !clip.stems.keepOriginalAudio
+                val replaceOriginalWithStems = clipStems != null && !clipStems.keepOriginalAudio
                 val useInlineMainAudio = clip.kind == MediaKind.VIDEO && customAudioPath == null && !replaceOriginalWithStems
 
                 val firstRifeFile = clip.rifeFrames?.resolveFramePath(0L)?.let { File(it) }?.takeIf { it.exists() }
@@ -306,12 +307,11 @@ class VideoExportEngine(private val context: Context) {
                 }
 
                 // If SCNet 4 stems exist, schedule them synced to mainCursorMs
-                if (clip.stems != null) {
+                if (clipStems != null) {
                     val startSnapshot = mainCursorMs
-                    val stemsSnapshot = clip.stems
                     deferredStems.add {
                         addStemSequences(
-                            stems = stemsSnapshot,
+                            stems = clipStems,
                             clipStartMs = startSnapshot,
                             trimStartMs = safeClipStart,
                             trimEndMs = safeClipEnd,
@@ -337,8 +337,9 @@ class VideoExportEngine(private val context: Context) {
 
             // 3. Audio Track clips (Master x AudioTrack x AudioClip + VoiceFX/AI + SCNet 4 stems)
             for (audioClip in state.audioClips) {
+                val audioStems = audioClip.stems
                 val customPath = resolveCustomAudioPath(audioClip.voiceEffectAudioPath, audioClip.enhancedAudioPath)
-                val replaceWithStems = audioClip.stems != null && !audioClip.stems.keepOriginalAudio
+                val replaceWithStems = audioStems != null && !audioStems.keepOriginalAudio
                 if (!replaceWithStems) {
                     val uri = if (customPath != null) Uri.fromFile(File(customPath)) else audioClip.uriString.toUri()
                     val item = MediaItem.Builder()
@@ -365,9 +366,9 @@ class VideoExportEngine(private val context: Context) {
                     seqBuilder.addItem(edited)
                     sequences.add(seqBuilder.build())
                 }
-                if (audioClip.stems != null) {
+                if (audioStems != null) {
                     addStemSequences(
-                        stems = audioClip.stems,
+                        stems = audioStems,
                         clipStartMs = audioClip.startMs,
                         trimStartMs = audioClip.trimStartMs,
                         trimEndMs = audioClip.trimEndMs,
@@ -381,11 +382,13 @@ class VideoExportEngine(private val context: Context) {
             for (track in state.overlayTracks) {
                 if (!track.isVisible) continue
                 for (overlay in track.items) {
-                    if (overlay.type != OverlayType.VIDEO || overlay.uriString == null) continue
+                    val overlayUriStr = overlay.uriString
+                    if (overlay.type != OverlayType.VIDEO || overlayUriStr == null) continue
+                    val overlayStems = overlay.stems
                     val customPath = resolveCustomAudioPath(overlay.voiceEffectAudioPath, overlay.enhancedAudioPath)
-                    val replaceWithStems = overlay.stems != null && !overlay.stems.keepOriginalAudio
+                    val replaceWithStems = overlayStems != null && !overlayStems.keepOriginalAudio
                     if (!replaceWithStems) {
-                        val uri = if (customPath != null) Uri.fromFile(File(customPath)) else overlay.uriString.toUri()
+                        val uri = if (customPath != null) Uri.fromFile(File(customPath)) else overlayUriStr.toUri()
                         val item = MediaItem.Builder()
                             .setUri(uri)
                             .setClippingConfiguration(
@@ -410,9 +413,9 @@ class VideoExportEngine(private val context: Context) {
                         seqBuilder.addItem(edited)
                         sequences.add(seqBuilder.build())
                     }
-                    if (overlay.stems != null) {
+                    if (overlayStems != null) {
                         addStemSequences(
-                            stems = overlay.stems,
+                            stems = overlayStems,
                             clipStartMs = overlay.startMs,
                             trimStartMs = overlay.trimStartMs,
                             trimEndMs = overlay.trimEndMs,
@@ -816,12 +819,13 @@ private class TimelineCompositeBitmapOverlay(
         } else {
             itemLocalTimelineMs
         }
-        val cutoutLookupMs = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
-            (item.trimStartMs + srcOffsetMs - item.cutout.sourceTrimStartMs).coerceAtLeast(0L)
+        val itemCutout = item.cutout
+        val cutoutLookupMs = if (item.type == OverlayType.VIDEO && itemCutout?.isVideoSequence == true) {
+            (item.trimStartMs + srcOffsetMs - itemCutout.sourceTrimStartMs).coerceAtLeast(0L)
         } else {
             itemLocalTimelineMs
         }
-        val cutoutPath = item.cutout?.resolveCutoutFramePath(cutoutLookupMs)
+        val cutoutPath = itemCutout?.resolveCutoutFramePath(cutoutLookupMs)
         val itemRelight = item.relight?.takeIf { it.enabled }
         val itemRelightLookupMs = if (item.type == OverlayType.VIDEO && itemRelight?.isVideoSequence == true) {
             (item.trimStartMs + srcOffsetMs - itemRelight.sourceTrimStartMs).coerceAtLeast(0L)

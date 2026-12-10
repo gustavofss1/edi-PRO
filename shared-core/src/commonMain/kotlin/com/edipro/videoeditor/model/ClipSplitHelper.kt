@@ -1,6 +1,9 @@
 package com.edipro.videoeditor.model
 
-import java.util.UUID
+import com.edipro.videoeditor.platform.currentEpochMs
+import com.edipro.videoeditor.platform.newEdiId
+import com.edipro.videoeditor.platform.pad5
+
 
 sealed interface SplitOutcome {
     data class Success(val updatedState: ProjectState, val message: String) : SplitOutcome
@@ -128,7 +131,7 @@ object ClipSplitHelper {
         )
 
         val secondPart = clip.copy(
-            id = UUID.randomUUID().toString(),
+            id = newEdiId(),
             trimStartMs = splitSourceMs,
             trimEndMs = safeTrimEnd,
             speedAutomation = secondSpeed,
@@ -180,7 +183,7 @@ object ClipSplitHelper {
             stems = clip.stems?.sliceForClip(0L, splitOffset)
         )
         val secondPart = clip.copy(
-            id = UUID.randomUUID().toString(),
+            id = newEdiId(),
             startMs = clip.startMs + splitOffset,
             trimStartMs = splitSourceMs,
             trimEndMs = safeTrimEnd,
@@ -261,7 +264,7 @@ object ClipSplitHelper {
             relight = item.relight?.sliceForClip(0L, splitOffsetOut)
         )
         val secondPart = item.copy(
-            id = UUID.randomUUID().toString(),
+            id = newEdiId(),
             startMs = item.startMs + splitOffsetOut,
             trimStartMs = splitSourceMs,
             trimEndMs = safeTrimEnd,
@@ -431,7 +434,7 @@ object ClipSplitHelper {
             val outDur = (outEnd - outStart).coerceAtLeast(40L)
 
             clip.copy(
-                id = if (partIdx == 0) clip.id else UUID.randomUUID().toString(),
+                id = if (partIdx == 0) clip.id else newEdiId(),
                 trimStartMs = partTrimStart,
                 trimEndMs = partTrimEnd,
                 speedAutomation = if (clip.kind == MediaKind.VIDEO) {
@@ -487,7 +490,7 @@ object ClipSplitHelper {
             val partStartOnTimeline = if (removeSilences) cursorTimelineMs else (clip.startMs + seg.startMs)
             cursorTimelineMs += partDur
             clip.copy(
-                id = if (partIdx == 0) clip.id else UUID.randomUUID().toString(),
+                id = if (partIdx == 0) clip.id else newEdiId(),
                 startMs = partStartOnTimeline,
                 trimStartMs = safeTrimStart + seg.startMs,
                 trimEndMs = safeTrimStart + seg.endMs,
@@ -550,7 +553,7 @@ object ClipSplitHelper {
             cursorTimelineMs += outDur
 
             item.copy(
-                id = if (partIdx == 0) item.id else UUID.randomUUID().toString(),
+                id = if (partIdx == 0) item.id else newEdiId(),
                 startMs = partTimelineStart,
                 trimStartMs = partTrimStart,
                 trimEndMs = partTrimEnd,

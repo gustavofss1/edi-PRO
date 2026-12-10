@@ -1,6 +1,9 @@
 package com.edipro.videoeditor.model
 
-import java.util.UUID
+import com.edipro.videoeditor.platform.currentEpochMs
+import com.edipro.videoeditor.platform.newEdiId
+import com.edipro.videoeditor.platform.pad5
+
 import kotlin.math.abs
 
 /**
@@ -284,7 +287,7 @@ data class EvaluatedLightPose(
  * A single 3D virtual light source positioned in normalized image + depth space.
  */
 data class VirtualLight3D(
-    val id: String = UUID.randomUUID().toString(),
+    val id: String = newEdiId(),
     val name: String = "Luz 1",
     val type: RelightLightType = RelightLightType.POINT_3D,
     val targetZone: RelightTargetZone = RelightTargetZone.FULL_SCENE,
@@ -444,7 +447,7 @@ data class RelightData(
             .toInt()
             .coerceIn(0, frameCount - 1)
         val absIdx = (startFrameIndex + relIdx).coerceAtLeast(0)
-        return "$dir/depth_${String.format("%05d", absIdx)}.png"
+        return "$dir/depth_${pad5(absIdx)}.png"
     }
 
     fun resolveSourceFramePath(sourceOffsetFromClipStartMs: Long): String? {
@@ -455,7 +458,7 @@ data class RelightData(
             .toInt()
             .coerceIn(0, frameCount - 1)
         val absIdx = (startFrameIndex + relIdx).coerceAtLeast(0)
-        return "$dir/src_${String.format("%05d", absIdx)}.jpg"
+        return "$dir/src_${pad5(absIdx)}.jpg"
     }
 
     /**

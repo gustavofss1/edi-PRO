@@ -1,0 +1,616 @@
+package com.edipro.desktop.media
+
+import com.edipro.desktop.fonts.DesktopFontCatalog
+import com.edipro.videoeditor.ai.AutoReframeMath
+import com.edipro.videoeditor.ai.EnhanceImageMath
+import com.edipro.videoeditor.ai.Relight3DRenderer
+import com.edipro.videoeditor.model.CutoutBackgroundMode
+import com.edipro.videoeditor.model.MediaKind
+import com.edipro.videoeditor.model.OverlayItem
+import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.ReframeCameraPose
+import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.TextAlignOption
+import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VideoEnhanceData
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.awt.AlphaComposite
+import java.awt.BasicStroke
+import java.awt.Color
+import java.awt.Graphics2D
+import java.awt.RenderingHints
+import java.awt.geom.AffineTransform
+import java.awt.geom.RoundRectangle2D
+import java.awt.image.BufferedImage
+import java.io.BufferedOutputStream
+import java.io.File
+import java.util.UUID
+import javax.imageio.ImageIO
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Pixel-accurate frame-by-frame compositing helper & FFmpeg MP4 exporter for Zorin OS Desktop.
+ * Supports every EdiPRO effect identically to Android:
+ *  - Cutout (transparent/chroma/custom scenario/blur)
+ *  - RIFE 30/60/120fps frames
+ *  - AI 3D Relight (Depth Anything V2 surface normal lighting + keyframes)
+ *  - Color Studio (4x5 matrix + 3x3 Unsharp Mask sharpening + cinematic vignette) + AI Super-Resolution
+ *  - AI Auto-Reframe gimbal focus crop (zero black bars)
+ *  - Dynamic Layer Overlays (Video, Photo, Styled Text / Auto Captions with all 90 Google Fonts)
+ *  - Full 48 kHz stereo mixed audio (3-level volume keyframes, SCNet 4 stems, Voice FX, MossFormer2)
+ *  - Automatic Intel Quick Sync VA-API (`h264_vaapi`) with graceful fallback to `libx264`
+ */
+object DesktopFrameCompositor {
+
+    fun renderRelitBufferedImage(
+        src: BufferedImage,
+        depthPngPath: String?,
+        config: RelightData,
+        localOutputTimeMs: Long
+    ): BufferedImage {
+        val argbSrc = DesktopMediaEngine.toArgb(src)
+        val w = argbSrc.width
+        val h = argbSrc.height
+        val srcPixels = IntArray(w * h)
+        argbSrc.getRGB(0, 0, w, h, srcPixels, 0, w)
+
+        var depthMap: FloatArray? = null
+        var depthW = 0
+        var depthH = 0
+        if (!depthPngPath.isNullOrBlank()) {
+            val df = File(depthPngPath)
+            if (df.exists()) {
+                val depthImg = runCatching { ImageIO.read(df) }.getOrNull()
+                if (depthImg != null) {
+                    depthW = depthImg.width
+                    depthH = depthImg.height
+                    val dPx = IntArray(depthW * depthH)
+                    depthImg.getRGB(0, 0, depthW, depthH, dPx, 0, depthW)
+                    depthMap = FloatArray(dPx.size) { ((dPx[it] ushr 16) and 0xFF) / 255f }
+                }
+            }
+        }
+        if (depthMap == null) {
+            depthW = min(w, 192).coerceAtLeast(16)
+            depthH = min(h, 192).coerceAtLeast(16)
+            val small = DesktopMediaEngine.downscaleToArgb(argbSrc, max(depthW, depthH))
+            depthW = small.width
+            depthH = small.height
+            val sPx = IntArray(depthW * depthH)
+            small.getRGB(0, 0, depthW, depthH, sPx, 0, depthW)
+            depthMap = Relight3DRenderer.synthesizeFallbackDepth(sPx, depthW, depthH)
+        }
+
+        val outPixels = Relight3DRenderer.relightPixels(
+            srcPixels = srcPixels,
+            width = w,
+            height = h,
+            depth01 = depthMap,
+            depthW = depthW,
+            depthH = depthH,
+            config = config,
+            localOutputTimeMs = localOutputTimeMs
+        )
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        out.setRGB(0, 0, w, h, outPixels, 0, w)
+        return out
+    }
+
+    fun renderEnhancedBufferedImage(src: BufferedImage, config: VideoEnhanceData): BufferedImage {
+        if (!config.hasColorAdjustments()) return DesktopMediaEngine.toArgb(src)
+        val argbSrc = DesktopMediaEngine.toArgb(src)
+        val w = argbSrc.width
+        val h = argbSrc.height
+        val srcPixels = IntArray(w * h)
+        argbSrc.getRGB(0, 0, w, h, srcPixels, 0, w)
+        val graded = EnhanceImageMath.applyColorGradeAndSharpenPixels(srcPixels, w, h, config)
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        out.setRGB(0, 0, w, h, graded, 0, w)
+        return out
+    }
+
+    fun drawCenterCrop(
+        g: Graphics2D,
+        img: BufferedImage,
+        canvasW: Int,
+        canvasH: Int,
+        reframePose: ReframeCameraPose? = null
+    ) {
+        val bw = img.width.coerceAtLeast(1).toFloat()
+        val bh = img.height.coerceAtLeast(1).toFloat()
+        if (reframePose != null) {
+            val b = AutoReframeMath.computeFocusDrawBounds(
+                srcW = bw,
+                srcH = bh,
+                dstW = canvasW.toFloat(),
+                dstH = canvasH.toFloat(),
+                focusX = reframePose.focusX,
+                focusY = reframePose.focusY,
+                zoom = reframePose.zoom
+            )
+            g.drawImage(
+                img,
+                b.left.roundToInt(),
+                b.top.roundToInt(),
+                (b.right - b.left).roundToInt().coerceAtLeast(1),
+                (b.bottom - b.top).roundToInt().coerceAtLeast(1),
+                null
+            )
+        } else {
+            val scale = max(canvasW / bw, canvasH / bh)
+            val drawW = (bw * scale).roundToInt()
+            val drawH = (bh * scale).roundToInt()
+            val left = (canvasW - drawW) / 2
+            val top = (canvasH - drawH) / 2
+            g.drawImage(img, left, top, drawW, drawH, null)
+        }
+    }
+
+    fun drawStyledText(
+        g: Graphics2D,
+        style: TextStyleConfig,
+        canvasW: Int,
+        alpha: Float
+    ) {
+        val scaleFactor = (canvasW / 360f).coerceAtLeast(1f)
+        val fontPx = style.fontSizeSp * scaleFactor
+        val font = DesktopFontCatalog.getAwtFont(style.fontId, fontPx, style.isBold, style.isItalic)
+        g.font = font
+        val fm = g.fontMetrics
+        val lines = style.text.ifBlank { " " }.split("\n")
+        val lineHeight = fm.height
+        val maxLineW = lines.maxOfOrNull { fm.stringWidth(it) } ?: 10
+        val totalH = lineHeight * lines.size
+        val padH = (12f * scaleFactor).roundToInt()
+        val padV = (7f * scaleFactor).roundToInt()
+
+        val oldComp = g.composite
+        g.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha.coerceIn(0f, 1f))
+
+        // Background pill
+        val bgAlpha = ((style.backgroundColorArgb ushr 24) and 0xFF).toInt()
+        if (bgAlpha > 0) {
+            val r = ((style.backgroundColorArgb ushr 16) and 0xFF).toInt()
+            val gr = ((style.backgroundColorArgb ushr 8) and 0xFF).toInt()
+            val b = (style.backgroundColorArgb and 0xFF).toInt()
+            g.color = Color(r, gr, b, bgAlpha)
+            val pill = RoundRectangle2D.Float(
+                -maxLineW / 2f - padH,
+                -totalH / 2f - padV,
+                (maxLineW + padH * 2).toFloat(),
+                (totalH + padV * 2).toFloat(),
+                10f * scaleFactor,
+                10f * scaleFactor
+            )
+            g.fill(pill)
+        }
+
+        val textA = ((style.textColorArgb ushr 24) and 0xFF).toInt()
+        val textR = ((style.textColorArgb ushr 16) and 0xFF).toInt()
+        val textG = ((style.textColorArgb ushr 8) and 0xFF).toInt()
+        val textB = (style.textColorArgb and 0xFF).toInt()
+        val textColor = Color(textR, textG, textB, textA)
+
+        val strokeA = ((style.strokeColorArgb ushr 24) and 0xFF).toInt()
+        val strokeColor = Color(
+            ((style.strokeColorArgb ushr 16) and 0xFF).toInt(),
+            ((style.strokeColorArgb ushr 8) and 0xFF).toInt(),
+            (style.strokeColorArgb and 0xFF).toInt(),
+            strokeA
+        )
+
+        val frc = g.fontRenderContext
+        lines.forEachIndexed { i, line ->
+            val lw = fm.stringWidth(line)
+            val x = when (style.alignment) {
+                TextAlignOption.LEFT -> -maxLineW / 2f
+                TextAlignOption.CENTER -> -lw / 2f
+                TextAlignOption.RIGHT -> maxLineW / 2f - lw
+            }
+            val y = -totalH / 2f + fm.ascent + i * lineHeight
+
+            if (style.shadowEnabled) {
+                g.color = Color(0, 0, 0, 170)
+                g.drawString(line, x + 2.5f * scaleFactor, y + 2.5f * scaleFactor)
+            }
+            if (style.strokeWidthDp > 0.1f && strokeA > 0) {
+                val gv = font.createGlyphVector(frc, line)
+                val outline = gv.getOutline(x, y)
+                g.color = strokeColor
+                g.stroke = BasicStroke(style.strokeWidthDp * scaleFactor * 1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                g.draw(outline)
+            }
+            g.color = textColor
+            g.drawString(line, x, y)
+        }
+        g.composite = oldComp
+    }
+}
+
+class DesktopVideoExportEngine {
+
+    suspend fun exportProjectToMp4(
+        state: ProjectState,
+        outputMp4: File,
+        onProgress: (Float, String) -> Unit
+    ): Result<File> = withContext(Dispatchers.Default) {
+        if (!DesktopMediaEngine.isFfmpegAvailable) {
+            return@withContext Result.failure(IllegalStateException("FFmpeg não encontrado no sistema. Instale com: sudo apt install ffmpeg"))
+        }
+        val totalDurationMs = state.totalDurationMs()
+        if (totalDurationMs < 100L) {
+            return@withContext Result.failure(IllegalStateException("Adicione pelo menos um vídeo, foto ou texto antes de exportar."))
+        }
+
+        val (outW, outH) = computeExportDimensions(state)
+        val fps = resolveExportFps(state)
+        val totalFrames = ceil((totalDurationMs / 1000.0) * fps).toInt().coerceAtLeast(1)
+        val tempWav = File(outputMp4.parentFile ?: File("/tmp"), ".edipro_mix_${UUID.randomUUID()}.wav")
+        val imageCache = LinkedHashMap<String, BufferedImage>(24, 0.75f, true)
+
+        fun loadCachedImage(pathOrUri: String): BufferedImage? {
+            imageCache[pathOrUri]?.let { return it }
+            val f = DesktopMediaEngine.resolveLocalFile(pathOrUri)
+            if (!f.exists()) return null
+            val loaded = runCatching { ImageIO.read(f) }.getOrNull()?.let { DesktopMediaEngine.toArgb(it) } ?: return null
+            if (imageCache.size > 24) imageCache.remove(imageCache.keys.first())
+            imageCache[pathOrUri] = loaded
+            return loaded
+        }
+
+        try {
+            outputMp4.parentFile?.mkdirs()
+
+            // 1. Mix full 48 kHz stereo audio into temporary WAV
+            onProgress(0.04f, "Mixando áudio multi-faixa (48 kHz)...")
+            val stereoPcm = DesktopMediaEngine.mixProjectAudio48kStereo(state, 0L, totalDurationMs) { p ->
+                onProgress(0.04f + p * 0.14f, "Mixando áudio (${(p * 100).roundToInt()}%)...")
+            }
+            DesktopMediaEngine.writeStereoWav48k(stereoPcm, tempWav)
+
+            // 2. Start FFmpeg encoder (Intel VA-API if verified functional on this Zorin PC, else libx264)
+            val useVaapi = DesktopMediaEngine.isIntelVaapiFunctional
+            val codecLabel = if (useVaapi) "Intel VA-API (Hardware)" else "x264 (CPU)"
+            onProgress(0.20f, "Iniciando codificador $codecLabel (${outW}×${outH} @ ${fps}fps)...")
+
+            val cmd = buildList {
+                addAll(listOf("ffmpeg", "-y", "-hide_banner", "-loglevel", "error"))
+                if (useVaapi) {
+                    addAll(listOf("-vaapi_device", "/dev/dri/renderD128"))
+                }
+                addAll(
+                    listOf(
+                        "-f", "rawvideo",
+                        "-pix_fmt", "rgb24",
+                        "-s", "${outW}x${outH}",
+                        "-r", fps.toString(),
+                        "-i", "pipe:0",
+                        "-i", tempWav.absolutePath,
+                        "-map", "0:v:0",
+                        "-map", "1:a:0"
+                    )
+                )
+                if (useVaapi) {
+                    addAll(listOf("-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "20"))
+                } else {
+                    addAll(listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"))
+                }
+                addAll(
+                    listOf(
+                        "-c:a", "aac", "-b:a", "192k",
+                        "-shortest",
+                        "-movflags", "+faststart",
+                        outputMp4.absolutePath
+                    )
+                )
+            }
+
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val errBuf = StringBuilder()
+            val errReader = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader().forEachLine { errBuf.appendLine(it) }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val frameCanvas = BufferedImage(outW, outH, BufferedImage.TYPE_INT_ARGB)
+            val argbBuf = IntArray(outW * outH)
+            val rgb24 = ByteArray(outW * outH * 3)
+
+            try {
+                BufferedOutputStream(proc.outputStream, 256 * 1024).use { pipe ->
+                    for (frameIdx in 0 until totalFrames) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val timeMs = (frameIdx * 1000L) / fps
+                        renderCompositeFrame(
+                            canvas = frameCanvas,
+                            state = state,
+                            timeMs = timeMs,
+                            loadImage = ::loadCachedImage
+                        )
+                        frameCanvas.getRGB(0, 0, outW, outH, argbBuf, 0, outW)
+                        var bOff = 0
+                        for (px in argbBuf) {
+                            rgb24[bOff++] = ((px ushr 16) and 0xFF).toByte()
+                            rgb24[bOff++] = ((px ushr 8) and 0xFF).toByte()
+                            rgb24[bOff++] = (px and 0xFF).toByte()
+                        }
+                        pipe.write(rgb24)
+
+                        if (frameIdx % max(1, fps / 3) == 0 || frameIdx == totalFrames - 1) {
+                            val p = 0.22f + 0.74f * ((frameIdx + 1).toFloat() / totalFrames.toFloat())
+                            onProgress(p, "Renderizando $codecLabel: quadro ${frameIdx + 1}/$totalFrames...")
+                        }
+                    }
+                    pipe.flush()
+                }
+
+                onProgress(0.97f, "Finalizando arquivo MP4...")
+                val exit = proc.waitFor()
+                errReader.join(1500L)
+                if (exit != 0 || !outputMp4.exists() || outputMp4.length() < 1024L) {
+                    throw IllegalStateException("FFmpeg falhou (código $exit): ${errBuf.toString().take(300)}")
+                }
+            } finally {
+                if (proc.isAlive) proc.destroyForcibly()
+            }
+
+            onProgress(1f, "Vídeo salvo em ${outputMp4.absolutePath}")
+            Result.success(outputMp4)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            if (outputMp4.exists()) outputMp4.delete()
+            throw ce
+        } catch (t: Throwable) {
+            if (outputMp4.exists()) outputMp4.delete()
+            Result.failure(IllegalStateException(t.message ?: "Erro ao exportar MP4."))
+        } finally {
+            if (tempWav.exists()) tempWav.delete()
+        }
+    }
+
+    fun renderPreviewFrame(
+        state: ProjectState,
+        timeMs: Long,
+        longEdgePx: Int = 540,
+        compareOriginalEnhance: Boolean = false
+    ): BufferedImage {
+        val arW = state.aspectRatio.widthRatio
+        val arH = state.aspectRatio.heightRatio
+        val (w, h) = if (arW >= arH) {
+            longEdgePx to ((longEdgePx * arH) / arW)
+        } else {
+            ((longEdgePx * arW) / arH) to longEdgePx
+        }
+        val safeW = (w and 1.inv()).coerceAtLeast(64)
+        val safeH = (h and 1.inv()).coerceAtLeast(64)
+        val canvas = BufferedImage(safeW, safeH, BufferedImage.TYPE_INT_ARGB)
+        renderCompositeFrame(
+            canvas = canvas,
+            state = state,
+            timeMs = timeMs,
+            loadImage = { p ->
+                val f = DesktopMediaEngine.resolveLocalFile(p)
+                if (f.exists()) runCatching { ImageIO.read(f) }.getOrNull()?.let { DesktopMediaEngine.toArgb(it) } else null
+            },
+            compareOriginalEnhance = compareOriginalEnhance,
+            drawCheckerboardForTransparent = true
+        )
+        return canvas
+    }
+
+    private fun renderCompositeFrame(
+        canvas: BufferedImage,
+        state: ProjectState,
+        timeMs: Long,
+        loadImage: (String) -> BufferedImage?,
+        compareOriginalEnhance: Boolean = false,
+        drawCheckerboardForTransparent: Boolean = false
+    ) {
+        val w = canvas.width
+        val h = canvas.height
+        val g = canvas.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            g.color = Color.BLACK
+            g.fillRect(0, 0, w, h)
+
+            // 1. Main Track clip
+            val activeMain = state.activeMainClipAt(timeMs)
+            if (activeMain != null) {
+                val clip = activeMain.first
+                val localMs = (timeMs - activeMain.second).coerceAtLeast(0L)
+                val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
+                    state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, activeMain.second, localMs)
+                } else 0L
+
+                val cutout = clip.cutout
+                val relight = clip.relight?.takeIf { it.enabled }
+                val enhance = if (compareOriginalEnhance) null else clip.enhance?.takeIf { !it.isIdentity() }
+                val reframePose = clip.reframe?.takeIf { it.isMeaningful() }?.evaluateAt(localMs)
+
+                val depthPath = relight?.let { rl ->
+                    val lookup = if (clip.kind == MediaKind.VIDEO && rl.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - rl.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else 0L
+                    rl.resolveDepthFramePath(lookup)
+                }
+                val upscalePath = enhance?.takeIf { it.hasUpscaledMedia() }?.let { en ->
+                    val lookup = if (clip.kind == MediaKind.VIDEO && en.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - en.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else 0L
+                    en.resolveUpscaledFramePath(lookup)
+                }
+
+                fun processAndDraw(rawImg: BufferedImage) {
+                    var working = rawImg
+                    if (relight != null) {
+                        working = DesktopFrameCompositor.renderRelitBufferedImage(working, depthPath, relight, localMs)
+                    }
+                    if (enhance != null && enhance.hasColorAdjustments()) {
+                        working = DesktopFrameCompositor.renderEnhancedBufferedImage(working, enhance)
+                    }
+                    DesktopFrameCompositor.drawCenterCrop(g, working, w, h, reframePose)
+                }
+
+                if (cutout != null) {
+                    val cLookup = if (clip.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - cutout.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else localMs
+                    when (cutout.bgMode) {
+                        CutoutBackgroundMode.TRANSPARENT -> {
+                            if (drawCheckerboardForTransparent) {
+                                val cell = 16
+                                for (cy in 0 until h step cell) {
+                                    for (cx in 0 until w step cell) {
+                                        g.color = if (((cx / cell) + (cy / cell)) % 2 == 0) Color(42, 48, 60) else Color(28, 32, 42)
+                                        g.fillRect(cx, cy, cell, cell)
+                                    }
+                                }
+                            } else {
+                                g.color = Color.BLACK; g.fillRect(0, 0, w, h)
+                            }
+                        }
+                        CutoutBackgroundMode.SOLID_COLOR -> {
+                            g.color = Color(cutout.bgColorArgb.toInt(), false)
+                            g.fillRect(0, 0, w, h)
+                        }
+                        CutoutBackgroundMode.BLUR -> {
+                            cutout.resolveBlurredFramePath(cLookup)?.let(loadImage)?.let {
+                                DesktopFrameCompositor.drawCenterCrop(g, it, w, h, reframePose)
+                            }
+                        }
+                        CutoutBackgroundMode.CUSTOM_IMAGE -> {
+                            cutout.bgImageUriString?.let(loadImage)?.let {
+                                DesktopFrameCompositor.drawCenterCrop(g, it, w, h, null)
+                            }
+                        }
+                    }
+                    cutout.resolveCutoutFramePath(cLookup)?.let(loadImage)?.let(::processAndDraw)
+                } else {
+                    val baseImg: BufferedImage? = when {
+                        !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
+                        clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                        clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
+                        else -> {
+                            val exactMs = (clip.trimStartMs + srcOffsetMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
+                            DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, max(w, h))
+                        }
+                    }
+                    if (baseImg != null) processAndDraw(baseImg)
+                }
+            }
+
+            // 2. Layer Overlays (Video, Photo, Styled Text / Auto Captions)
+            for ((_, item) in state.activeOverlaysAt(timeMs)) {
+                drawOverlay(g, state, item, timeMs, w, h, loadImage)
+            }
+        } finally {
+            g.dispose()
+        }
+    }
+
+    private fun drawOverlay(
+        g: Graphics2D,
+        state: ProjectState,
+        item: OverlayItem,
+        projectTimeMs: Long,
+        canvasW: Int,
+        canvasH: Int,
+        loadImage: (String) -> BufferedImage?
+    ) {
+        val oldTx = AffineTransform(g.transform)
+        val cx = canvasW * (0.5 + item.offsetX * 0.5)
+        val cy = canvasH * (0.5 + item.offsetY * 0.5)
+        g.translate(cx, cy)
+        g.rotate(Math.toRadians(item.rotationDeg.toDouble()))
+        g.scale(item.scale.toDouble(), item.scale.toDouble())
+
+        val alpha = item.opacity.coerceIn(0f, 1f)
+        val localMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
+        val srcOff = if (item.type == OverlayType.VIDEO) {
+            state.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs)
+        } else localMs
+
+        try {
+            when (item.type) {
+                OverlayType.TEXT -> {
+                    DesktopFrameCompositor.drawStyledText(g, item.textStyle ?: TextStyleConfig(), canvasW, alpha)
+                }
+                OverlayType.IMAGE, OverlayType.VIDEO -> {
+                    val cutoutLookup = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
+                        (item.trimStartMs + srcOff - item.cutout!!.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else localMs
+                    val cutoutPath = item.cutout?.resolveCutoutFramePath(cutoutLookup)
+                    val relight = item.relight?.takeIf { it.enabled }
+                    val enhance = item.enhance?.takeIf { !it.isIdentity() }
+                    val upscalePath = enhance?.takeIf { it.hasUpscaledMedia() }?.let { en ->
+                        val l = if (item.type == OverlayType.VIDEO && en.isVideoSequence) {
+                            (item.trimStartMs + srcOff - en.sourceTrimStartMs).coerceAtLeast(0L)
+                        } else 0L
+                        en.resolveUpscaledFramePath(l)
+                    }
+
+                    val rawImg: BufferedImage? = when {
+                        !cutoutPath.isNullOrBlank() -> loadImage(cutoutPath)
+                        !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
+                        item.rifeFrames != null -> item.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                        item.type == OverlayType.IMAGE -> item.uriString?.let(loadImage)
+                        else -> item.uriString?.let { uri ->
+                            val exactMs = (item.trimStartMs + srcOff).coerceIn(item.trimStartMs, item.trimEndMs)
+                            DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(uri), exactMs, max(canvasW, canvasH) / 2)
+                        }
+                    }
+
+                    if (rawImg != null) {
+                        var working = rawImg
+                        if (relight != null) {
+                            val dLookup = if (item.type == OverlayType.VIDEO && relight.isVideoSequence) {
+                                (item.trimStartMs + srcOff - relight.sourceTrimStartMs).coerceAtLeast(0L)
+                            } else 0L
+                            working = DesktopFrameCompositor.renderRelitBufferedImage(working, relight.resolveDepthFramePath(dLookup), relight, localMs)
+                        }
+                        if (enhance != null && enhance.hasColorAdjustments()) {
+                            working = DesktopFrameCompositor.renderEnhancedBufferedImage(working, enhance)
+                        }
+                        val maxW = canvasW * 0.45f
+                        val maxH = canvasH * 0.45f
+                        val ratio = min(maxW / working.width.coerceAtLeast(1), maxH / working.height.coerceAtLeast(1))
+                        val dw = (working.width * ratio).roundToInt().coerceAtLeast(1)
+                        val dh = (working.height * ratio).roundToInt().coerceAtLeast(1)
+                        val oldComp = g.composite
+                        g.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha)
+                        g.drawImage(working, -dw / 2, -dh / 2, dw, dh, null)
+                        g.composite = oldComp
+                    }
+                }
+            }
+        } finally {
+            g.transform = oldTx
+        }
+    }
+
+    private fun computeExportDimensions(state: ProjectState): Pair<Int, Int> {
+        val shortEdge = state.exportResolution.shortEdgePx
+        val arW = state.aspectRatio.widthRatio
+        val arH = state.aspectRatio.heightRatio
+        val (w, h) = if (arW <= arH) {
+            shortEdge to ((shortEdge * arH) / arW)
+        } else {
+            ((shortEdge * arW) / arH) to shortEdge
+        }
+        return (w and 1.inv()).coerceAtLeast(16) to (h and 1.inv()).coerceAtLeast(16)
+    }
+
+    private fun resolveExportFps(state: ProjectState): Int {
+        val rifeMax = state.mainClips.mapNotNull { it.rifeFrames?.outputFps }.maxOrNull() ?: 30
+        return rifeMax.coerceIn(24, 60)
+    }
+}

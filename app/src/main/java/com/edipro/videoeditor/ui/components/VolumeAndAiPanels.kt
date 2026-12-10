@@ -634,7 +634,7 @@ fun ExportProgressDialog(
                             Text("Fechar")
                         }
                         Button(
-                            onClick = { onShareFile(exportState.exportedFilePath) },
+                            onClick = { exportState.exportedFilePath?.let(onShareFile) },
                             colors = ButtonDefaults.buttonColors(containerColor = EdiColors.AccentCyan),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -647,7 +647,7 @@ fun ExportProgressDialog(
 
                 exportState.errorMessage != null -> {
                     Text("Erro na Exportação", color = EdiColors.AccentRed, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    Text(exportState.errorMessage, color = EdiColors.TextSecondary, fontSize = 12.sp)
+                    Text(exportState.errorMessage ?: "", color = EdiColors.TextSecondary, fontSize = 12.sp)
                     Button(onClick = onDismiss) { Text("OK") }
                 }
             }

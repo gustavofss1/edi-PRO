@@ -27,8 +27,10 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +70,8 @@ import java.util.Locale
 fun ProjectsHomeScreen(
     projects: List<SavedProjectSummary>,
     onCreateNewProject: () -> Unit,
+    onImportProjectBundle: () -> Unit = {},
+    onExportProjectBundle: (SavedProjectSummary) -> Unit = {},
     onOpenProject: (String) -> Unit,
     onRenameProject: (String, String) -> Unit,
     onDuplicateProject: (String) -> Unit,
@@ -123,11 +127,39 @@ fun ProjectsHomeScreen(
                     )
                 }
             }
-            Text(
-                text = "${projects.size} ${if (projects.size == 1) "projeto" else "projetos"}",
-                color = EdiColors.TextSecondary,
-                fontSize = 12.sp
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(EdiColors.BgCard)
+                        .border(0.8.dp, EdiColors.AccentTeal.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .clickable(onClick = onImportProjectBundle)
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FileDownload,
+                        contentDescription = "Importar Projeto .edipro.zip",
+                        tint = EdiColors.AccentTeal,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "Importar PC",
+                        color = EdiColors.AccentTeal,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = "${projects.size}",
+                    color = EdiColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
         }
 
         // 2. CapCut-style Hero "+ Novo Projeto" Card
@@ -257,6 +289,7 @@ fun ProjectsHomeScreen(
                     SavedProjectCard(
                         project = project,
                         onOpen = { onOpenProject(project.projectId) },
+                        onExportBundleClick = { onExportProjectBundle(project) },
                         onRenameClick = {
                             projectPendingRename = project
                             renameText = project.projectName
@@ -348,6 +381,7 @@ fun ProjectsHomeScreen(
 private fun SavedProjectCard(
     project: SavedProjectSummary,
     onOpen: () -> Unit,
+    onExportBundleClick: () -> Unit,
     onRenameClick: () -> Unit,
     onDuplicateClick: () -> Unit,
     onDeleteClick: () -> Unit
@@ -453,6 +487,14 @@ private fun SavedProjectCard(
                 onDismissRequest = { menuExpanded = false },
                 modifier = Modifier.background(EdiColors.BgCard)
             ) {
+                DropdownMenuItem(
+                    text = { Text("Enviar p/ PC (.edipro.zip)", color = EdiColors.AccentTeal, fontWeight = FontWeight.Bold) },
+                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, tint = EdiColors.AccentTeal, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        menuExpanded = false
+                        onExportBundleClick()
+                    }
+                )
                 DropdownMenuItem(
                     text = { Text("Renomear", color = EdiColors.TextPrimary) },
                     leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = EdiColors.AccentCyan, modifier = Modifier.size(18.dp)) },

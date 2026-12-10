@@ -312,6 +312,43 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun exportPortableProjectBundle(projectId: String, destUri: Uri) {
+        viewModelScope.launch {
+            showToast("Empacotando projeto + mídias (.edipro.zip)...")
+            val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                projectRepository.exportPortableBundleToUri(projectId, destUri)
+            }
+            res.fold(
+                onSuccess = { summary ->
+                    val mb = summary.totalBytesWritten / (1024f * 1024f)
+                    showToast("Projeto exportado (${summary.bundledMediaCount} mídias • ${String.format("%.1f", mb)} MB)! Abra no Zorin OS.")
+                },
+                onFailure = { err ->
+                    showToast(err.message ?: "Erro ao exportar pacote .edipro.zip.")
+                }
+            )
+        }
+    }
+
+    fun importPortableProjectBundle(sourceUri: Uri) {
+        viewModelScope.launch {
+            showToast("Importando projeto .edipro.zip...")
+            val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                projectRepository.importPortableBundleFromUri(sourceUri)
+            }
+            res.fold(
+                onSuccess = { imported ->
+                    refreshSavedProjects()
+                    showToast("Projeto '${imported.projectName}' importado com sucesso!")
+                    openSavedProject(imported.projectId)
+                },
+                onFailure = { err ->
+                    showToast(err.message ?: "Erro ao importar arquivo .edipro.zip.")
+                }
+            )
+        }
+    }
+
     fun createNewProject() {
         pausePlayback()
         playbackController.stopCompareAudio()
@@ -1694,8 +1731,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             is SelectionTarget.OverlayItemTarget -> {
                 val item = state.selectedOverlayItem()?.second
-                if (item != null && item.type == OverlayType.VIDEO && item.uriString != null) {
-                    item.id to item.uriString.toUri()
+                val uriStr = item?.uriString
+                if (item != null && item.type == OverlayType.VIDEO && uriStr != null) {
+                    item.id to uriStr.toUri()
                 } else null
             }
             else -> {
@@ -2150,14 +2188,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         commitMutation(recordUndo = recordUndo) { state ->
             state.copy(
                 mainClips = state.mainClips.map { c ->
-                    if (c.id == id && c.stems != null) c.copy(stems = transform(c.stems)) else c
+                    val s = c.stems
+                    if (c.id == id && s != null) c.copy(stems = transform(s)) else c
                 },
                 audioClips = state.audioClips.map { c ->
-                    if (c.id == id && c.stems != null) c.copy(stems = transform(c.stems)) else c
+                    val s = c.stems
+                    if (c.id == id && s != null) c.copy(stems = transform(s)) else c
                 },
                 overlayTracks = state.overlayTracks.map { t ->
                     t.copy(items = t.items.map { item ->
-                        if (item.id == id && item.stems != null) item.copy(stems = transform(item.stems)) else item
+                        val s = item.stems
+                        if (item.id == id && s != null) item.copy(stems = transform(s)) else item
                     })
                 }
             )
@@ -2184,13 +2225,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return when (val sel = state.selection) {
             is SelectionTarget.OverlayItemTarget -> {
                 val item = state.selectedOverlayItem()?.second
-                if (item != null && item.type != OverlayType.TEXT && item.uriString != null) {
+                val uriStr = item?.uriString
+                if (item != null && item.type != OverlayType.TEXT && uriStr != null) {
                     ActiveBgRemovalContext(
                         targetId = item.id,
                         targetName = item.displayName,
                         isVideo = item.type == OverlayType.VIDEO,
                         isOverlayLayer = true,
-                        sourceUri = item.uriString.toUri(),
+                        sourceUri = uriStr.toUri(),
                         trimStartMs = item.trimStartMs,
                         trimEndMs = item.trimEndMs,
                         cutout = item.cutout
@@ -2481,11 +2523,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         commitMutation { state ->
             state.copy(
                 mainClips = state.mainClips.map { c ->
-                    if (c.id == id && c.cutout != null) c.copy(cutout = transform(c.cutout)) else c
+                    val co = c.cutout
+                    if (c.id == id && co != null) c.copy(cutout = transform(co)) else c
                 },
                 overlayTracks = state.overlayTracks.map { t ->
                     t.copy(items = t.items.map { item ->
-                        if (item.id == id && item.cutout != null) item.copy(cutout = transform(item.cutout)) else item
+                        val co = item.cutout
+                        if (item.id == id && co != null) item.copy(cutout = transform(co)) else item
                     })
                 }
             )
@@ -3667,8 +3711,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     if (t.id == AUTO_CAPTIONS_TRACK_ID) {
                         t.copy(
                             items = t.items.map { item ->
-                                if (item.type == OverlayType.TEXT && item.textStyle != null) {
-                                    val baseText = item.textStyle.text
+                                val ts = item.textStyle
+                                if (item.type == OverlayType.TEXT && ts != null) {
+                                    val baseText = ts.text
                                     val newText = if (uppercase) baseText.uppercase() else {
                                         if (baseText == baseText.uppercase() && baseText.length > 1) {
                                             baseText.lowercase().replaceFirstChar { it.titlecase() }

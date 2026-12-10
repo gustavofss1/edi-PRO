@@ -185,9 +185,9 @@ fun EnhanceToolPanel(
                 )
             }
 
-            if (!enhanceState.lastError.isNullOrBlank()) {
+            enhanceState.lastError?.takeIf { it.isNotBlank() }?.let { err ->
                 Text(
-                    text = enhanceState.lastError,
+                    text = err,
                     color = EdiColors.AccentRed,
                     fontSize = 11.sp
                 )

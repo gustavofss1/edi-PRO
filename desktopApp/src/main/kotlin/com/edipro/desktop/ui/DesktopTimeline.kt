@@ -25,6 +25,8 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -33,6 +35,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edipro.desktop.state.DesktopEditorController
+import com.edipro.desktop.state.MediaDragCoordinator
+import com.edipro.desktop.state.MediaDropTarget
+import com.edipro.desktop.state.MediaDropZoneKind
 import com.edipro.videoeditor.model.*
 import kotlin.math.max
 import kotlin.math.roundToLong
@@ -41,6 +46,7 @@ import kotlin.math.roundToLong
 @Composable
 fun DesktopTimeline(
     controller: DesktopEditorController,
+    dragCoordinator: MediaDragCoordinator,
     modifier: Modifier = Modifier
 ) {
     val state by controller.projectState.collectAsState()
@@ -57,6 +63,14 @@ fun DesktopTimeline(
 
     fun msToDp(ms: Long): Dp = dpPerSec * (ms.coerceAtLeast(0L) / 1000f)
     fun pxToMs(px: Float): Long = ((px / pxPerSec) * 1000f).roundToLong().coerceAtLeast(0L)
+
+    val hoveredTarget = dragCoordinator.hoveredTarget
+    DisposableEffect(dragCoordinator) {
+        onDispose {
+            dragCoordinator.unregisterTarget("timeline_main")
+            dragCoordinator.unregisterTarget("timeline_audio")
+        }
+    }
 
     Column(
         modifier = modifier
@@ -213,12 +227,31 @@ fun DesktopTimeline(
                         // Multi-track lanes
                         Column(modifier = Modifier.fillMaxSize().verticalScroll(vScroll)) {
                             // 1. Main Video Track
+                            val mainDropHover = hoveredTarget?.kind == MediaDropZoneKind.MAIN_TRACK
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(52.dp)
-                                    .background(ZorinColors.BgDeep.copy(alpha = 0.55f))
-                                    .border(0.5.dp, ZorinColors.Border)
+                                    .background(
+                                        if (mainDropHover) ZorinColors.AccentCyan.copy(alpha = 0.16f)
+                                        else ZorinColors.BgDeep.copy(alpha = 0.55f)
+                                    )
+                                    .border(
+                                        width = if (mainDropHover) 1.5.dp else 0.5.dp,
+                                        color = if (mainDropHover) ZorinColors.AccentCyan else ZorinColors.Border
+                                    )
+                                    .onGloballyPositioned { coords ->
+                                        val rect = coords.boundsInRoot()
+                                        dragCoordinator.registerTarget(
+                                            key = "timeline_main",
+                                            target = MediaDropTarget(
+                                                kind = MediaDropZoneKind.MAIN_TRACK,
+                                                boundsInRoot = rect,
+                                                label = "Trilha Principal",
+                                                computeTimeMs = { rootX -> pxToMs((rootX - rect.left).coerceAtLeast(0f)) }
+                                            )
+                                        )
+                                    }
                             ) {
                                 var cursorMs = 0L
                                 for (clip in state.mainClips) {
@@ -266,12 +299,31 @@ fun DesktopTimeline(
                             }
 
                             // 2. Audio Track
+                            val audioDropHover = hoveredTarget?.kind == MediaDropZoneKind.AUDIO_TRACK
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(44.dp)
-                                    .background(ZorinColors.BgPanel)
-                                    .border(0.5.dp, ZorinColors.Border)
+                                    .background(
+                                        if (audioDropHover) ZorinColors.AccentEmerald.copy(alpha = 0.16f)
+                                        else ZorinColors.BgPanel
+                                    )
+                                    .border(
+                                        width = if (audioDropHover) 1.5.dp else 0.5.dp,
+                                        color = if (audioDropHover) ZorinColors.AccentEmerald else ZorinColors.Border
+                                    )
+                                    .onGloballyPositioned { coords ->
+                                        val rect = coords.boundsInRoot()
+                                        dragCoordinator.registerTarget(
+                                            key = "timeline_audio",
+                                            target = MediaDropTarget(
+                                                kind = MediaDropZoneKind.AUDIO_TRACK,
+                                                boundsInRoot = rect,
+                                                label = "Trilha de Áudio",
+                                                computeTimeMs = { rootX -> pxToMs((rootX - rect.left).coerceAtLeast(0f)) }
+                                            )
+                                        )
+                                    }
                             ) {
                                 for (ac in state.audioClips) {
                                     val isSel = (state.selection as? SelectionTarget.AudioClipTarget)?.clipId == ac.id
@@ -325,12 +377,35 @@ fun DesktopTimeline(
 
                             // 3. Dynamic Layer Tracks (Overlays & Auto Captions)
                             state.overlayTracks.forEach { track ->
+                                val overlayDropHover = hoveredTarget?.kind == MediaDropZoneKind.OVERLAY_TRACK && hoveredTarget.overlayTrackId == track.id
+                                DisposableEffect(dragCoordinator, track.id) {
+                                    onDispose { dragCoordinator.unregisterTarget("timeline_overlay_${track.id}") }
+                                }
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(42.dp)
-                                        .background(ZorinColors.BgDeep.copy(alpha = 0.35f))
-                                        .border(0.5.dp, ZorinColors.Border)
+                                        .background(
+                                            if (overlayDropHover) ZorinColors.AccentPurple.copy(alpha = 0.2f)
+                                            else ZorinColors.BgDeep.copy(alpha = 0.35f)
+                                        )
+                                        .border(
+                                            width = if (overlayDropHover) 1.5.dp else 0.5.dp,
+                                            color = if (overlayDropHover) ZorinColors.AccentPurple else ZorinColors.Border
+                                        )
+                                        .onGloballyPositioned { coords ->
+                                            val rect = coords.boundsInRoot()
+                                            dragCoordinator.registerTarget(
+                                                key = "timeline_overlay_${track.id}",
+                                                target = MediaDropTarget(
+                                                    kind = MediaDropZoneKind.OVERLAY_TRACK,
+                                                    overlayTrackId = track.id,
+                                                    boundsInRoot = rect,
+                                                    label = track.name,
+                                                    computeTimeMs = { rootX -> pxToMs((rootX - rect.left).coerceAtLeast(0f)) }
+                                                )
+                                            )
+                                        }
                                 ) {
                                     for (item in track.items) {
                                         val isSel = (state.selection as? SelectionTarget.OverlayItemTarget)?.let { it.trackId == track.id && it.itemId == item.id } == true

@@ -129,6 +129,28 @@ object ZorinFileDialogs {
         return runSwingChooser(title, filterLabel, extensions, saveMode = false, suggestedName = null)
     }
 
+    /**
+     * Opens a multi-selection file dialog on Zorin OS (native GTK zenity `--multiple`,
+     * with Swing `JFileChooser` multi-selection fallback).
+     */
+    fun openFiles(
+        title: String,
+        filterLabel: String,
+        extensions: List<String>
+    ): List<File> {
+        if (hasZenity) {
+            val pattern = extensions.joinToString(" ") { "*.$it *.${it.uppercase()}" }
+            val cmd = listOf(
+                "zenity", "--file-selection", "--multiple", "--separator=\n",
+                "--title=$title",
+                "--file-filter=$filterLabel | $pattern",
+                "--file-filter=Todos os arquivos | *"
+            )
+            return runZenityMultiple(cmd)
+        }
+        return runSwingMultiChooser(title, filterLabel, extensions)
+    }
+
     fun saveFile(
         title: String,
         suggestedFileName: String,
@@ -157,6 +179,45 @@ object ZorinFileDialogs {
             val exit = proc.waitFor()
             if (exit == 0 && out.isNotBlank()) File(out) else null
         }.getOrNull()
+    }
+
+    private fun runZenityMultiple(cmd: List<String>): List<File> {
+        return runCatching {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(false).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val exit = proc.waitFor()
+            if (exit == 0 && out.isNotBlank()) {
+                out.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .map(::File)
+                    .filter { it.exists() && it.isFile }
+                    .toList()
+            } else emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun runSwingMultiChooser(
+        title: String,
+        filterLabel: String,
+        extensions: List<String>
+    ): List<File> {
+        return runCatching {
+            val chooser = JFileChooser(File(System.getProperty("user.home") ?: ".")).apply {
+                dialogTitle = title
+                isMultiSelectionEnabled = true
+                if (extensions.isNotEmpty()) {
+                    fileFilter = FileNameExtensionFilter(filterLabel, *extensions.toTypedArray())
+                }
+            }
+            val result = chooser.showOpenDialog(null)
+            if (result == JFileChooser.APPROVE_OPTION) {
+                chooser.selectedFiles?.filter { it.exists() && it.isFile }.orEmpty()
+            } else emptyList()
+        }.getOrElse {
+            val single = runSwingChooser(title, filterLabel, extensions, saveMode = false, suggestedName = null)
+            listOfNotNull(single)
+        }
     }
 
     private fun runSwingChooser(

@@ -115,6 +115,9 @@ fun main(args: Array<String>) {
                         (event.key == Key.Minus || event.key == Key.NumPadSubtract) && event.isCtrlPressed -> {
                             controller.zoomTimeline(0.80f); true
                         }
+                        (event.key == Key.Zero || event.key == Key.NumPad0) && event.isCtrlPressed -> {
+                            controller.resetPreviewZoom(); true
+                        }
                         else -> false
                     }
                 }
@@ -156,7 +159,7 @@ fun main(args: Array<String>) {
                                     if (controller.screenMode.value != DesktopScreenMode.EDITOR) {
                                         controller.createNewProject("Novo Projeto")
                                     }
-                                    controller.importLocalFiles(dropped, asLayer = false)
+                                    controller.addFilesToMediaBin(dropped, alsoAddToTimeline = false)
                                 }
                             }
                             dtde.dropComplete(true)

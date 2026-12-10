@@ -149,6 +149,29 @@ class DesktopEditorController(
     private val _speedScope = MutableStateFlow(DesktopSpeedScope.SELECTED_CLIP)
     val speedScope: StateFlow<DesktopSpeedScope> = _speedScope.asStateFlow()
 
+    // Left Sidebar Media Bin state (load multiple media -> keep in bin -> drag to project)
+    private val _mediaBin = MutableStateFlow<List<DesktopMediaBinItem>>(emptyList())
+    val mediaBin: StateFlow<List<DesktopMediaBinItem>> = _mediaBin.asStateFlow()
+
+    private val _selectedMediaBinIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedMediaBinIds: StateFlow<Set<String>> = _selectedMediaBinIds.asStateFlow()
+
+    private val _mediaBinFilter = MutableStateFlow(MediaBinFilter.ALL)
+    val mediaBinFilter: StateFlow<MediaBinFilter> = _mediaBinFilter.asStateFlow()
+
+    private val _isMediaBinVisible = MutableStateFlow(true)
+    val isMediaBinVisible: StateFlow<Boolean> = _isMediaBinVisible.asStateFlow()
+
+    // Preview Viewport Zoom & Pan state
+    private val _previewZoom = MutableStateFlow(1.0f)
+    val previewZoom: StateFlow<Float> = _previewZoom.asStateFlow()
+
+    private val _previewPanX = MutableStateFlow(0f)
+    val previewPanX: StateFlow<Float> = _previewPanX.asStateFlow()
+
+    private val _previewPanY = MutableStateFlow(0f)
+    val previewPanY: StateFlow<Float> = _previewPanY.asStateFlow()
+
     val isVaapiAvailable: Boolean get() = DesktopMediaEngine.isIntelVaapiFunctional
     val isFfmpegAvailable: Boolean get() = DesktopMediaEngine.isFfmpegAvailable
 
@@ -170,7 +193,11 @@ class DesktopEditorController(
         activeAiJob?.cancel()
         exportJob?.cancel()
         if (_screenMode.value == DesktopScreenMode.EDITOR) {
-            runCatching { repository.saveProject(_projectState.value) }
+            runCatching {
+                val st = _projectState.value
+                repository.saveProject(st)
+                MediaBinStorage.save(repository.mediaDirFor(st.projectId), _mediaBin.value)
+            }
         }
     }
 
@@ -254,6 +281,9 @@ class DesktopEditorController(
         undoStack.clear()
         redoStack.clear()
         updateUndoFlags()
+        resetPreviewZoom()
+        _mediaBin.value = emptyList()
+        _selectedMediaBinIds.value = emptySet()
         val now = System.currentTimeMillis()
         val finalName = name.trim().ifBlank { "Projeto ${_savedProjects.value.size + 1}" }
         val fresh = ProjectState(
@@ -280,7 +310,11 @@ class DesktopEditorController(
                 undoStack.clear()
                 redoStack.clear()
                 updateUndoFlags()
+                resetPreviewZoom()
                 _projectState.value = loaded.copy(isPlaying = false)
+                val bin = loadOrBootstrapMediaBin(loaded)
+                _mediaBin.value = bin
+                _selectedMediaBinIds.value = emptySet()
                 _screenMode.value = DesktopScreenMode.EDITOR
                 _activeTool.value = DesktopToolTab.MEDIA
             } else {
@@ -292,9 +326,11 @@ class DesktopEditorController(
     fun returnToProjectsHome() {
         stopPlayback()
         val snap = _projectState.value.copy(isPlaying = false)
+        val binSnap = _mediaBin.value
         _screenMode.value = DesktopScreenMode.PROJECTS_HOME
         scope.launch(Dispatchers.IO) {
             repository.saveProject(snap)
+            MediaBinStorage.save(repository.mediaDirFor(snap.projectId), binSnap)
             _savedProjects.value = repository.listProjects()
         }
     }
@@ -381,7 +417,10 @@ class DesktopEditorController(
                     undoStack.clear()
                     redoStack.clear()
                     updateUndoFlags()
+                    resetPreviewZoom()
                     _projectState.value = imported.copy(isPlaying = false)
+                    _mediaBin.value = loadOrBootstrapMediaBin(imported)
+                    _selectedMediaBinIds.value = emptySet()
                     _screenMode.value = DesktopScreenMode.EDITOR
                     notifyUser("Projeto '${imported.projectName}' importado com sucesso!")
                 },
@@ -521,56 +560,183 @@ class DesktopEditorController(
     }
 
     // -------------------------------------------------------------------------
-    // Media Import (Native Zorin Dialogs & Nautilus Drag-and-Drop)
+    // Preview Viewport Zoom & Pan
     // -------------------------------------------------------------------------
 
-    fun openImportMediaDialog(asLayer: Boolean = false) {
+    fun setPreviewZoom(zoom: Float) {
+        val clamped = zoom.coerceIn(0.25f, 4.0f)
+        _previewZoom.value = clamped
+        if (clamped <= 1.0f) {
+            _previewPanX.value = 0f
+            _previewPanY.value = 0f
+        }
+    }
+
+    fun zoomPreviewBy(multiplier: Float) {
+        setPreviewZoom(_previewZoom.value * multiplier)
+    }
+
+    fun panPreviewBy(dx: Float, dy: Float) {
+        if (_previewZoom.value <= 1.0f) return
+        val maxPan = 900f * (_previewZoom.value - 1f)
+        _previewPanX.value = (_previewPanX.value + dx).coerceIn(-maxPan, maxPan)
+        _previewPanY.value = (_previewPanY.value + dy).coerceIn(-maxPan, maxPan)
+    }
+
+    fun resetPreviewZoom() {
+        _previewZoom.value = 1.0f
+        _previewPanX.value = 0f
+        _previewPanY.value = 0f
+    }
+
+    // -------------------------------------------------------------------------
+    // Left Sidebar Media Bin (Multi-Select, Persistent per Project, Drag to Project)
+    // -------------------------------------------------------------------------
+
+    fun toggleMediaBinVisible() {
+        _isMediaBinVisible.value = !_isMediaBinVisible.value
+    }
+
+    fun setMediaBinFilter(filter: MediaBinFilter) {
+        _mediaBinFilter.value = filter
+    }
+
+    fun toggleMediaBinSelection(itemId: String, additive: Boolean) {
+        _selectedMediaBinIds.update { current ->
+            if (additive) {
+                if (itemId in current) current - itemId else current + itemId
+            } else {
+                if (current == setOf(itemId)) emptySet() else setOf(itemId)
+            }
+        }
+    }
+
+    fun selectAllVisibleMediaBin() {
+        val filter = _mediaBinFilter.value
+        val visibleIds = _mediaBin.value
+            .filter { item ->
+                when (filter) {
+                    MediaBinFilter.ALL -> true
+                    MediaBinFilter.VIDEO -> item.kind == DesktopMediaBinKind.VIDEO
+                    MediaBinFilter.IMAGE -> item.kind == DesktopMediaBinKind.IMAGE
+                    MediaBinFilter.AUDIO -> item.kind == DesktopMediaBinKind.AUDIO
+                }
+            }
+            .map { it.id }
+            .toSet()
+        _selectedMediaBinIds.value = visibleIds
+    }
+
+    fun clearMediaBinSelection() {
+        _selectedMediaBinIds.value = emptySet()
+    }
+
+    fun removeMediaBinItems(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val updated = _mediaBin.value.filterNot { it.id in ids }
+        _mediaBin.value = updated
+        _selectedMediaBinIds.update { it - ids }
+        persistMediaBinAsync(updated)
+        notifyUser("${ids.size} mídia(s) removida(s) da biblioteca.")
+    }
+
+    fun openImportToMediaBinDialog() {
         scope.launch(Dispatchers.IO) {
-            val file = ZorinFileDialogs.openFile(
-                title = if (asLayer) "Adicionar Vídeo/Foto como Camada" else "Importar Vídeo, Foto ou Áudio",
+            val files = ZorinFileDialogs.openFiles(
+                title = "Carregar Mídias na Biblioteca (selecione um ou vários arquivos)",
                 filterLabel = "Mídias (MP4, MKV, MOV, JPG, PNG, MP3, WAV)",
                 extensions = listOf("mp4", "mkv", "mov", "webm", "avi", "jpg", "jpeg", "png", "webp", "mp3", "wav", "m4a", "ogg", "flac", "aac")
-            ) ?: return@launch
-            importLocalFiles(listOf(file), asLayer = asLayer)
+            )
+            if (files.isEmpty()) return@launch
+            addFilesToMediaBin(files, alsoAddToTimeline = false, asLayer = false)
         }
     }
 
-    fun openImportAudioDialog() {
-        scope.launch(Dispatchers.IO) {
-            val file = ZorinFileDialogs.openFile(
-                title = "Importar Música ou Áudio",
-                filterLabel = "Áudio (MP3, WAV, M4A, OGG, FLAC)",
-                extensions = listOf("mp3", "wav", "m4a", "ogg", "flac", "aac")
-            ) ?: return@launch
-            importLocalFiles(listOf(file), asLayer = false)
-        }
-    }
-
-    fun importLocalFiles(files: List<File>, asLayer: Boolean = false) {
+    fun addFilesToMediaBin(
+        files: List<File>,
+        alsoAddToTimeline: Boolean = false,
+        asLayer: Boolean = false
+    ) {
         if (files.isEmpty()) return
         scope.launch(Dispatchers.IO) {
+            val createdItems = mutableListOf<DesktopMediaBinItem>()
             for (file in files) {
                 if (!file.exists() || !file.isFile) continue
-                val ext = file.extension.lowercase()
                 if (file.name.endsWith(".edipro.zip", ignoreCase = true)) {
                     importPortableBundleFile(file)
                     continue
                 }
-                val isImage = ext in setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
-                val isAudio = ext in setOf("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus")
-                val isVideo = ext in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "mts")
-                if (!isImage && !isAudio && !isVideo) continue
+                val kind = classifyMediaKind(file) ?: continue
+                val existing = _mediaBin.value.firstOrNull { it.path == file.absolutePath }
+                if (existing != null) {
+                    createdItems += existing
+                    continue
+                }
+                notifyUser("Carregando ${file.name}...")
+                val item = buildMediaBinItem(file, kind)
+                _mediaBin.update { list -> list + item }
+                createdItems += item
+            }
 
-                notifyUser("Importando ${file.name}...")
-                val probe = DesktopMediaEngine.probeMedia(file)
+            if (createdItems.isNotEmpty()) {
+                _isMediaBinVisible.value = true
+                persistMediaBinAsync(_mediaBin.value)
+                if (alsoAddToTimeline) {
+                    val zone = if (asLayer) MediaDropZoneKind.OVERLAY_TRACK else MediaDropZoneKind.MAIN_TRACK
+                    addMediaBinItemsToProjectInternal(createdItems, zone, overlayTrackId = null, dropTimeMs = null)
+                } else {
+                    notifyUser(
+                        if (createdItems.size == 1) {
+                            "'${createdItems.first().displayName}' carregado na aba Mídias — arraste para o projeto!"
+                        } else {
+                            "${createdItems.size} mídias carregadas na aba Mídias — arraste para o projeto!"
+                        }
+                    )
+                }
+            }
+        }
+    }
 
-                if (isAudio) {
+    fun addMediaBinItemsToProject(
+        items: List<DesktopMediaBinItem>,
+        zone: MediaDropZoneKind,
+        overlayTrackId: String? = null,
+        dropTimeMs: Long? = null
+    ) {
+        if (items.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            addMediaBinItemsToProjectInternal(items, zone, overlayTrackId, dropTimeMs)
+        }
+    }
+
+    private suspend fun addMediaBinItemsToProjectInternal(
+        items: List<DesktopMediaBinItem>,
+        zone: MediaDropZoneKind,
+        overlayTrackId: String?,
+        dropTimeMs: Long?
+    ) {
+        var cursorTimeMs = (dropTimeMs ?: _projectState.value.playheadMs).coerceAtLeast(0L)
+        var addedCount = 0
+
+        for (binItem in items) {
+            val file = File(binItem.path)
+            if (!file.exists() || !file.isFile) continue
+
+            val probe = DesktopMediaEngine.probeMedia(file)
+            val effectiveZone = when {
+                binItem.kind == DesktopMediaBinKind.AUDIO -> MediaDropZoneKind.AUDIO_TRACK
+                zone == MediaDropZoneKind.AUDIO_TRACK -> MediaDropZoneKind.MAIN_TRACK
+                zone == MediaDropZoneKind.PREVIEW -> MediaDropZoneKind.MAIN_TRACK
+                else -> zone
+            }
+
+            when (effectiveZone) {
+                MediaDropZoneKind.AUDIO_TRACK -> {
                     val peaks = DesktopMediaEngine.extractWaveformPeaks(file, 72)
-                    val playhead = _projectState.value.playheadMs
                     val clip = AudioClip(
                         uriString = file.absolutePath,
-                        displayName = file.nameWithoutExtension,
-                        startMs = playhead,
+                        displayName = binItem.displayName,
+                        startMs = cursorTimeMs,
                         sourceDurationMs = probe.durationMs,
                         trimStartMs = 0L,
                         trimEndMs = probe.durationMs,
@@ -582,14 +748,16 @@ class DesktopEditorController(
                             selection = SelectionTarget.AudioClipTarget(clip.id)
                         )
                     }
-                    notifyUser("Áudio '${clip.displayName}' adicionado!")
-                } else if (asLayer) {
-                    val playhead = _projectState.value.playheadMs
-                    val item = OverlayItem(
-                        type = if (isImage) OverlayType.IMAGE else OverlayType.VIDEO,
+                    cursorTimeMs += probe.durationMs
+                    addedCount++
+                }
+
+                MediaDropZoneKind.OVERLAY_TRACK -> {
+                    val overlayItem = OverlayItem(
+                        type = if (binItem.kind == DesktopMediaBinKind.IMAGE) OverlayType.IMAGE else OverlayType.VIDEO,
                         uriString = file.absolutePath,
-                        displayName = file.nameWithoutExtension,
-                        startMs = playhead,
+                        displayName = binItem.displayName,
+                        startMs = cursorTimeMs,
                         sourceDurationMs = probe.durationMs,
                         trimStartMs = 0L,
                         trimEndMs = probe.durationMs,
@@ -597,21 +765,31 @@ class DesktopEditorController(
                     )
                     commitMutation { st ->
                         val tracks = st.overlayTracks.ifEmpty { listOf(OverlayTrack(name = "Camada 1")) }
-                        val firstTrack = tracks.first()
-                        val updatedFirst = firstTrack.copy(items = firstTrack.items + item)
+                        val targetTrack = tracks.firstOrNull { it.id == overlayTrackId } ?: tracks.first()
+                        val updatedTracks = tracks.map { tr ->
+                            if (tr.id == targetTrack.id) tr.copy(items = tr.items + overlayItem) else tr
+                        }
                         st.copy(
-                            overlayTracks = listOf(updatedFirst) + tracks.drop(1),
-                            selection = SelectionTarget.OverlayItemTarget(updatedFirst.id, item.id)
+                            overlayTracks = updatedTracks,
+                            selection = SelectionTarget.OverlayItemTarget(targetTrack.id, overlayItem.id)
                         )
                     }
-                    notifyUser("Camada '${item.displayName}' adicionada!")
-                } else {
+                    cursorTimeMs += probe.durationMs
+                    addedCount++
+                }
+
+                MediaDropZoneKind.MAIN_TRACK, MediaDropZoneKind.PREVIEW -> {
                     val thumbDir = File(DesktopPaths.thumbsDir, UUID.randomUUID().toString())
-                    val thumbs = DesktopMediaEngine.extractThumbnails(file, probe.durationMs, if (isImage) 1 else 6, thumbDir)
+                    val thumbs = DesktopMediaEngine.extractThumbnails(
+                        file,
+                        probe.durationMs,
+                        if (binItem.kind == DesktopMediaBinKind.IMAGE) 1 else 6,
+                        thumbDir
+                    )
                     val clip = MainClip(
                         uriString = file.absolutePath,
-                        displayName = file.nameWithoutExtension,
-                        kind = if (isImage) MediaKind.IMAGE else MediaKind.VIDEO,
+                        displayName = binItem.displayName,
+                        kind = if (binItem.kind == DesktopMediaBinKind.IMAGE) MediaKind.IMAGE else MediaKind.VIDEO,
                         sourceDurationMs = probe.durationMs,
                         trimStartMs = 0L,
                         trimEndMs = probe.durationMs,
@@ -631,10 +809,143 @@ class DesktopEditorController(
                             selection = SelectionTarget.MainClipTarget(clip.id)
                         )
                     }
-                    notifyUser("'${clip.displayName}' adicionado à trilha principal!")
+                    addedCount++
                 }
             }
         }
+
+        if (addedCount > 0) {
+            val destLabel = when (zone) {
+                MediaDropZoneKind.OVERLAY_TRACK -> "camada"
+                MediaDropZoneKind.AUDIO_TRACK -> "trilha de áudio"
+                else -> "projeto"
+            }
+            notifyUser(
+                if (addedCount == 1) "'${items.first().displayName}' adicionado à $destLabel!"
+                else "$addedCount mídias adicionadas à $destLabel!"
+            )
+        }
+    }
+
+    private fun classifyMediaKind(file: File): DesktopMediaBinKind? {
+        return when (file.extension.lowercase()) {
+            "jpg", "jpeg", "png", "webp", "bmp", "gif" -> DesktopMediaBinKind.IMAGE
+            "mp3", "wav", "m4a", "ogg", "flac", "aac", "opus" -> DesktopMediaBinKind.AUDIO
+            "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "mts" -> DesktopMediaBinKind.VIDEO
+            else -> null
+        }
+    }
+
+    private suspend fun buildMediaBinItem(file: File, kind: DesktopMediaBinKind): DesktopMediaBinItem {
+        val probe = DesktopMediaEngine.probeMedia(file)
+        val thumbPath = when (kind) {
+            DesktopMediaBinKind.IMAGE -> file.absolutePath
+            DesktopMediaBinKind.VIDEO -> {
+                val thumbDir = File(DesktopPaths.thumbsDir, "bin_${UUID.randomUUID()}")
+                DesktopMediaEngine.extractThumbnails(file, probe.durationMs, 1, thumbDir).firstOrNull()
+            }
+            DesktopMediaBinKind.AUDIO -> null
+        }
+        return DesktopMediaBinItem(
+            path = file.absolutePath,
+            displayName = file.nameWithoutExtension,
+            kind = kind,
+            durationMs = probe.durationMs,
+            width = probe.width,
+            height = probe.height,
+            thumbnailPath = thumbPath
+        )
+    }
+
+    private fun loadOrBootstrapMediaBin(state: ProjectState): List<DesktopMediaBinItem> {
+        val saved = MediaBinStorage.load(repository.mediaDirFor(state.projectId))
+        if (saved.isNotEmpty()) return saved
+
+        // Bootstrap from existing project clips so imported/existing projects also show their media in the bin
+        val discovered = LinkedHashMap<String, DesktopMediaBinItem>()
+        for (clip in state.mainClips) {
+            val f = File(clip.uriString)
+            if (f.exists() && f.isFile && clip.uriString !in discovered) {
+                discovered[clip.uriString] = DesktopMediaBinItem(
+                    path = f.absolutePath,
+                    displayName = clip.displayName,
+                    kind = if (clip.kind == MediaKind.IMAGE) DesktopMediaBinKind.IMAGE else DesktopMediaBinKind.VIDEO,
+                    durationMs = clip.sourceDurationMs,
+                    thumbnailPath = clip.thumbnailPaths.firstOrNull() ?: if (clip.kind == MediaKind.IMAGE) f.absolutePath else null
+                )
+            }
+        }
+        for (audio in state.audioClips) {
+            val f = File(audio.uriString)
+            if (f.exists() && f.isFile && audio.uriString !in discovered) {
+                discovered[audio.uriString] = DesktopMediaBinItem(
+                    path = f.absolutePath,
+                    displayName = audio.displayName,
+                    kind = DesktopMediaBinKind.AUDIO,
+                    durationMs = audio.sourceDurationMs
+                )
+            }
+        }
+        for (track in state.overlayTracks) {
+            for (item in track.items) {
+                val uri = item.uriString ?: continue
+                val f = File(uri)
+                if (f.exists() && f.isFile && uri !in discovered) {
+                    val kind = when (item.type) {
+                        OverlayType.IMAGE -> DesktopMediaBinKind.IMAGE
+                        OverlayType.VIDEO -> DesktopMediaBinKind.VIDEO
+                        else -> continue
+                    }
+                    discovered[uri] = DesktopMediaBinItem(
+                        path = f.absolutePath,
+                        displayName = item.displayName,
+                        kind = kind,
+                        durationMs = item.sourceDurationMs,
+                        thumbnailPath = if (kind == DesktopMediaBinKind.IMAGE) f.absolutePath else null
+                    )
+                }
+            }
+        }
+        return discovered.values.toList()
+    }
+
+    private fun persistMediaBinAsync(items: List<DesktopMediaBinItem>) {
+        val projId = _projectState.value.projectId
+        scope.launch(Dispatchers.IO) {
+            MediaBinStorage.save(repository.mediaDirFor(projId), items)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Media Import (Native Zorin Multi-Select Dialogs & Nautilus Drag-and-Drop)
+    // -------------------------------------------------------------------------
+
+    fun openImportMediaDialog(asLayer: Boolean = false) {
+        scope.launch(Dispatchers.IO) {
+            val files = ZorinFileDialogs.openFiles(
+                title = if (asLayer) "Adicionar Vídeos/Fotos como Camada (selecione 1 ou vários)" else "Importar Vídeos, Fotos ou Áudios (selecione 1 ou vários)",
+                filterLabel = "Mídias (MP4, MKV, MOV, JPG, PNG, MP3, WAV)",
+                extensions = listOf("mp4", "mkv", "mov", "webm", "avi", "jpg", "jpeg", "png", "webp", "mp3", "wav", "m4a", "ogg", "flac", "aac")
+            )
+            if (files.isEmpty()) return@launch
+            addFilesToMediaBin(files, alsoAddToTimeline = true, asLayer = asLayer)
+        }
+    }
+
+    fun openImportAudioDialog() {
+        scope.launch(Dispatchers.IO) {
+            val files = ZorinFileDialogs.openFiles(
+                title = "Importar Músicas ou Áudios (selecione 1 ou vários)",
+                filterLabel = "Áudio (MP3, WAV, M4A, OGG, FLAC)",
+                extensions = listOf("mp3", "wav", "m4a", "ogg", "flac", "aac")
+            )
+            if (files.isEmpty()) return@launch
+            addFilesToMediaBin(files, alsoAddToTimeline = true, asLayer = false)
+        }
+    }
+
+    fun importLocalFiles(files: List<File>, asLayer: Boolean = false) {
+        addFilesToMediaBin(files, alsoAddToTimeline = true, asLayer = asLayer)
     }
 
     // -------------------------------------------------------------------------

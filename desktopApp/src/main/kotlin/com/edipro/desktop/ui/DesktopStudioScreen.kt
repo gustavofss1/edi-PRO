@@ -428,6 +428,10 @@ private fun toolIconAndTint(tab: DesktopToolTab): Pair<ImageVector, Color> = whe
     DesktopToolTab.TRANSITION -> Icons.Default.CompareArrows to ZorinColors.AccentCyan
     DesktopToolTab.TEXT -> Icons.Default.Title to ZorinColors.AccentAmber
     DesktopToolTab.ANIMATION -> Icons.Default.Animation to ZorinColors.AccentPink
+    DesktopToolTab.EFFECTS -> Icons.Default.Flare to ZorinColors.AccentCyan
+    DesktopToolTab.MASK -> Icons.Default.Vignette to ZorinColors.AccentPurple
+    DesktopToolTab.BLEND -> Icons.Default.Tonality to ZorinColors.AccentAmber
+    DesktopToolTab.CHROMA_KEY -> Icons.Default.Colorize to ZorinColors.AccentEmerald
     DesktopToolTab.VOLUME -> Icons.Default.VolumeUp to ZorinColors.AccentEmerald
     DesktopToolTab.SPEED -> Icons.Default.Speed to ZorinColors.AccentTeal
     DesktopToolTab.FPS_BOOST -> Icons.Default.SlowMotionVideo to ZorinColors.AccentCyan

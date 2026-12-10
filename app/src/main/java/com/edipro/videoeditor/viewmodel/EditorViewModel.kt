@@ -1329,6 +1329,147 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // -------------------------------------------------------------------------
+    // Phase 2: Video Effects, Masks, Blend Modes & Instant Chroma Key
+    // -------------------------------------------------------------------------
+
+    data class AndroidVisualFxTarget(
+        val label: String,
+        val isOverlay: Boolean,
+        val videoEffect: com.edipro.videoeditor.model.VideoEffectConfig,
+        val mask: com.edipro.videoeditor.model.MaskConfig,
+        val chromaKey: com.edipro.videoeditor.model.ChromaKeyConfig,
+        val blendMode: com.edipro.videoeditor.model.BlendModeType,
+        val opacity: Float
+    )
+
+    fun resolveVisualFxTarget(state: ProjectState = _projectState.value): AndroidVisualFxTarget? {
+        val ovPair = state.selectedOverlayItem()
+        if (ovPair != null) {
+            val item = ovPair.second
+            return AndroidVisualFxTarget(
+                label = "Camada: ${item.displayName}",
+                isOverlay = true,
+                videoEffect = item.videoEffect,
+                mask = item.mask,
+                chromaKey = item.chromaKey,
+                blendMode = item.blendMode,
+                opacity = item.opacity
+            )
+        }
+        val mainClip = state.selectedMainClip() ?: state.activeMainClipAt(state.playheadMs)?.first ?: state.mainClips.firstOrNull()
+        if (mainClip != null) {
+            return AndroidVisualFxTarget(
+                label = "Principal: ${mainClip.displayName}",
+                isOverlay = false,
+                videoEffect = mainClip.videoEffect,
+                mask = mainClip.mask,
+                chromaKey = mainClip.chromaKey,
+                blendMode = com.edipro.videoeditor.model.BlendModeType.NORMAL,
+                opacity = 1f
+            )
+        }
+        return null
+    }
+
+    fun setSelectedVideoEffect(
+        effect: com.edipro.videoeditor.model.VideoEffectConfig,
+        recordUndo: Boolean = true
+    ) {
+        val state = _projectState.value
+        val ovSel = state.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(
+                    overlayTracks = cur.overlayTracks.map { tr ->
+                        if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                            if (item.id == ovSel.itemId) item.copy(videoEffect = effect) else item
+                        }) else tr
+                    }
+                )
+            }
+            return
+        }
+        val targetMain = state.selectedMainClip() ?: state.activeMainClipAt(state.playheadMs)?.first ?: state.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(videoEffect = effect) else c
+            })
+        }
+    }
+
+    fun applyVideoEffectToAllMainClips(effect: com.edipro.videoeditor.model.VideoEffectConfig) {
+        commitMutation { cur ->
+            cur.copy(mainClips = cur.mainClips.map { it.copy(videoEffect = effect) })
+        }
+        showToast(if (effect.isActive()) "Efeito aplicado em todos os clipes!" else "Efeitos removidos da faixa principal.")
+    }
+
+    fun setSelectedMask(
+        mask: com.edipro.videoeditor.model.MaskConfig,
+        recordUndo: Boolean = true
+    ) {
+        val state = _projectState.value
+        val ovSel = state.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(
+                    overlayTracks = cur.overlayTracks.map { tr ->
+                        if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                            if (item.id == ovSel.itemId) item.copy(mask = mask) else item
+                        }) else tr
+                    }
+                )
+            }
+            return
+        }
+        val targetMain = state.selectedMainClip() ?: state.activeMainClipAt(state.playheadMs)?.first ?: state.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(mask = mask) else c
+            })
+        }
+    }
+
+    fun setSelectedChromaKey(
+        chromaKey: com.edipro.videoeditor.model.ChromaKeyConfig,
+        recordUndo: Boolean = true
+    ) {
+        val state = _projectState.value
+        val ovSel = state.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(
+                    overlayTracks = cur.overlayTracks.map { tr ->
+                        if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                            if (item.id == ovSel.itemId) item.copy(chromaKey = chromaKey) else item
+                        }) else tr
+                    }
+                )
+            }
+            return
+        }
+        val targetMain = state.selectedMainClip() ?: state.activeMainClipAt(state.playheadMs)?.first ?: state.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(chromaKey = chromaKey) else c
+            })
+        }
+    }
+
+    fun setSelectedOverlayBlendMode(blendMode: com.edipro.videoeditor.model.BlendModeType) {
+        val ovSel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        commitMutation { cur ->
+            cur.copy(
+                overlayTracks = cur.overlayTracks.map { tr ->
+                    if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                        if (item.id == ovSel.itemId) item.copy(blendMode = blendMode) else item
+                    }) else tr
+                }
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 3-Level Keyframe Volume Automation (Geral / Faixa / Objeto)
     // -------------------------------------------------------------------------
 

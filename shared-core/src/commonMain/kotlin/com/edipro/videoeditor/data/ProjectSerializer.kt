@@ -5,12 +5,16 @@ import com.edipro.videoeditor.model.AudioClip
 import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.BackgroundCutoutData
 import com.edipro.videoeditor.model.BgRemovalModelVariant
+import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.ChromaKeyConfig
 import com.edipro.videoeditor.model.ClipTransition
 import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.ColorGradePreset
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import com.edipro.videoeditor.model.ExportResolution
 import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MaskConfig
+import com.edipro.videoeditor.model.MaskShapeType
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayAnimationConfig
 import com.edipro.videoeditor.model.OverlayInOutAnimType
@@ -40,6 +44,8 @@ import com.edipro.videoeditor.model.StemSeparationData
 import com.edipro.videoeditor.model.SuperResModelVariant
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VideoEffectConfig
+import com.edipro.videoeditor.model.VideoEffectType
 import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.model.VirtualLight3D
 import com.edipro.videoeditor.model.VoiceEffectType
@@ -552,6 +558,9 @@ object ProjectSerializer {
         c.enhance?.let { put("enhance", encodeEnhance(it)) }
         c.reframe?.let { put("reframe", encodeReframe(it)) }
         c.transitionOut?.takeIf { it.isActive() }?.let { put("transitionOut", encodeTransition(it)) }
+        if (c.videoEffect.isActive()) put("videoEffect", encodeVideoEffect(c.videoEffect))
+        if (c.mask.isActive()) put("mask", encodeMask(c.mask))
+        if (c.chromaKey.isActive()) put("chromaKey", encodeChromaKey(c.chromaKey))
         put("thumbnailPaths", buildJsonArray { c.thumbnailPaths.forEach { add(JsonPrimitive(it)) } })
     }
 
@@ -590,6 +599,9 @@ object ProjectSerializer {
             enhance = obj.obj("enhance")?.let(::decodeEnhance),
             reframe = obj.obj("reframe")?.let(::decodeReframe),
             transitionOut = obj.obj("transitionOut")?.let(::decodeTransition),
+            videoEffect = obj.obj("videoEffect")?.let(::decodeVideoEffect) ?: VideoEffectConfig(),
+            mask = obj.obj("mask")?.let(::decodeMask) ?: MaskConfig(),
+            chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig(),
             thumbnailPaths = thumbs
         )
     }
@@ -693,6 +705,10 @@ object ProjectSerializer {
         if (item.animation.isActive()) {
             put("animation", encodeOverlayAnimation(item.animation))
         }
+        if (item.videoEffect.isActive()) put("videoEffect", encodeVideoEffect(item.videoEffect))
+        if (item.mask.isActive()) put("mask", encodeMask(item.mask))
+        if (item.blendMode != BlendModeType.NORMAL) put("blendMode", item.blendMode.name)
+        if (item.chromaKey.isActive()) put("chromaKey", encodeChromaKey(item.chromaKey))
     }
 
     private fun decodeOverlayItem(obj: JsonObject): OverlayItem {
@@ -732,7 +748,11 @@ object ProjectSerializer {
             cutout = obj.obj("cutout")?.let(::decodeCutout),
             relight = obj.obj("relight")?.let(::decodeRelight),
             enhance = obj.obj("enhance")?.let(::decodeEnhance),
-            animation = obj.obj("animation")?.let(::decodeOverlayAnimation) ?: OverlayAnimationConfig()
+            animation = obj.obj("animation")?.let(::decodeOverlayAnimation) ?: OverlayAnimationConfig(),
+            videoEffect = obj.obj("videoEffect")?.let(::decodeVideoEffect) ?: VideoEffectConfig(),
+            mask = obj.obj("mask")?.let(::decodeMask) ?: MaskConfig(),
+            blendMode = enumOrDefault(obj.str("blendMode"), BlendModeType.NORMAL),
+            chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig()
         )
     }
 
@@ -764,6 +784,60 @@ object ProjectSerializer {
         outDurationMs = obj.long("outDurationMs", 500L).coerceIn(100L, 4000L),
         loopType = enumOrDefault(obj.str("loopType"), OverlayLoopAnimType.NONE),
         loopSpeed = obj.dbl("loopSpeed", 1.0).toFloat().coerceIn(0.25f, 3.0f)
+    )
+
+    private fun encodeVideoEffect(fx: VideoEffectConfig): JsonObject = buildJsonObject {
+        put("type", fx.type.name)
+        put("intensity", fx.intensity.toDouble())
+        put("speed", fx.speed.toDouble())
+    }
+
+    private fun decodeVideoEffect(obj: JsonObject): VideoEffectConfig = VideoEffectConfig(
+        type = enumOrDefault(obj.str("type"), VideoEffectType.NONE),
+        intensity = obj.dbl("intensity", 0.65).toFloat().coerceIn(0f, 1f),
+        speed = obj.dbl("speed", 1.0).toFloat().coerceIn(0.25f, 3.0f)
+    )
+
+    private fun encodeMask(mask: MaskConfig): JsonObject = buildJsonObject {
+        put("shape", mask.shape.name)
+        put("centerX", mask.centerX.toDouble())
+        put("centerY", mask.centerY.toDouble())
+        put("scaleX", mask.scaleX.toDouble())
+        put("scaleY", mask.scaleY.toDouble())
+        put("rotationDeg", mask.rotationDeg.toDouble())
+        put("feather", mask.feather.toDouble())
+        put("cornerRadius", mask.cornerRadius.toDouble())
+        put("invert", mask.invert)
+    }
+
+    private fun decodeMask(obj: JsonObject): MaskConfig = MaskConfig(
+        shape = enumOrDefault(obj.str("shape"), MaskShapeType.NONE),
+        centerX = obj.dbl("centerX", 0.5).toFloat().coerceIn(-0.2f, 1.2f),
+        centerY = obj.dbl("centerY", 0.5).toFloat().coerceIn(-0.2f, 1.2f),
+        scaleX = obj.dbl("scaleX", 0.65).toFloat().coerceIn(0.08f, 2.5f),
+        scaleY = obj.dbl("scaleY", 0.65).toFloat().coerceIn(0.08f, 2.5f),
+        rotationDeg = obj.dbl("rotationDeg", 0.0).toFloat().coerceIn(-180f, 180f),
+        feather = obj.dbl("feather", 0.06).toFloat().coerceIn(0f, 0.45f),
+        cornerRadius = obj.dbl("cornerRadius", 0.12).toFloat().coerceIn(0f, 0.5f),
+        invert = obj.bool("invert", false)
+    )
+
+    private fun encodeChromaKey(ck: ChromaKeyConfig): JsonObject = buildJsonObject {
+        put("enabled", ck.enabled)
+        put("keyColorArgb", ck.keyColorArgb)
+        put("intensity", ck.intensity.toDouble())
+        put("smoothness", ck.smoothness.toDouble())
+        put("spillSuppression", ck.spillSuppression.toDouble())
+        put("shadowProtection", ck.shadowProtection.toDouble())
+    }
+
+    private fun decodeChromaKey(obj: JsonObject): ChromaKeyConfig = ChromaKeyConfig(
+        enabled = obj.bool("enabled", false),
+        keyColorArgb = obj.long("keyColorArgb", 0xFF00D148L),
+        intensity = obj.dbl("intensity", 0.32).toFloat().coerceIn(0.01f, 1f),
+        smoothness = obj.dbl("smoothness", 0.14).toFloat().coerceIn(0f, 1f),
+        spillSuppression = obj.dbl("spillSuppression", 0.45).toFloat().coerceIn(0f, 1f),
+        shadowProtection = obj.dbl("shadowProtection", 0.20).toFloat().coerceIn(0f, 1f)
     )
 
     private fun kotlinx.serialization.json.JsonElement.asObjOrNull(): JsonObject? = this as? JsonObject

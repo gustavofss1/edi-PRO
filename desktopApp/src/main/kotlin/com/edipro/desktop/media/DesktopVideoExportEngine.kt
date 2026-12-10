@@ -4,9 +4,13 @@ import com.edipro.desktop.fonts.DesktopFontCatalog
 import com.edipro.videoeditor.ai.AutoReframeMath
 import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DRenderer
+import com.edipro.videoeditor.ai.VisualFxProcessor
+import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.ChromaKeyConfig
 import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MaskConfig
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.MotionMath
 import com.edipro.videoeditor.model.OverlayItem
@@ -16,6 +20,7 @@ import com.edipro.videoeditor.model.ReframeCameraPose
 import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VideoEffectConfig
 import com.edipro.videoeditor.model.VideoEnhanceData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -121,6 +126,99 @@ object DesktopFrameCompositor {
         val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
         out.setRGB(0, 0, w, h, graded, 0, w)
         return out
+    }
+
+    fun applyMaskBufferedImage(src: BufferedImage, mask: MaskConfig): BufferedImage {
+        if (!mask.isActive()) return DesktopMediaEngine.toArgb(src)
+        val argb = DesktopMediaEngine.toArgb(src)
+        val w = argb.width
+        val h = argb.height
+        val px = IntArray(w * h)
+        argb.getRGB(0, 0, w, h, px, 0, w)
+        val masked = VisualFxProcessor.applyMaskPixels(px, w, h, mask)
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        out.setRGB(0, 0, w, h, masked, 0, w)
+        return out
+    }
+
+    fun applyVisualFxBufferedImage(
+        src: BufferedImage,
+        chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
+        relight: RelightData? = null,
+        relightDepthPath: String? = null,
+        enhance: VideoEnhanceData? = null,
+        videoEffect: VideoEffectConfig = VideoEffectConfig(),
+        mask: MaskConfig = MaskConfig(),
+        localTimeMs: Long = 0L
+    ): BufferedImage {
+        var working = DesktopMediaEngine.toArgb(src)
+        if (chromaKey.isActive()) {
+            val w = working.width
+            val h = working.height
+            val px = IntArray(w * h)
+            working.getRGB(0, 0, w, h, px, 0, w)
+            val keyed = VisualFxProcessor.applyChromaKeyPixels(px, w, h, chromaKey)
+            val next = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            next.setRGB(0, 0, w, h, keyed, 0, w)
+            working = next
+        }
+        if (relight != null && relight.enabled) {
+            working = renderRelitBufferedImage(working, relightDepthPath, relight, localTimeMs)
+        }
+        if (enhance != null && enhance.hasColorAdjustments()) {
+            working = renderEnhancedBufferedImage(working, enhance)
+        }
+        if (videoEffect.isActive() || mask.isActive()) {
+            val w = working.width
+            val h = working.height
+            var px = IntArray(w * h)
+            working.getRGB(0, 0, w, h, px, 0, w)
+            if (videoEffect.isActive()) {
+                px = VisualFxProcessor.applyVideoEffectPixels(px, w, h, videoEffect, localTimeMs)
+            }
+            if (mask.isActive()) {
+                px = VisualFxProcessor.applyMaskPixels(px, w, h, mask)
+            }
+            val next = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            next.setRGB(0, 0, w, h, px, 0, w)
+            working = next
+        }
+        return working
+    }
+
+    fun compositeBlendedFullCanvas(
+        dstCanvas: BufferedImage,
+        mode: BlendModeType,
+        opacity: Float,
+        videoEffect: VideoEffectConfig = VideoEffectConfig(),
+        mask: MaskConfig = MaskConfig(),
+        localTimeMs: Long = 0L,
+        drawLayer: (Graphics2D) -> Unit
+    ) {
+        val w = dstCanvas.width
+        val h = dstCanvas.height
+        val layerBuf = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        val lg = layerBuf.createGraphics()
+        try {
+            lg.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            lg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+            lg.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            drawLayer(lg)
+        } finally {
+            lg.dispose()
+        }
+        var srcPx = IntArray(w * h)
+        layerBuf.getRGB(0, 0, w, h, srcPx, 0, w)
+        if (videoEffect.isActive()) {
+            srcPx = VisualFxProcessor.applyVideoEffectPixels(srcPx, w, h, videoEffect, localTimeMs)
+        }
+        if (mask.isActive()) {
+            srcPx = VisualFxProcessor.applyMaskPixels(srcPx, w, h, mask)
+        }
+        val dstPx = IntArray(w * h)
+        dstCanvas.getRGB(0, 0, w, h, dstPx, 0, w)
+        VisualFxProcessor.blendRegionInPlace(dstPx, srcPx, dstPx.size, mode, opacity)
+        dstCanvas.setRGB(0, 0, w, h, dstPx, 0, w)
     }
 
     fun drawCenterCrop(
@@ -652,12 +750,22 @@ class DesktopVideoExportEngine {
                 }
             }
 
-            // 2. Layer Overlays (Video, Photo, Styled Text / Auto Captions) with animations
+            // 2. Layer Overlays (Video, Photo, Styled Text / Auto Captions) with animations, Blend Modes & Visual FX
             for ((_, item) in state.activeOverlaysAt(timeMs)) {
-                drawOverlay(g, state, item, timeMs, w, h, loadImage)
+                drawOverlay(canvas, g, state, item, timeMs, w, h, loadImage)
             }
         } finally {
             g.dispose()
+        }
+    }
+
+    private fun drawCheckerboard(g: Graphics2D, w: Int, h: Int) {
+        val cell = 16
+        for (cy in 0 until h step cell) {
+            for (cx in 0 until w step cell) {
+                g.color = if (((cx / cell) + (cy / cell)) % 2 == 0) Color(42, 48, 60) else Color(28, 32, 42)
+                g.fillRect(cx, cy, cell, cell)
+            }
         }
     }
 
@@ -677,8 +785,12 @@ class DesktopVideoExportEngine {
         try {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
-            g.color = Color.BLACK
-            g.fillRect(0, 0, w, h)
+            if (drawCheckerboardForTransparent && (clip.chromaKey.isActive() || clip.mask.isActive())) {
+                drawCheckerboard(g, w, h)
+            } else {
+                g.color = Color.BLACK
+                g.fillRect(0, 0, w, h)
+            }
 
             val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
                 state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs)
@@ -702,62 +814,83 @@ class DesktopVideoExportEngine {
                 en.resolveUpscaledFramePath(lookup)
             }
 
-            fun processAndDraw(rawImg: BufferedImage) {
-                var working = rawImg
-                if (relight != null) {
-                    working = DesktopFrameCompositor.renderRelitBufferedImage(working, depthPath, relight, localMs)
+            val contentTarget: BufferedImage
+            val contentG: Graphics2D
+            if (clip.mask.isActive()) {
+                contentTarget = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+                contentG = contentTarget.createGraphics().apply {
+                    setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
                 }
-                if (enhance != null && enhance.hasColorAdjustments()) {
-                    working = DesktopFrameCompositor.renderEnhancedBufferedImage(working, enhance)
-                }
-                DesktopFrameCompositor.drawCenterCrop(g, working, w, h, reframePose)
+            } else {
+                contentTarget = out
+                contentG = g
             }
 
-            if (cutout != null) {
-                val cLookup = if (clip.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
-                    (clip.trimStartMs + srcOffsetMs - cutout.sourceTrimStartMs).coerceAtLeast(0L)
-                } else localMs
-                when (cutout.bgMode) {
-                    CutoutBackgroundMode.TRANSPARENT -> {
-                        if (drawCheckerboardForTransparent) {
-                            val cell = 16
-                            for (cy in 0 until h step cell) {
-                                for (cx in 0 until w step cell) {
-                                    g.color = if (((cx / cell) + (cy / cell)) % 2 == 0) Color(42, 48, 60) else Color(28, 32, 42)
-                                    g.fillRect(cx, cy, cell, cell)
-                                }
+            fun processAndDraw(rawImg: BufferedImage) {
+                val working = DesktopFrameCompositor.applyVisualFxBufferedImage(
+                    src = rawImg,
+                    chromaKey = clip.chromaKey,
+                    relight = relight,
+                    relightDepthPath = depthPath,
+                    enhance = enhance,
+                    videoEffect = clip.videoEffect,
+                    mask = MaskConfig(),
+                    localTimeMs = localMs
+                )
+                DesktopFrameCompositor.drawCenterCrop(contentG, working, w, h, reframePose)
+            }
+
+            try {
+                if (cutout != null) {
+                    val cLookup = if (clip.kind == MediaKind.VIDEO && cutout.isVideoSequence) {
+                        (clip.trimStartMs + srcOffsetMs - cutout.sourceTrimStartMs).coerceAtLeast(0L)
+                    } else localMs
+                    when (cutout.bgMode) {
+                        CutoutBackgroundMode.TRANSPARENT -> {
+                            if (drawCheckerboardForTransparent) {
+                                drawCheckerboard(contentG, w, h)
+                            } else {
+                                contentG.color = Color.BLACK; contentG.fillRect(0, 0, w, h)
                             }
-                        } else {
-                            g.color = Color.BLACK; g.fillRect(0, 0, w, h)
+                        }
+                        CutoutBackgroundMode.SOLID_COLOR -> {
+                            contentG.color = Color(cutout.bgColorArgb.toInt(), false)
+                            contentG.fillRect(0, 0, w, h)
+                        }
+                        CutoutBackgroundMode.BLUR -> {
+                            cutout.resolveBlurredFramePath(cLookup)?.let(loadImage)?.let {
+                                DesktopFrameCompositor.drawCenterCrop(contentG, it, w, h, reframePose)
+                            }
+                        }
+                        CutoutBackgroundMode.CUSTOM_IMAGE -> {
+                            cutout.bgImageUriString?.let(loadImage)?.let {
+                                DesktopFrameCompositor.drawCenterCrop(contentG, it, w, h, null)
+                            }
                         }
                     }
-                    CutoutBackgroundMode.SOLID_COLOR -> {
-                        g.color = Color(cutout.bgColorArgb.toInt(), false)
-                        g.fillRect(0, 0, w, h)
-                    }
-                    CutoutBackgroundMode.BLUR -> {
-                        cutout.resolveBlurredFramePath(cLookup)?.let(loadImage)?.let {
-                            DesktopFrameCompositor.drawCenterCrop(g, it, w, h, reframePose)
+                    cutout.resolveCutoutFramePath(cLookup)?.let(loadImage)?.let(::processAndDraw)
+                } else {
+                    val baseImg: BufferedImage? = when {
+                        !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
+                        clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                        clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
+                        else -> {
+                            val exactMs = (clip.trimStartMs + srcOffsetMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
+                            DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, max(w, h))
                         }
                     }
-                    CutoutBackgroundMode.CUSTOM_IMAGE -> {
-                        cutout.bgImageUriString?.let(loadImage)?.let {
-                            DesktopFrameCompositor.drawCenterCrop(g, it, w, h, null)
-                        }
-                    }
+                    if (baseImg != null) processAndDraw(baseImg)
                 }
-                cutout.resolveCutoutFramePath(cLookup)?.let(loadImage)?.let(::processAndDraw)
-            } else {
-                val baseImg: BufferedImage? = when {
-                    !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                    clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
-                    clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
-                    else -> {
-                        val exactMs = (clip.trimStartMs + srcOffsetMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
-                        DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, max(w, h))
-                    }
+            } finally {
+                if (clip.mask.isActive()) {
+                    contentG.dispose()
                 }
-                if (baseImg != null) processAndDraw(baseImg)
+            }
+
+            if (clip.mask.isActive()) {
+                val masked = DesktopFrameCompositor.applyMaskBufferedImage(contentTarget, clip.mask)
+                g.drawImage(masked, 0, 0, null)
             }
         } finally {
             g.dispose()
@@ -766,6 +899,7 @@ class DesktopVideoExportEngine {
     }
 
     private fun drawOverlay(
+        canvas: BufferedImage,
         g: Graphics2D,
         state: ProjectState,
         item: OverlayItem,
@@ -781,74 +915,102 @@ class DesktopVideoExportEngine {
         val effScale = (item.scale * anim.scaleMul).coerceIn(0.01f, 8f)
         if (alpha <= 0.005f || effScale <= 0.015f) return
 
-        val oldTx = AffineTransform(g.transform)
-        val cx = canvasW * (0.5 + (item.offsetX + anim.offsetXDelta) * 0.5)
-        val cy = canvasH * (0.5 + (item.offsetY + anim.offsetYDelta) * 0.5)
-        g.translate(cx, cy)
-        g.rotate(Math.toRadians((item.rotationDeg + anim.rotationDeltaDeg).toDouble()))
-        g.scale(effScale.toDouble(), effScale.toDouble())
-
         val srcOff = if (item.type == OverlayType.VIDEO) {
             state.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs)
         } else localMs
 
-        try {
-            when (item.type) {
-                OverlayType.TEXT -> {
-                    val rawStyle = item.textStyle ?: TextStyleConfig()
-                    val effStyle = rawStyle.copy(text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio))
-                    DesktopFrameCompositor.drawStyledText(g, effStyle, canvasW, alpha)
+        val preloadedMedia: BufferedImage? = if (item.type == OverlayType.TEXT) {
+            null
+        } else {
+            val cutoutLookup = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
+                (item.trimStartMs + srcOff - item.cutout!!.sourceTrimStartMs).coerceAtLeast(0L)
+            } else localMs
+            val cutoutPath = item.cutout?.resolveCutoutFramePath(cutoutLookup)
+            val relight = item.relight?.takeIf { it.enabled }
+            val enhance = item.enhance?.takeIf { !it.isIdentity() }
+            val upscalePath = enhance?.takeIf { it.hasUpscaledMedia() }?.let { en ->
+                val l = if (item.type == OverlayType.VIDEO && en.isVideoSequence) {
+                    (item.trimStartMs + srcOff - en.sourceTrimStartMs).coerceAtLeast(0L)
+                } else 0L
+                en.resolveUpscaledFramePath(l)
+            }
+
+            val rawImg: BufferedImage? = when {
+                !cutoutPath.isNullOrBlank() -> loadImage(cutoutPath)
+                !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
+                item.rifeFrames != null -> item.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                item.type == OverlayType.IMAGE -> item.uriString?.let(loadImage)
+                else -> item.uriString?.let { uri ->
+                    val exactMs = (item.trimStartMs + srcOff).coerceIn(item.trimStartMs, item.trimEndMs)
+                    DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(uri), exactMs, max(canvasW, canvasH) / 2)
                 }
-                OverlayType.IMAGE, OverlayType.VIDEO -> {
-                    val cutoutLookup = if (item.type == OverlayType.VIDEO && item.cutout?.isVideoSequence == true) {
-                        (item.trimStartMs + srcOff - item.cutout!!.sourceTrimStartMs).coerceAtLeast(0L)
-                    } else localMs
-                    val cutoutPath = item.cutout?.resolveCutoutFramePath(cutoutLookup)
-                    val relight = item.relight?.takeIf { it.enabled }
-                    val enhance = item.enhance?.takeIf { !it.isIdentity() }
-                    val upscalePath = enhance?.takeIf { it.hasUpscaledMedia() }?.let { en ->
-                        val l = if (item.type == OverlayType.VIDEO && en.isVideoSequence) {
-                            (item.trimStartMs + srcOff - en.sourceTrimStartMs).coerceAtLeast(0L)
-                        } else 0L
-                        en.resolveUpscaledFramePath(l)
-                    }
+            }
 
-                    val rawImg: BufferedImage? = when {
-                        !cutoutPath.isNullOrBlank() -> loadImage(cutoutPath)
-                        !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                        item.rifeFrames != null -> item.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
-                        item.type == OverlayType.IMAGE -> item.uriString?.let(loadImage)
-                        else -> item.uriString?.let { uri ->
-                            val exactMs = (item.trimStartMs + srcOff).coerceIn(item.trimStartMs, item.trimEndMs)
-                            DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(uri), exactMs, max(canvasW, canvasH) / 2)
-                        }
-                    }
+            if (rawImg != null) {
+                val dLookup = if (relight != null && item.type == OverlayType.VIDEO && relight.isVideoSequence) {
+                    (item.trimStartMs + srcOff - relight.sourceTrimStartMs).coerceAtLeast(0L)
+                } else 0L
+                DesktopFrameCompositor.applyVisualFxBufferedImage(
+                    src = rawImg,
+                    chromaKey = item.chromaKey,
+                    relight = relight,
+                    relightDepthPath = relight?.resolveDepthFramePath(dLookup),
+                    enhance = enhance,
+                    videoEffect = item.videoEffect,
+                    mask = item.mask,
+                    localTimeMs = localMs
+                )
+            } else null
+        }
 
-                    if (rawImg != null) {
-                        var working = rawImg
-                        if (relight != null) {
-                            val dLookup = if (item.type == OverlayType.VIDEO && relight.isVideoSequence) {
-                                (item.trimStartMs + srcOff - relight.sourceTrimStartMs).coerceAtLeast(0L)
-                            } else 0L
-                            working = DesktopFrameCompositor.renderRelitBufferedImage(working, relight.resolveDepthFramePath(dLookup), relight, localMs)
-                        }
-                        if (enhance != null && enhance.hasColorAdjustments()) {
-                            working = DesktopFrameCompositor.renderEnhancedBufferedImage(working, enhance)
-                        }
+        val cx = canvasW * (0.5 + (item.offsetX + anim.offsetXDelta) * 0.5)
+        val cy = canvasH * (0.5 + (item.offsetY + anim.offsetYDelta) * 0.5)
+        val rotRad = Math.toRadians((item.rotationDeg + anim.rotationDeltaDeg).toDouble())
+
+        fun drawTransformedContent(targetG: Graphics2D, drawAlpha: Float) {
+            val savedTx = AffineTransform(targetG.transform)
+            targetG.translate(cx, cy)
+            targetG.rotate(rotRad)
+            targetG.scale(effScale.toDouble(), effScale.toDouble())
+            try {
+                when (item.type) {
+                    OverlayType.TEXT -> {
+                        val rawStyle = item.textStyle ?: TextStyleConfig()
+                        val effStyle = rawStyle.copy(text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio))
+                        DesktopFrameCompositor.drawStyledText(targetG, effStyle, canvasW, drawAlpha)
+                    }
+                    OverlayType.IMAGE, OverlayType.VIDEO -> {
+                        val working = preloadedMedia ?: return
                         val maxW = canvasW * 0.45f
                         val maxH = canvasH * 0.45f
                         val ratio = min(maxW / working.width.coerceAtLeast(1), maxH / working.height.coerceAtLeast(1))
                         val dw = (working.width * ratio).roundToInt().coerceAtLeast(1)
                         val dh = (working.height * ratio).roundToInt().coerceAtLeast(1)
-                        val oldComp = g.composite
-                        g.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha)
-                        g.drawImage(working, -dw / 2, -dh / 2, dw, dh, null)
-                        g.composite = oldComp
+                        val oldComp = targetG.composite
+                        targetG.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, drawAlpha)
+                        targetG.drawImage(working, -dw / 2, -dh / 2, dw, dh, null)
+                        targetG.composite = oldComp
                     }
                 }
+            } finally {
+                targetG.transform = savedTx
             }
-        } finally {
-            g.transform = oldTx
+        }
+
+        val needsOffscreenTextFx = item.type == OverlayType.TEXT && (item.videoEffect.isActive() || item.mask.isActive())
+        if (item.blendMode != BlendModeType.NORMAL || needsOffscreenTextFx) {
+            DesktopFrameCompositor.compositeBlendedFullCanvas(
+                dstCanvas = canvas,
+                mode = item.blendMode,
+                opacity = alpha,
+                videoEffect = if (item.type == OverlayType.TEXT) item.videoEffect else VideoEffectConfig(),
+                mask = if (item.type == OverlayType.TEXT) item.mask else MaskConfig(),
+                localTimeMs = localMs
+            ) { lg ->
+                drawTransformedContent(lg, 1f)
+            }
+        } else {
+            drawTransformedContent(g, alpha)
         }
     }
 

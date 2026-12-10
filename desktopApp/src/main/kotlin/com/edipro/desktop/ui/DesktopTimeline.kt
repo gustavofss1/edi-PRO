@@ -293,6 +293,9 @@ fun DesktopTimeline(
                                                 if (!clip.speedAutomation.isIdentity()) MiniBadge("${String.format(java.util.Locale.US, "%.1f", clip.speedAutomation.baseSpeed)}x", ZorinColors.AccentTeal)
                                                 clip.rifeFrames?.let { MiniBadge("RIFE ${it.outputFps}fps", Color.White) }
                                                 clip.cutout?.let { MiniBadge("Fundo", ZorinColors.AccentPink) }
+                                                if (clip.chromaKey.isActive()) MiniBadge("CK", ZorinColors.AccentEmerald)
+                                                if (clip.videoEffect.isActive()) MiniBadge("FX", ZorinColors.AccentCyan)
+                                                if (clip.mask.isActive()) MiniBadge("◐", ZorinColors.AccentPurple)
                                                 clip.relight?.takeIf { it.enabled }?.let { MiniBadge("Luz 3D", ZorinColors.AccentAmber) }
                                                 clip.enhance?.takeIf { it.hasUpscaledMedia() }?.let { MiniBadge("SR IA", ZorinColors.AccentEmerald) }
                                                 clip.reframe?.takeIf { it.isMeaningful() }?.let { MiniBadge("Face", ZorinColors.AccentCyan) }
@@ -464,6 +467,10 @@ fun DesktopTimeline(
                                         ) {
                                             val prefix = buildString {
                                                 if (item.animation.isActive()) append("✦ ")
+                                                if (item.videoEffect.isActive()) append("FX ")
+                                                if (item.mask.isActive()) append("◐ ")
+                                                if (item.chromaKey.isActive()) append("CK ")
+                                                if (item.blendMode != BlendModeType.NORMAL) append("◈ ")
                                                 if (item.type == OverlayType.TEXT) append("T ")
                                             }
                                             Text(

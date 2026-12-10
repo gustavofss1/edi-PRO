@@ -53,6 +53,10 @@ enum class DesktopToolTab(val label: String) {
     TRANSITION("Transição"),
     TEXT("Texto"),
     ANIMATION("Animação"),
+    EFFECTS("Efeitos"),
+    MASK("Máscara"),
+    BLEND("Mesclar"),
+    CHROMA_KEY("Chroma Key"),
     VOLUME("Volume"),
     SPEED("Velocidade"),
     FPS_BOOST("FPS IA"),
@@ -1379,6 +1383,130 @@ class DesktopEditorController(
             st.copy(overlayTracks = st.overlayTracks.map { tr ->
                 if (tr.id == sel.trackId) tr.copy(items = tr.items.map { item ->
                     if (item.id == sel.itemId) item.copy(animation = animation) else item
+                }) else tr
+            })
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Video Effects, Masks, Blend Modes & Instant Chroma Key
+    // -------------------------------------------------------------------------
+
+    data class DesktopVisualFxTarget(
+        val label: String,
+        val isOverlay: Boolean,
+        val videoEffect: VideoEffectConfig,
+        val mask: MaskConfig,
+        val chromaKey: ChromaKeyConfig,
+        val blendMode: BlendModeType,
+        val opacity: Float
+    )
+
+    fun resolveVisualFxTarget(st: ProjectState = _projectState.value): DesktopVisualFxTarget? {
+        val ovPair = st.selectedOverlayItem()
+        if (ovPair != null) {
+            val item = ovPair.second
+            return DesktopVisualFxTarget(
+                label = "Camada: ${item.displayName}",
+                isOverlay = true,
+                videoEffect = item.videoEffect,
+                mask = item.mask,
+                chromaKey = item.chromaKey,
+                blendMode = item.blendMode,
+                opacity = item.opacity
+            )
+        }
+        val mainClip = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull()
+        if (mainClip != null) {
+            return DesktopVisualFxTarget(
+                label = "Principal: ${mainClip.displayName}",
+                isOverlay = false,
+                videoEffect = mainClip.videoEffect,
+                mask = mainClip.mask,
+                chromaKey = mainClip.chromaKey,
+                blendMode = BlendModeType.NORMAL,
+                opacity = 1f
+            )
+        }
+        return null
+    }
+
+    fun setSelectedVideoEffect(effect: VideoEffectConfig, recordUndo: Boolean = true) {
+        val st = _projectState.value
+        val ovSel = st.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(overlayTracks = cur.overlayTracks.map { tr ->
+                    if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                        if (item.id == ovSel.itemId) item.copy(videoEffect = effect) else item
+                    }) else tr
+                })
+            }
+            return
+        }
+        val targetMain = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(videoEffect = effect) else c
+            })
+        }
+    }
+
+    fun applyVideoEffectToAllMainClips(effect: VideoEffectConfig) {
+        commitMutation { cur ->
+            cur.copy(mainClips = cur.mainClips.map { it.copy(videoEffect = effect) })
+        }
+        notifyUser(if (effect.isActive()) "Efeito '${effect.type.label}' aplicado em todos os clipes!" else "Efeitos removidos da faixa principal.")
+    }
+
+    fun setSelectedMask(mask: MaskConfig, recordUndo: Boolean = true) {
+        val st = _projectState.value
+        val ovSel = st.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(overlayTracks = cur.overlayTracks.map { tr ->
+                    if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                        if (item.id == ovSel.itemId) item.copy(mask = mask) else item
+                    }) else tr
+                })
+            }
+            return
+        }
+        val targetMain = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(mask = mask) else c
+            })
+        }
+    }
+
+    fun setSelectedChromaKey(chromaKey: ChromaKeyConfig, recordUndo: Boolean = true) {
+        val st = _projectState.value
+        val ovSel = st.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(overlayTracks = cur.overlayTracks.map { tr ->
+                    if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                        if (item.id == ovSel.itemId) item.copy(chromaKey = chromaKey) else item
+                    }) else tr
+                })
+            }
+            return
+        }
+        val targetMain = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(chromaKey = chromaKey) else c
+            })
+        }
+    }
+
+    fun setSelectedOverlayBlendMode(blendMode: BlendModeType) {
+        val ovSel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        commitMutation { cur ->
+            cur.copy(overlayTracks = cur.overlayTracks.map { tr ->
+                if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                    if (item.id == ovSel.itemId) item.copy(blendMode = blendMode) else item
                 }) else tr
             })
         }

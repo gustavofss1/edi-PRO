@@ -393,6 +393,9 @@ data class MainClip(
     val enhance: VideoEnhanceData? = null,
     val reframe: AutoReframeData? = null,
     val transitionOut: ClipTransition? = null,
+    val videoEffect: VideoEffectConfig = VideoEffectConfig(),
+    val mask: MaskConfig = MaskConfig(),
+    val chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
@@ -465,7 +468,11 @@ data class OverlayItem(
     val cutout: BackgroundCutoutData? = null,
     val relight: RelightData? = null,
     val enhance: VideoEnhanceData? = null,
-    val animation: OverlayAnimationConfig = OverlayAnimationConfig()
+    val animation: OverlayAnimationConfig = OverlayAnimationConfig(),
+    val videoEffect: VideoEffectConfig = VideoEffectConfig(),
+    val mask: MaskConfig = MaskConfig(),
+    val blendMode: BlendModeType = BlendModeType.NORMAL,
+    val chromaKey: ChromaKeyConfig = ChromaKeyConfig()
 ) {
     val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)
@@ -520,6 +527,10 @@ enum class ActiveToolTab(val label: String) {
     ANIMATION("Animação"),
     CAPTIONS("Legendas"),
     LAYER("Camada"),
+    EFFECTS("Efeitos"),
+    MASK("Máscara"),
+    BLEND("Mesclar"),
+    CHROMA_KEY("Chroma Key"),
     BG_REMOVE("Fundo IA"),
     RELIGHT("Luz 3D IA"),
     ENHANCE("Qualidade"),

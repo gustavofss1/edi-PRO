@@ -78,12 +78,15 @@ import com.edipro.videoeditor.ui.components.AnimationToolPanel
 import com.edipro.videoeditor.ui.components.AutoCaptionToolPanel
 import com.edipro.videoeditor.ui.components.AutoReframeToolPanel
 import com.edipro.videoeditor.ui.components.BgRemovalToolPanel
+import com.edipro.videoeditor.ui.components.BlendModeToolPanel
 import com.edipro.videoeditor.ui.components.BottomEditorToolbar
+import com.edipro.videoeditor.ui.components.ChromaKeyToolPanel
 import com.edipro.videoeditor.ui.components.EnhanceToolPanel
 import com.edipro.videoeditor.ui.components.ExportProgressDialog
 import com.edipro.videoeditor.ui.components.FpsBoostToolPanel
 import com.edipro.videoeditor.ui.components.LayerAddItemDialog
 import com.edipro.videoeditor.ui.components.LayerToolPanel
+import com.edipro.videoeditor.ui.components.MaskToolPanel
 import com.edipro.videoeditor.ui.components.MultiTrackTimeline
 import com.edipro.videoeditor.ui.components.PreviewViewport
 import com.edipro.videoeditor.ui.components.RelightToolPanel
@@ -93,6 +96,7 @@ import com.edipro.videoeditor.ui.components.SpeedToolPanel
 import com.edipro.videoeditor.ui.components.TextToolPanel
 import com.edipro.videoeditor.ui.components.TransitionToolPanel
 import com.edipro.videoeditor.ui.components.TrimToolPanel
+import com.edipro.videoeditor.ui.components.VideoEffectsToolPanel
 import com.edipro.videoeditor.ui.components.VoiceFxToolPanel
 import com.edipro.videoeditor.ui.components.VolumeKeyframePanel
 import com.edipro.videoeditor.ui.theme.EdiColors
@@ -399,6 +403,42 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     onUpdateSelectedOpacity = viewModel::updateSelectedOverlayOpacity,
                     onClose = viewModel::closeActiveTool
                 )
+
+                ActiveToolTab.EFFECTS -> {
+                    val fxTarget = viewModel.resolveVisualFxTarget(state)
+                    VideoEffectsToolPanel(
+                        state = state,
+                        target = fxTarget,
+                        onSetVideoEffect = viewModel::setSelectedVideoEffect,
+                        onApplyToAllMain = viewModel::applyVideoEffectToAllMainClips,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.MASK -> {
+                    val fxTarget = viewModel.resolveVisualFxTarget(state)
+                    MaskToolPanel(
+                        target = fxTarget,
+                        onSetMask = viewModel::setSelectedMask,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
+
+                ActiveToolTab.BLEND -> BlendModeToolPanel(
+                    state = state,
+                    onUpdateOpacity = viewModel::updateSelectedOverlayOpacity,
+                    onSelectBlendMode = viewModel::setSelectedOverlayBlendMode,
+                    onClose = viewModel::closeActiveTool
+                )
+
+                ActiveToolTab.CHROMA_KEY -> {
+                    val fxTarget = viewModel.resolveVisualFxTarget(state)
+                    ChromaKeyToolPanel(
+                        target = fxTarget,
+                        onSetChromaKey = viewModel::setSelectedChromaKey,
+                        onClose = viewModel::closeActiveTool
+                    )
+                }
 
                 ActiveToolTab.BG_REMOVE -> {
                     val bgCtx = viewModel.resolveActiveBgRemovalContext(state)

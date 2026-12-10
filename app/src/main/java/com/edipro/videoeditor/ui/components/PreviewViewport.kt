@@ -2,9 +2,14 @@ package com.edipro.videoeditor.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.Path as AndroidPath
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.LruCache
+import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
@@ -45,14 +50,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -71,15 +83,21 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.edipro.videoeditor.R
 import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DEngine
+import com.edipro.videoeditor.ai.VisualFxProcessor
+import com.edipro.videoeditor.export.AndroidVisualFxHelper
 import com.edipro.videoeditor.fonts.FontCatalog
 import com.edipro.videoeditor.model.ActiveToolTab
+import com.edipro.videoeditor.model.BlendModeType
+import com.edipro.videoeditor.model.ChromaKeyConfig
 import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.MainClip
+import com.edipro.videoeditor.model.MaskConfig
+import com.edipro.videoeditor.model.MaskShapeType
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.MotionMath
 import com.edipro.videoeditor.model.OverlayItem
@@ -90,19 +108,37 @@ import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
+import com.edipro.videoeditor.model.VideoEffectConfig
+import com.edipro.videoeditor.model.VideoEffectType
 import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.ui.theme.EdiColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private val previewFrameCache = object : LruCache<String, ImageBitmap>(20) {}
 private val relightSourceBitmapCache = object : LruCache<String, Bitmap>(10) {}
 private val relightLitFrameCache = object : LruCache<String, ImageBitmap>(18) {}
+private val visualFxFrameCache = object : LruCache<String, ImageBitmap>(20) {}
+
+private fun toComposeBlendMode(mode: BlendModeType): BlendMode = when (mode) {
+    BlendModeType.NORMAL -> BlendMode.SrcOver
+    BlendModeType.SCREEN -> BlendMode.Screen
+    BlendModeType.MULTIPLY -> BlendMode.Multiply
+    BlendModeType.OVERLAY -> BlendMode.Overlay
+    BlendModeType.ADD -> BlendMode.Plus
+    BlendModeType.DARKEN -> BlendMode.Darken
+    BlendModeType.LIGHTEN -> BlendMode.Lighten
+    BlendModeType.SOFT_LIGHT -> BlendMode.Softlight
+}
 
 /**
  * Flicker-free frame-sequence renderer for RIFE (30/60/120fps), AI cutouts, and AI Super-Resolution frames.
@@ -303,6 +339,305 @@ private fun decodePreviewUriBitmap(context: android.content.Context, uri: Uri, m
     return scaled
 }
 
+private fun decodePreviewVideoFrame(
+    context: android.content.Context,
+    uri: Uri,
+    timeMs: Long,
+    maxDim: Int
+): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    val raw = try {
+        retriever.setDataSource(context, uri)
+        retriever.getFrameAtTime(timeMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    } ?: return null
+    val m = max(raw.width, raw.height)
+    if (m <= maxDim) return raw
+    val s = maxDim.toFloat() / m.toFloat()
+    val scaled = Bitmap.createScaledBitmap(
+        raw,
+        (raw.width * s).roundToInt().coerceAtLeast(16),
+        (raw.height * s).roundToInt().coerceAtLeast(16),
+        true
+    )
+    raw.recycle()
+    return scaled
+}
+
+@Composable
+private fun VisualFxPreviewImage(
+    sourcePath: String? = null,
+    sourceUriString: String? = null,
+    sourceVideoFrameMs: Long? = null,
+    chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
+    relight: RelightData? = null,
+    depthPath: String? = null,
+    enhance: VideoEnhanceData? = null,
+    videoEffect: VideoEffectConfig = VideoEffectConfig(),
+    mask: MaskConfig = MaskConfig(),
+    localOutputTimeMs: Long = 0L,
+    contentDescription: String?,
+    contentScale: ContentScale,
+    colorFilter: ColorFilter? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val srcKey = sourcePath ?: sourceUriString ?: return
+    val frameBucket = sourceVideoFrameMs?.div(40L) ?: -1L
+    val timeBucket = localOutputTimeMs / 40L
+    val relightSig = relight?.takeIf { it.enabled }?.visualSignature(localOutputTimeMs) ?: "rl0"
+    val cacheKey = buildString {
+        append(srcKey).append('|').append(frameBucket)
+        append('|').append(chromaKey.visualSignature())
+        append('|').append(relightSig)
+        append('|').append(depthPath ?: "nd")
+        append('|').append(videoEffect.visualSignature(timeBucket))
+        append('|').append(mask.visualSignature())
+    }
+
+    var displayed by remember { mutableStateOf<ImageBitmap?>(visualFxFrameCache.get(cacheKey)) }
+
+    LaunchedEffect(cacheKey) {
+        val cached = visualFxFrameCache.get(cacheKey)
+        if (cached != null) {
+            displayed = cached
+            return@LaunchedEffect
+        }
+        val rendered = withContext(Dispatchers.Default) {
+            runCatching {
+                var ownSrc = false
+                val srcBmp = if (sourceVideoFrameMs != null && !sourceUriString.isNullOrBlank()) {
+                    ownSrc = true
+                    decodePreviewVideoFrame(context, sourceUriString.toUri(), sourceVideoFrameMs, maxDim = 460)
+                } else {
+                    relightSourceBitmapCache.get(srcKey)?.takeIf { !it.isRecycled } ?: run {
+                        val loaded = if (!sourcePath.isNullOrBlank()) {
+                            decodePreviewFileBitmap(sourcePath, maxDim = 540)
+                        } else if (!sourceUriString.isNullOrBlank()) {
+                            decodePreviewUriBitmap(context, sourceUriString.toUri(), maxDim = 540)
+                        } else null
+                        if (loaded != null) relightSourceBitmapCache.put(srcKey, loaded)
+                        loaded
+                    }
+                } ?: return@runCatching null
+
+                val outBmp = AndroidVisualFxHelper.applyClipVisualFx(
+                    src = srcBmp,
+                    chromaKey = chromaKey,
+                    relight = relight?.takeIf { it.enabled },
+                    relightDepthPath = depthPath,
+                    enhance = enhance?.takeIf { it.hasColorAdjustments() },
+                    videoEffect = videoEffect,
+                    mask = mask,
+                    localTimeMs = localOutputTimeMs,
+                    recycleInput = ownSrc
+                )
+                outBmp.asImageBitmap()
+            }.getOrNull()
+        }
+        if (rendered != null) {
+            visualFxFrameCache.put(cacheKey, rendered)
+            displayed = rendered
+        }
+    }
+
+    val img = displayed
+    if (img != null) {
+        Image(
+            bitmap = img,
+            contentDescription = contentDescription,
+            contentScale = contentScale,
+            colorFilter = colorFilter,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun LiveVideoFxOverlay(
+    effect: VideoEffectConfig,
+    localTimeMs: Long,
+    modifier: Modifier = Modifier
+) {
+    if (!effect.isActive()) return
+    Canvas(modifier = modifier) {
+        val amp = effect.intensity.coerceIn(0f, 1f)
+        val tSec = (localTimeMs.coerceAtLeast(0L) / 1000.0) * effect.speed.coerceIn(0.25f, 3.0f)
+        when (effect.type) {
+            VideoEffectType.GLITCH_RGB -> {
+                val bandH = size.height / 7f
+                val step = ((localTimeMs * effect.speed) / 60f).toInt()
+                for (i in 0 until 7) {
+                    if ((i + step) % 2 == 0) {
+                        val c = if (i % 3 == 0) Color(0xFF00FFF0) else Color(0xFFFF0080)
+                        drawRect(
+                            color = c.copy(alpha = 0.20f * amp),
+                            topLeft = Offset(0f, i * bandH),
+                            size = androidx.compose.ui.geometry.Size(size.width, bandH * 0.38f)
+                        )
+                    }
+                }
+            }
+            VideoEffectType.VHS_RETRO -> {
+                val rowStep = (size.height / 36f).coerceAtLeast(4f)
+                var y = 0f
+                while (y < size.height) {
+                    drawRect(
+                        color = Color.Black.copy(alpha = 0.16f * amp),
+                        topLeft = Offset(0f, y),
+                        size = androidx.compose.ui.geometry.Size(size.width, rowStep * 0.35f)
+                    )
+                    y += rowStep
+                }
+                val rollY = (((tSec * 0.35) % 1.0).toFloat()) * size.height
+                drawRect(
+                    color = Color.White.copy(alpha = 0.12f * amp),
+                    topLeft = Offset(0f, rollY),
+                    size = androidx.compose.ui.geometry.Size(size.width, size.height * 0.07f)
+                )
+            }
+            VideoEffectType.CHROMATIC -> {
+                val edge = size.width * 0.025f * amp
+                drawRect(
+                    color = Color(0xFFFF2244).copy(alpha = 0.14f * amp),
+                    topLeft = Offset(0f, 0f),
+                    size = androidx.compose.ui.geometry.Size(edge, size.height)
+                )
+                drawRect(
+                    color = Color(0xFF2288FF).copy(alpha = 0.14f * amp),
+                    topLeft = Offset(size.width - edge, 0f),
+                    size = androidx.compose.ui.geometry.Size(edge, size.height)
+                )
+            }
+            VideoEffectType.FLASH_STROBE -> {
+                val pulse = abs(sin(tSec * PI * 1.6)).pow(3.0).toFloat() * amp
+                if (pulse > 0.02f) {
+                    drawRect(color = Color.White.copy(alpha = (pulse * 0.75f).coerceIn(0f, 0.85f)))
+                }
+            }
+            VideoEffectType.HALATION_GLOW -> {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        0.0f to Color(0xFFFFF4DC).copy(alpha = 0.24f * amp),
+                        1.0f to Color.Transparent,
+                        center = Offset(size.width * 0.5f, size.height * 0.45f),
+                        radius = max(size.width, size.height) * 0.72f
+                    ),
+                    blendMode = BlendMode.Screen
+                )
+            }
+            VideoEffectType.FILM_GRAIN -> {
+                drawRect(color = Color(0xFF3A2E1E).copy(alpha = 0.12f * amp))
+            }
+            VideoEffectType.RADIAL_FOCUS -> {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        0.45f to Color.Transparent,
+                        1.0f to Color.Black.copy(alpha = 0.35f * amp),
+                        center = Offset(size.width * 0.5f, size.height * 0.5f),
+                        radius = max(size.width, size.height) * 0.70f
+                    )
+                )
+            }
+            VideoEffectType.SPLIT_MIRROR -> {
+                drawLine(Color.White.copy(alpha = 0.35f), Offset(size.width * 0.5f, 0f), Offset(size.width * 0.5f, size.height), strokeWidth = 1.5f)
+                if (amp >= 0.5f) {
+                    drawLine(Color.White.copy(alpha = 0.35f), Offset(0f, size.height * 0.5f), Offset(size.width, size.height * 0.5f), strokeWidth = 1.5f)
+                }
+            }
+            else -> Unit
+        }
+    }
+}
+
+private fun buildMaskComposePath(w: Float, h: Float, mask: MaskConfig): Path {
+    val ap = AndroidPath()
+    val cx = mask.centerX * w
+    val cy = mask.centerY * h
+    val sx = mask.scaleX.coerceIn(0.08f, 2.5f)
+    val sy = mask.scaleY.coerceIn(0.08f, 2.5f)
+    val maxD = max(w, h) * 2.5f
+    val rx = h * sx * 0.5f
+    val ry = h * sy * 0.5f
+
+    when (mask.shape) {
+        MaskShapeType.NONE -> ap.addRect(0f, 0f, w, h, AndroidPath.Direction.CW)
+        MaskShapeType.SPLIT -> ap.addRect(cx - maxD, cy - maxD, cx, cy + maxD, AndroidPath.Direction.CW)
+        MaskShapeType.CIRCLE -> ap.addOval(RectF(cx - rx, cy - ry, cx + rx, cy + ry), AndroidPath.Direction.CW)
+        MaskShapeType.RECTANGLE -> {
+            val cr = (mask.cornerRadius.coerceIn(0f, 0.5f) * min(h * sx, h * sy)).coerceIn(0f, min(rx, ry) * 0.95f)
+            ap.addRoundRect(RectF(cx - rx, cy - ry, cx + rx, cy + ry), cr, cr, AndroidPath.Direction.CW)
+        }
+        MaskShapeType.MIRROR -> {
+            val halfH = (h * sy * 0.35f).coerceAtLeast(4f)
+            ap.addRect(cx - maxD, cy - halfH, cx + maxD, cy + halfH, AndroidPath.Direction.CW)
+        }
+        MaskShapeType.STAR -> {
+            val outerR = 0.52f
+            val innerR = 0.21f
+            for (i in 0 until 10) {
+                val r = if (i % 2 == 0) outerR else innerR
+                val theta = (i * PI / 5.0)
+                val px = cx + (sin(theta) * r * sx * h).toFloat()
+                val py = cy + (-cos(theta) * r * sy * h).toFloat()
+                if (i == 0) ap.moveTo(px, py) else ap.lineTo(px, py)
+            }
+            ap.close()
+        }
+        MaskShapeType.HEART -> {
+            val steps = 72
+            for (i in 0..steps) {
+                val t = (i.toFloat() / steps.toFloat()) * (2.0 * PI)
+                val hx = (16.0 * sin(t).pow(3.0)) / 32.0
+                val hy = -(13.0 * cos(t) - 5.0 * cos(2.0 * t) - 2.0 * cos(3.0 * t) - cos(4.0 * t)) / 32.0
+                val px = cx + (hx * sx * h * 0.92).toFloat()
+                val py = cy + ((hy + 0.06) * sy * h * 0.92).toFloat()
+                if (i == 0) ap.moveTo(px, py) else ap.lineTo(px, py)
+            }
+            ap.close()
+        }
+    }
+
+    if (abs(mask.rotationDeg) > 0.1f) {
+        val m = Matrix()
+        m.setRotate(mask.rotationDeg, cx, cy)
+        ap.transform(m)
+    }
+    return ap.asComposePath()
+}
+
+@Composable
+private fun LiveMaskPreviewOverlay(
+    mask: MaskConfig,
+    showGuide: Boolean,
+    drawCurtain: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (!mask.isActive()) return
+    Canvas(modifier = modifier) {
+        val shapePath = buildMaskComposePath(size.width, size.height, mask)
+        if (drawCurtain) {
+            val curtainPath = if (!mask.invert) {
+                val full = Path().apply { addRect(Rect(0f, 0f, size.width, size.height)) }
+                Path.combine(PathOperation.Difference, full, shapePath)
+            } else {
+                shapePath
+            }
+            drawPath(path = curtainPath, color = Color(0xFF07070B))
+        }
+        if (showGuide) {
+            drawPath(
+                path = shapePath,
+                color = EdiColors.AccentCyan.copy(alpha = 0.85f),
+                style = Stroke(width = 2.2f)
+            )
+        }
+    }
+}
+
 /**
  * Instant translucent lighting preview drawn over live ExoPlayer video BEFORE running the 3D AI depth pass,
  * so the user immediately sees lights, colors, and ambient mood react as they drag bulbs.
@@ -471,6 +806,7 @@ fun PreviewViewport(
             .clickable(onClick = onClearSelection),
         contentAlignment = Alignment.Center
     ) {
+        val hasBlendedOverlay = activeOverlays.any { (_, it) -> it.blendMode != BlendModeType.NORMAL }
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxHeight()
@@ -478,14 +814,24 @@ fun PreviewViewport(
                 .clip(RoundedCornerShape(4.dp))
                 .background(Color(0xFF0E0E12))
                 .border(0.5.dp, EdiColors.BorderSubtle, RoundedCornerShape(4.dp))
+                .graphicsLayer {
+                    if (hasBlendedOverlay) {
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
+                }
         ) {
             val canvasWidthPx = with(LocalDensity.current) { maxWidth.toPx() }.coerceAtLeast(1f)
             val canvasHeightPx = with(LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
 
-            // 1. Main Track layer (bottom z-order) with optional live AI Auto-Reframe virtual gimbal
+            // 1. Main Track layer (bottom z-order) with optional live AI Auto-Reframe virtual gimbal & Phase 2 FX
             val activeMainRelight = activeMain?.relight?.takeIf { it.enabled }
             val activeMainEnhance = if (!compareOriginalEnhance) activeMain?.enhance?.takeIf { it.enabled } else null
             val activeMainReframe = activeMain?.reframe?.takeIf { it.isMeaningful() }
+            val activeMainFx = activeMain?.videoEffect ?: VideoEffectConfig()
+            val activeMainMask = activeMain?.mask ?: MaskConfig()
+            val activeMainChroma = activeMain?.chromaKey ?: ChromaKeyConfig()
+            val activeMainNeedsPixelFx = activeMainFx.isActive() || activeMainChroma.isActive()
+
             val reframeTransform = activeMainReframe?.let { rf ->
                 val pose = rf.evaluateAt(activeMainLocalMs)
                 com.edipro.videoeditor.ai.AutoReframeMath.computePreviewPanTranslation(
@@ -496,6 +842,10 @@ fun PreviewViewport(
                     zoom = pose.zoom
                 )
             }
+            val shakeTransform = if (activeMainFx.type == VideoEffectType.CAMERA_SHAKE && activeMain?.kind == MediaKind.VIDEO && state.isPlaying) {
+                VisualFxProcessor.evaluateCameraShake(activeMainFx, activeMainLocalMs)
+            } else null
+
             val activeMainColorFilter = buildComposeColorFilter(activeMainEnhance)
             val activeMainUpscalePath = if (activeMain != null && activeMainEnhance?.hasUpscaledMedia() == true) {
                 val upLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainEnhance.isVideoSequence) {
@@ -525,6 +875,12 @@ fun PreviewViewport(
                             scaleY = reframeTransform.first
                             translationX = reframeTransform.second
                             translationY = reframeTransform.third
+                        }
+                        if (shakeTransform != null) {
+                            scaleX *= shakeTransform.third
+                            scaleY *= shakeTransform.third
+                            translationX += shakeTransform.first * canvasWidthPx
+                            translationY += shakeTransform.second * canvasHeightPx
                         }
                         if (activeTrans != null) {
                             when (activeTrans.transition.type) {
@@ -634,22 +990,38 @@ fun PreviewViewport(
                         }
                     }
 
-                    // Cutout foreground (optionally relit in 3D & color graded!) — flicker-free!
+                    // Cutout foreground (optionally chroma-keyed, 3D relit, FX, & color graded!)
                     if (!cutoutPath.isNullOrBlank()) {
-                        if (activeMainRelight != null) {
-                            val depthLookupMs = if (activeMain.kind == MediaKind.VIDEO && activeMainRelight.isVideoSequence) {
+                        val depthPath = activeMainRelight?.let { rl ->
+                            val depthLookupMs = if (activeMain.kind == MediaKind.VIDEO && rl.isVideoSequence) {
                                 val srcOff = state.mapOutputToSourceOffsetMs(
                                     clipSpeed = activeMain.speedAutomation,
                                     rawSourceDurationMs = activeMain.rawTrimDurationMs,
                                     clipStartMs = activeMainPair.second,
                                     localOutputMs = activeMainLocalMs
                                 )
-                                (activeMain.trimStartMs + srcOff - activeMainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                                (activeMain.trimStartMs + srcOff - rl.sourceTrimStartMs).coerceAtLeast(0L)
                             } else 0L
+                            rl.resolveDepthFramePath(depthLookupMs)
+                        }
+                        if (activeMainNeedsPixelFx) {
+                            VisualFxPreviewImage(
+                                sourcePath = cutoutPath,
+                                chromaKey = activeMainChroma,
+                                relight = activeMainRelight,
+                                depthPath = depthPath,
+                                videoEffect = activeMainFx,
+                                localOutputTimeMs = activeMainLocalMs,
+                                contentDescription = activeMain.displayName,
+                                contentScale = ContentScale.Crop,
+                                colorFilter = activeMainColorFilter,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (activeMainRelight != null) {
                             RelitPreviewImage(
                                 sourcePath = cutoutPath,
                                 sourceUriString = null,
-                                depthPath = activeMainRelight.resolveDepthFramePath(depthLookupMs),
+                                depthPath = depthPath,
                                 relight = activeMainRelight,
                                 localOutputTimeMs = activeMainLocalMs,
                                 contentDescription = activeMain.displayName,
@@ -683,26 +1055,57 @@ fun PreviewViewport(
                             ?: activeMainRelight.resolveSourceFramePath(relightLookupMs)
                     } else null
                     val depthPath = activeMainRelight.resolveDepthFramePath(relightLookupMs)
-                    RelitPreviewImage(
-                        sourcePath = srcFramePath,
-                        sourceUriString = if (srcFramePath == null) activeMain.uriString else null,
-                        depthPath = depthPath,
-                        relight = activeMainRelight,
-                        localOutputTimeMs = activeMainLocalMs,
-                        contentDescription = activeMain.displayName,
-                        contentScale = ContentScale.Crop,
-                        colorFilter = activeMainColorFilter,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    if (activeMainNeedsPixelFx) {
+                        VisualFxPreviewImage(
+                            sourcePath = srcFramePath,
+                            sourceUriString = if (srcFramePath == null) activeMain.uriString else null,
+                            chromaKey = activeMainChroma,
+                            relight = activeMainRelight,
+                            depthPath = depthPath,
+                            videoEffect = activeMainFx,
+                            localOutputTimeMs = activeMainLocalMs,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        RelitPreviewImage(
+                            sourcePath = srcFramePath,
+                            sourceUriString = if (srcFramePath == null) activeMain.uriString else null,
+                            depthPath = depthPath,
+                            relight = activeMainRelight,
+                            localOutputTimeMs = activeMainLocalMs,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
                 !activeMainUpscalePath.isNullOrBlank() -> {
-                    SmoothFrameSequenceImage(
-                        framePath = activeMainUpscalePath,
-                        contentDescription = activeMain.displayName,
-                        contentScale = ContentScale.Crop,
-                        colorFilter = activeMainColorFilter,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    if (activeMainNeedsPixelFx) {
+                        VisualFxPreviewImage(
+                            sourcePath = activeMainUpscalePath,
+                            chromaKey = activeMainChroma,
+                            videoEffect = activeMainFx,
+                            localOutputTimeMs = activeMainLocalMs,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        SmoothFrameSequenceImage(
+                            framePath = activeMainUpscalePath,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                     if (activeMainRelight != null) {
                         InstantVideoRelightGlowOverlay(
                             relight = activeMainRelight,
@@ -714,7 +1117,20 @@ fun PreviewViewport(
                 activeMainRife != null -> {
                     val rifePath = activeMainRife.resolveFramePath(activeMainLocalMs)
                     if (!rifePath.isNullOrBlank()) {
-                        if (activeMainRelight != null) {
+                        if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        if (activeMainNeedsPixelFx) {
+                            VisualFxPreviewImage(
+                                sourcePath = rifePath,
+                                chromaKey = activeMainChroma,
+                                relight = activeMainRelight,
+                                videoEffect = activeMainFx,
+                                localOutputTimeMs = activeMainLocalMs,
+                                contentDescription = activeMain.displayName,
+                                contentScale = ContentScale.Crop,
+                                colorFilter = activeMainColorFilter,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (activeMainRelight != null) {
                             RelitPreviewImage(
                                 sourcePath = rifePath,
                                 sourceUriString = null,
@@ -738,42 +1154,96 @@ fun PreviewViewport(
                     }
                 }
                 activeMain.kind == MediaKind.VIDEO -> {
-                    mainUsedExoPlayer = true
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                player = exoPlayer
-                            }
-                        },
-                        update = { view ->
-                            if (view.player != exoPlayer) view.player = exoPlayer
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (activeMainRelight != null) {
-                        InstantVideoRelightGlowOverlay(
+                    if (activeMainNeedsPixelFx && !state.isPlaying) {
+                        val srcOff = state.mapOutputToSourceOffsetMs(
+                            clipSpeed = activeMain.speedAutomation,
+                            rawSourceDurationMs = activeMain.rawTrimDurationMs,
+                            clipStartMs = activeMainPair.second,
+                            localOutputMs = activeMainLocalMs
+                        )
+                        val safeMin = minOf(activeMain.trimStartMs, activeMain.trimEndMs).coerceAtLeast(0L)
+                        val safeMax = maxOf(activeMain.trimStartMs, activeMain.trimEndMs).coerceAtLeast(safeMin)
+                        val frameMs = (safeMin + srcOff).coerceIn(safeMin, safeMax)
+                        if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                        VisualFxPreviewImage(
+                            sourceUriString = activeMain.uriString,
+                            sourceVideoFrameMs = frameMs,
+                            chromaKey = activeMainChroma,
                             relight = activeMainRelight,
+                            videoEffect = activeMainFx,
                             localOutputTimeMs = activeMainLocalMs,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        mainUsedExoPlayer = true
+                        AndroidView(
+                            factory = { ctx ->
+                                (LayoutInflater.from(ctx).inflate(R.layout.view_edipro_player, null) as PlayerView).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    player = exoPlayer
+                                }
+                            },
+                            update = { view ->
+                                if (view.player != exoPlayer) view.player = exoPlayer
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (activeMainFx.isActive()) {
+                            LiveVideoFxOverlay(
+                                effect = activeMainFx,
+                                localTimeMs = activeMainLocalMs,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        if (activeMainRelight != null) {
+                            InstantVideoRelightGlowOverlay(
+                                relight = activeMainRelight,
+                                localOutputTimeMs = activeMainLocalMs,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+                activeMain.kind == MediaKind.IMAGE -> {
+                    if (activeMainChroma.isActive()) CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
+                    if (activeMainNeedsPixelFx) {
+                        VisualFxPreviewImage(
+                            sourceUriString = activeMain.uriString,
+                            chromaKey = activeMainChroma,
+                            videoEffect = activeMainFx,
+                            localOutputTimeMs = activeMainLocalMs,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        AsyncImage(
+                            model = activeMain.uriString,
+                            contentDescription = activeMain.displayName,
+                            contentScale = ContentScale.Crop,
+                            colorFilter = activeMainColorFilter,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
-                activeMain.kind == MediaKind.IMAGE -> {
-                    AsyncImage(
-                        model = activeMain.uriString,
-                        contentDescription = activeMain.displayName,
-                        contentScale = ContentScale.Crop,
-                        colorFilter = activeMainColorFilter,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
             }
+            }
+
+            // Live Mask Curtain & Outline Guide over Main Clip (aligned with final aspect ratio)
+            if (activeMainMask.isActive()) {
+                LiveMaskPreviewOverlay(
+                    mask = activeMainMask,
+                    showGuide = state.activeTool == ActiveToolTab.MASK,
+                    drawCurtain = true,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             // 1B. Transition Visual Effect Overlay (White/Black fade backdrop, Flash, Glitch RGB bands, Wipe curtains)
@@ -880,6 +1350,11 @@ fun PreviewViewport(
                 } else {
                     0L
                 }
+                val itemVideoFrameMs = if (item.type == OverlayType.VIDEO) {
+                    val safeMin = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
+                    val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
+                    (safeMin + itemSrcOff).coerceIn(safeMin, safeMax)
+                } else null
 
                 OverlayCanvasItem(
                     track = track,
@@ -889,6 +1364,7 @@ fun PreviewViewport(
                     itemCutoutLookupMs = itemCutoutLookupMs,
                     itemRelightLookupMs = itemRelightLookupMs,
                     itemEnhanceLookupMs = itemEnhanceLookupMs,
+                    itemVideoFrameMs = itemVideoFrameMs,
                     compareOriginalEnhance = compareOriginalEnhance,
                     isSelected = isSelected,
                     canvasWidthPx = canvasWidthPx,
@@ -1001,6 +1477,7 @@ private fun OverlayCanvasItem(
     itemCutoutLookupMs: Long,
     itemRelightLookupMs: Long,
     itemEnhanceLookupMs: Long,
+    itemVideoFrameMs: Long?,
     compareOriginalEnhance: Boolean,
     isSelected: Boolean,
     canvasWidthPx: Float,
@@ -1013,6 +1490,11 @@ private fun OverlayCanvasItem(
     val transY = (item.offsetY + anim.offsetYDelta) * (canvasHeightPx * 0.5f)
     val effScale = (item.scale * anim.scaleMul).coerceIn(0.02f, 6f)
     val effAlpha = (item.opacity * anim.alphaMul).coerceIn(0f, 1f)
+    val blendPaint = remember(item.blendMode) {
+        if (item.blendMode != BlendModeType.NORMAL) {
+            Paint().apply { blendMode = toComposeBlendMode(item.blendMode) }
+        } else null
+    }
 
     Box(
         modifier = Modifier
@@ -1024,6 +1506,15 @@ private fun OverlayCanvasItem(
                 scaleX = effScale,
                 scaleY = effScale,
                 rotationZ = item.rotationDeg + anim.rotationDeltaDeg
+            )
+            .then(
+                if (blendPaint != null) {
+                    Modifier.drawWithContent {
+                        drawContext.canvas.saveLayer(Rect(Offset.Zero, size), blendPaint)
+                        drawContent()
+                        drawContext.canvas.restore()
+                    }
+                } else Modifier
             )
             .alpha(effAlpha)
             .pointerInput(track.id, item.id) {
@@ -1049,6 +1540,7 @@ private fun OverlayCanvasItem(
         val activeEnhance = if (!compareOriginalEnhance) item.enhance?.takeIf { it.enabled } else null
         val itemColorFilter = buildComposeColorFilter(activeEnhance)
         val upscalePath = activeEnhance?.resolveUpscaledFramePath(itemEnhanceLookupMs)
+        val hasPhase2PixelFx = item.chromaKey.isActive() || item.videoEffect.isActive() || item.mask.isActive()
 
         when (item.type) {
             OverlayType.TEXT -> {
@@ -1060,7 +1552,24 @@ private fun OverlayCanvasItem(
             }
             OverlayType.IMAGE -> {
                 val chosenPath = cutoutPath ?: upscalePath
-                if (activeRelight != null) {
+                if (hasPhase2PixelFx) {
+                    VisualFxPreviewImage(
+                        sourcePath = chosenPath,
+                        sourceUriString = if (chosenPath.isNullOrBlank()) item.uriString else null,
+                        chromaKey = item.chromaKey,
+                        relight = activeRelight,
+                        depthPath = activeRelight?.resolveDepthFramePath(0L),
+                        videoEffect = item.videoEffect,
+                        mask = item.mask,
+                        localOutputTimeMs = itemLocalMs,
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.Fit,
+                        colorFilter = itemColorFilter,
+                        modifier = Modifier
+                            .size(148.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                    )
+                } else if (activeRelight != null) {
                     RelitPreviewImage(
                         sourcePath = chosenPath,
                         sourceUriString = if (chosenPath.isNullOrBlank()) item.uriString else null,
@@ -1091,7 +1600,26 @@ private fun OverlayCanvasItem(
                 val rifePath = item.rifeFrames?.resolveFramePath(itemLocalMs)
                 val relightSrcPath = activeRelight?.resolveSourceFramePath(itemRelightLookupMs)
                 val relightDepthPath = activeRelight?.resolveDepthFramePath(itemRelightLookupMs)
-                if (!cutoutPath.isNullOrBlank()) {
+                val directSeqPath = cutoutPath ?: upscalePath ?: rifePath ?: relightSrcPath
+                if (hasPhase2PixelFx) {
+                    VisualFxPreviewImage(
+                        sourcePath = directSeqPath,
+                        sourceUriString = if (directSeqPath.isNullOrBlank()) item.uriString else null,
+                        sourceVideoFrameMs = if (directSeqPath.isNullOrBlank()) itemVideoFrameMs else null,
+                        chromaKey = item.chromaKey,
+                        relight = activeRelight,
+                        depthPath = relightDepthPath,
+                        videoEffect = item.videoEffect,
+                        mask = item.mask,
+                        localOutputTimeMs = itemLocalMs,
+                        contentDescription = item.displayName,
+                        contentScale = if (!cutoutPath.isNullOrBlank()) ContentScale.Fit else ContentScale.Crop,
+                        colorFilter = itemColorFilter,
+                        modifier = Modifier
+                            .size(width = if (!cutoutPath.isNullOrBlank()) 148.dp else 128.dp, height = if (!cutoutPath.isNullOrBlank()) 180.dp else 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                } else if (!cutoutPath.isNullOrBlank()) {
                     if (activeRelight != null) {
                         RelitPreviewImage(
                             sourcePath = cutoutPath,

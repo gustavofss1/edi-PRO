@@ -28,10 +28,12 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Diamond
+import androidx.compose.material.icons.filled.Flare
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Layers
@@ -44,7 +46,9 @@ import androidx.compose.material.icons.filled.SlowMotionVideo
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Title
+import androidx.compose.material.icons.filled.Tonality
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Vignette
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -509,6 +513,10 @@ fun BottomEditorToolbar(
         Triple(ActiveToolTab.ANIMATION, "Animação", Icons.Default.Animation),
         Triple(ActiveToolTab.CAPTIONS, "Legendas", Icons.Default.ClosedCaption),
         Triple(ActiveToolTab.LAYER, "Camada", Icons.Default.Layers),
+        Triple(ActiveToolTab.EFFECTS, "Efeitos", Icons.Default.Flare),
+        Triple(ActiveToolTab.MASK, "Máscara", Icons.Default.Vignette),
+        Triple(ActiveToolTab.BLEND, "Mesclar", Icons.Default.Tonality),
+        Triple(ActiveToolTab.CHROMA_KEY, "Chroma Key", Icons.Default.Colorize),
         Triple(ActiveToolTab.BG_REMOVE, "Fundo IA", Icons.Default.AutoFixHigh),
         Triple(ActiveToolTab.RELIGHT, "Luz 3D IA", Icons.Default.LightMode),
         Triple(ActiveToolTab.ENHANCE, "Qualidade", Icons.Default.HighQuality),
@@ -542,6 +550,10 @@ fun BottomEditorToolbar(
                     isSelected -> EdiColors.AccentCyan
                     tab == ActiveToolTab.TRANSITION -> EdiColors.AccentCyan
                     tab == ActiveToolTab.ANIMATION -> EdiColors.AccentPurple
+                    tab == ActiveToolTab.EFFECTS -> EdiColors.AccentCyan
+                    tab == ActiveToolTab.MASK -> EdiColors.AccentPurple
+                    tab == ActiveToolTab.BLEND -> EdiColors.AccentAmber
+                    tab == ActiveToolTab.CHROMA_KEY -> EdiColors.AccentTeal
                     tab == ActiveToolTab.SMART_CUT -> EdiColors.AccentAmber
                     tab == ActiveToolTab.SPEED -> EdiColors.AccentTeal
                     tab == ActiveToolTab.FPS_BOOST -> EdiColors.AccentCyan

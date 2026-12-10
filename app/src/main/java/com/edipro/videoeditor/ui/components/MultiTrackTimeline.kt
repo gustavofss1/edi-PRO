@@ -809,6 +809,39 @@ private fun MainTrackClipBlock(
                 }
                 Spacer(Modifier.width(3.dp))
             }
+            if (clip.chromaKey.isActive()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentTeal)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("CK", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.videoEffect.isActive()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentCyan)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("FX", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
+            if (clip.mask.isActive()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EdiColors.AccentPurple)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                ) {
+                    Text("◐", color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(3.dp))
+            }
             Text(
                 text = clip.displayName,
                 color = Color.White,
@@ -986,8 +1019,15 @@ private fun LayerTrackRow(
                         modifier = Modifier.size(13.dp)
                     )
                     Spacer(Modifier.width(4.dp))
+                    val prefix = buildString {
+                        if (item.animation.isActive()) append("✦ ")
+                        if (item.videoEffect.isActive()) append("FX ")
+                        if (item.mask.isActive()) append("◐ ")
+                        if (item.chromaKey.isActive()) append("CK ")
+                        if (item.blendMode != com.edipro.videoeditor.model.BlendModeType.NORMAL) append("◈ ")
+                    }
                     Text(
-                        text = if (item.animation.isActive()) "✦ ${item.displayName}" else item.displayName,
+                        text = "$prefix${item.displayName}",
                         color = Color.White,
                         fontSize = 10.sp,
                         maxLines = 1,

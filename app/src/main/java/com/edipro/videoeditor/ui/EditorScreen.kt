@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -137,11 +138,11 @@ fun EditorScreen(viewModel: EditorViewModel) {
         }
     }
 
-    // 1. Main track picker (Video or Photo)
+    // 1. Main track picker (Gallery / Photo Library — supports 1 or multiple videos & photos)
     val mainMediaPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris ->
+        uris.forEach { uri ->
             takeReadPerm(uri)
             viewModel.addMainMedia(uri)
         }
@@ -157,9 +158,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
         }
     }
 
-    // 3. Layer Video picker
+    // 3. Layer Video picker (Gallery / Photo Library)
     val layerVideoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         val layerId = targetLayerIdForPicker
         if (uri != null && layerId != null) {
@@ -168,9 +169,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
         }
     }
 
-    // 4. Layer Photo picker
+    // 4. Layer Photo picker (Gallery / Photo Library)
     val layerPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         val layerId = targetLayerIdForPicker
         if (uri != null && layerId != null) {
@@ -179,9 +180,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
         }
     }
 
-    // 5. Custom Background Photo picker for AI Cutout
+    // 5. Custom Background Photo picker for AI Cutout (Gallery / Photo Library)
     val customBgImagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             takeReadPerm(uri)
@@ -220,7 +221,11 @@ fun EditorScreen(viewModel: EditorViewModel) {
             compareOriginalEnhance = enhanceState.compareOriginal && state.activeTool == ActiveToolTab.ENHANCE,
             onSelectRelightLight = viewModel::selectRelightLight,
             onMoveRelightHandle = viewModel::moveRelightHandle,
-            onAddMainMediaClick = { mainMediaPicker.launch(arrayOf("video/*", "image/*")) },
+            onAddMainMediaClick = {
+                mainMediaPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                )
+            },
             onSelectOverlay = { trackId, itemId ->
                 viewModel.selectTarget(SelectionTarget.OverlayItemTarget(trackId, itemId))
             },
@@ -256,7 +261,11 @@ fun EditorScreen(viewModel: EditorViewModel) {
                 onSeekTo = viewModel::seekTo,
                 onZoomChange = viewModel::setZoom,
                 onSelectTarget = viewModel::selectTarget,
-                onAddMainMediaClick = { mainMediaPicker.launch(arrayOf("video/*", "image/*")) },
+                onAddMainMediaClick = {
+                    mainMediaPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                    )
+                },
                 onAddAudioClick = { audioPicker.launch(arrayOf("audio/*")) },
                 onAddToLayerClick = { trackId -> viewModel.openAddMenuForLayer(trackId) },
                 onToggleLayerVisibility = viewModel::toggleLayerVisibility,
@@ -387,7 +396,11 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onCancelRemoval = viewModel::cancelBgRemoval,
                         onSelectBgMode = viewModel::updateSelectedCutoutBgMode,
                         onSelectBgColor = viewModel::updateSelectedCutoutBgColor,
-                        onPickCustomBgImage = { customBgImagePicker.launch(arrayOf("image/*")) },
+                        onPickCustomBgImage = {
+                            customBgImagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
                         onMoveMainCutoutToLayer = viewModel::moveSelectedCutoutMainClipToLayer,
                         onRemoveCutout = viewModel::removeBgCutoutFromSelected,
                         onClose = viewModel::closeActiveTool
@@ -566,12 +579,16 @@ fun EditorScreen(viewModel: EditorViewModel) {
             onAddVideo = {
                 targetLayerIdForPicker = pendingLayerId
                 viewModel.dismissAddMenuForLayer()
-                layerVideoPicker.launch(arrayOf("video/*"))
+                layerVideoPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
             },
             onAddPhoto = {
                 targetLayerIdForPicker = pendingLayerId
                 viewModel.dismissAddMenuForLayer()
-                layerPhotoPicker.launch(arrayOf("image/*"))
+                layerPhotoPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
             },
             onAddText = {
                 viewModel.addTextOverlay(trackId = pendingLayerId)

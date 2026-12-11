@@ -108,16 +108,16 @@ fun VideoEffectsInspector(controller: DesktopEditorController) {
                 if (!target.isOverlay && state.mainClips.size > 1) {
                     Button(
                         onClick = { controller.applyVideoEffectToAllMainClips(fx) },
-                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                         modifier = Modifier.weight(1f).height(34.dp),
                         contentPadding = PaddingValues(horizontal = 6.dp)
                     ) {
-                        Text("Aplicar em Todos", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("Aplicar em Todos", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
                 OutlinedButton(
                     onClick = { controller.setSelectedVideoEffect(VideoEffectConfig()) },
-                    border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                    border = BorderStroke(1.dp, ZorinColors.Border),
                     modifier = Modifier.weight(1f).height(34.dp),
                     contentPadding = PaddingValues(horizontal = 6.dp)
                 ) {
@@ -286,7 +286,7 @@ fun MaskInspector(controller: DesktopEditorController) {
 
             OutlinedButton(
                 onClick = { controller.setSelectedMask(MaskConfig()) },
-                border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 modifier = Modifier.fillMaxWidth().height(34.dp)
             ) {
                 Text("Limpar Máscara", color = ZorinColors.AccentRed, fontSize = 11.sp)
@@ -510,7 +510,7 @@ fun ChromaKeyInspector(controller: DesktopEditorController) {
 
             OutlinedButton(
                 onClick = { controller.setSelectedChromaKey(ChromaKeyConfig()) },
-                border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 modifier = Modifier.fillMaxWidth().height(34.dp)
             ) {
                 Text("Desativar Chroma Key", color = ZorinColors.AccentRed, fontSize = 11.sp)

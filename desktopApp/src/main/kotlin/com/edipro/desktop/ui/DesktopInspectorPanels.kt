@@ -1,5 +1,6 @@
 package com.edipro.desktop.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,32 +38,55 @@ fun DesktopInspectorPane(
     val activeTool by controller.activeTool.collectAsState()
     val scroll = rememberScrollState()
 
+    val category = StudioToolCategory.of(activeTool)
     Column(
         modifier = modifier
             .fillMaxHeight()
+            .clip(RoundedCornerShape(18.dp))
             .background(ZorinColors.BgPanel)
-            .border(1.dp, ZorinColors.Border)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(42.dp)
-                .background(ZorinColors.BgCard)
-                .border(0.5.dp, ZorinColors.Border)
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(activeTool.label, color = ZorinColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Text("Inspetor", color = ZorinColors.TextMuted, fontSize = 11.sp)
+            Text(activeTool.subTabLabel(), color = ZorinColors.TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+            if (category.tools.size > 1) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ZorinColors.BgCard)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    category.tools.forEach { tab ->
+                        val selected = tab == activeTool
+                        Box(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) ZorinColors.BgElevated else androidx.compose.ui.graphics.Color.Transparent)
+                                .clickable { controller.selectTool(tab) }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CapsLabel(tab.subTabLabel(), color = if (selected) ZorinColors.TextPrimary else ZorinColors.TextSecondary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
         }
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(scroll)
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             when (activeTool) {
                 DesktopToolTab.MEDIA -> MediaInspector(controller)
@@ -99,17 +123,17 @@ private fun MediaInspector(controller: DesktopEditorController) {
     StudioSectionCard("Importar Mídias") {
         Button(
             onClick = { controller.openImportMediaDialog(asLayer = false) },
-            colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+            colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth().height(38.dp)
         ) {
-            Icon(Icons.Default.VideoLibrary, null, tint = Color.Black, modifier = Modifier.size(16.dp))
+            Icon(Icons.Default.VideoLibrary, null, tint = ZorinColors.OnSignal, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Importar Vídeo ou Foto", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text("Importar Vídeo ou Foto", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
         OutlinedButton(
             onClick = { controller.openImportMediaDialog(asLayer = true) },
-            border = BorderStroke(1.dp, ZorinColors.AccentPurple),
+            border = BorderStroke(1.dp, ZorinColors.Border),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth().height(36.dp)
         ) {
@@ -119,7 +143,7 @@ private fun MediaInspector(controller: DesktopEditorController) {
         }
         OutlinedButton(
             onClick = { controller.openImportAudioDialog() },
-            border = BorderStroke(1.dp, ZorinColors.AccentEmerald),
+            border = BorderStroke(1.dp, ZorinColors.Border),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth().height(36.dp)
         ) {
@@ -129,7 +153,7 @@ private fun MediaInspector(controller: DesktopEditorController) {
         }
         OutlinedButton(
             onClick = { controller.addTextOverlay() },
-            border = BorderStroke(1.dp, ZorinColors.AccentAmber),
+            border = BorderStroke(1.dp, ZorinColors.Border),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth().height(36.dp)
         ) {
@@ -176,21 +200,21 @@ private fun EditInspector(controller: DesktopEditorController) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = { controller.splitAtPlayhead() },
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.weight(1f).height(36.dp),
                 contentPadding = PaddingValues(0.dp)
             ) {
-                Text("Dividir (S)", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("Dividir (S)", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
             Button(
                 onClick = { controller.freezeFrameAtPlayhead() },
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentTeal),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.weight(1f).height(36.dp),
                 contentPadding = PaddingValues(0.dp)
             ) {
-                Text("Congelar", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("Congelar", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
@@ -199,7 +223,7 @@ private fun EditInspector(controller: DesktopEditorController) {
             }
             OutlinedButton(
                 onClick = { controller.deleteSelected() },
-                border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 modifier = Modifier.weight(1f).height(34.dp)
             ) {
                 Text("Excluir", color = ZorinColors.AccentRed, fontSize = 11.sp)
@@ -269,11 +293,11 @@ private fun TextInspector(controller: DesktopEditorController) {
     StudioSectionCard("Texto & 90 Fontes Google") {
         Button(
             onClick = { controller.addTextOverlay("Novo Título") },
-            colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentAmber),
+            colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth().height(36.dp)
         ) {
-            Text("+ Adicionar Novo Texto no Playhead", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text("+ Adicionar Novo Texto no Playhead", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
     }
 
@@ -346,7 +370,7 @@ private fun TextInspector(controller: DesktopEditorController) {
             )
             OutlinedButton(
                 onClick = { controller.deleteOverlayItem(selTrack.id, selItem.id) },
-                border = BorderStroke(1.dp, ZorinColors.AccentRed),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = ZorinColors.AccentRed),
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.fillMaxWidth().height(34.dp)
@@ -463,11 +487,11 @@ private fun VolumeInspector(controller: DesktopEditorController) {
             }
             Button(
                 onClick = { controller.toggleUniversalKeyframe() },
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.weight(1f).height(34.dp),
                 contentPadding = PaddingValues(0.dp)
             ) {
-                Text(if (vol.hasKeyframeAt(timeMs)) "Remover ◆" else "Chave ◆ (${vol.keyframes.size})", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(if (vol.hasKeyframeAt(timeMs)) "Remover ◆" else "Chave ◆ (${vol.keyframes.size})", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -515,10 +539,10 @@ private fun SpeedInspector(controller: DesktopEditorController) {
         }
         Button(
             onClick = { controller.toggleUniversalKeyframe() },
-            colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+            colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
             modifier = Modifier.fillMaxWidth().height(34.dp)
         ) {
-            Text(if (spd.hasKeyframeAt(srcMs)) "Remover Chave de Velocidade ◆" else "Adicionar Chave (Speed Ramp ◆ • ${spd.keyframes.size})", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(if (spd.hasKeyframeAt(srcMs)) "Remover Chave de Velocidade ◆" else "Adicionar Chave (Speed Ramp ◆ • ${spd.keyframes.size})", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         }
     }
 
@@ -543,10 +567,10 @@ private fun SpeedInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runRifeInterpolation(isFpsBoostMode = false) },
                 enabled = rifeUi.currentModelStatus() is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentTeal),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text("Gerar Quadros Suaves (Câmera Lenta IA)", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("Gerar Quadros Suaves (Câmera Lenta IA)", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -577,10 +601,10 @@ private fun FpsBoostInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runRifeInterpolation(isFpsBoostMode = true) },
                 enabled = rifeUi.currentModelStatus() is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text("Elevar Vídeo para ${rifeUi.fpsBoostTargetFps} FPS", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Elevar Vídeo para ${rifeUi.fpsBoostTargetFps} FPS", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
             OutlinedButton(onClick = { controller.removeRife() }, modifier = Modifier.fillMaxWidth().height(32.dp)) {
                 Text("Remover Interpolação RIFE", fontSize = 11.sp)
@@ -631,10 +655,10 @@ private fun VoiceAiInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runVoiceEnhance() },
                 enabled = ui.modelStatus is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text("Aprimorar Voz do Clipe", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Aprimorar Voz do Clipe", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -661,10 +685,10 @@ private fun StemsInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runStemSeparation() },
                 enabled = ui.currentModelStatus() is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentEmerald),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text("Separar em 4 Faixas", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Separar em 4 Faixas", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -718,7 +742,7 @@ private fun CutoutInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runBgRemoval() },
                 enabled = ui.currentModelStatus() is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentPink),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
                 Text("Recortar Fundo Agora", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -790,10 +814,10 @@ private fun RelightInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runRelightDepthAnalysis() },
                 enabled = ui.currentModelStatus() is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentAmber),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text(if (relight?.hasAiDepthMap == true) "Recalcular Profundidade 3D" else "Mapear Profundidade 3D (IA)", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(if (relight?.hasAiDepthMap == true) "Recalcular Profundidade 3D" else "Mapear Profundidade 3D (IA)", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -881,10 +905,10 @@ private fun CaptionsInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runAutoCaptions() },
                 enabled = ui.currentModelStatus() is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text("Transcrever & Criar Legendas IA", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Transcrever & Criar Legendas IA", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
             OutlinedButton(onClick = { controller.clearAutoCaptions() }, modifier = Modifier.fillMaxWidth().height(32.dp)) {
                 Text("Limpar Faixa de Legendas", color = ZorinColors.AccentRed, fontSize = 11.sp)
@@ -932,19 +956,19 @@ private fun SmartCutInspector(controller: DesktopEditorController) {
                 Button(
                     onClick = { controller.runSilenceDetection() },
                     enabled = ui.vadModelStatus is AiModelStatus.Ready,
-                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentEmerald),
+                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                     modifier = Modifier.fillMaxWidth().height(36.dp)
                 ) {
-                    Text("Analisar Silêncios com Silero VAD", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("Analisar Silêncios com Silero VAD", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 ui.lastSilenceResult?.let { res ->
                     Text("Encontradas ${res.silenceCount} pausas (${String.format(Locale.US, "%.1f", res.removedDurationMs / 1000f)}s economizados).", color = ZorinColors.AccentEmerald, fontSize = 11.sp)
                     Button(
                         onClick = { controller.applySilenceJumpCuts() },
-                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                         modifier = Modifier.fillMaxWidth().height(36.dp)
                     ) {
-                        Text("Aplicar Cortes Automáticos (${res.keepIntervals.size} trechos)", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("Aplicar Cortes Automáticos (${res.keepIntervals.size} trechos)", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -962,19 +986,19 @@ private fun SmartCutInspector(controller: DesktopEditorController) {
                 ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
                 Button(
                     onClick = { controller.runBeatDetection() },
-                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentAmber),
+                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                     modifier = Modifier.fillMaxWidth().height(36.dp)
                 ) {
-                    Text("Detectar Batidas & BPM", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("Detectar Batidas & BPM", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 if (state.beatMarkersMs.isNotEmpty()) {
                     Text("${state.beatMarkersMs.size} marcadores dourados ativos na timeline.", color = ZorinColors.AccentAmber, fontSize = 11.sp)
                     Button(
                         onClick = { controller.cutMainTrackOnBeats() },
-                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                         modifier = Modifier.fillMaxWidth().height(36.dp)
                     ) {
-                        Text("Cortar Vídeo nas Batidas", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Cortar Vídeo nas Batidas", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(onClick = { controller.clearBeatMarkers() }, modifier = Modifier.fillMaxWidth().height(32.dp)) {
                         Text("Limpar Marcadores", fontSize = 11.sp)
@@ -1046,10 +1070,10 @@ private fun EnhanceInspector(controller: DesktopEditorController) {
                 Button(
                     onClick = { controller.runSuperResolution() },
                     enabled = ui.currentModelStatus() is AiModelStatus.Ready,
-                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentEmerald),
+                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                     modifier = Modifier.fillMaxWidth().height(36.dp)
                 ) {
-                    Text("Melhorar Resolução com IA", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("Melhorar Resolução com IA", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 if (enhance.hasUpscaledMedia()) {
                     OutlinedButton(onClick = { controller.removeUpscale() }, modifier = Modifier.fillMaxWidth().height(32.dp)) {
@@ -1092,10 +1116,10 @@ private fun ReframeInspector(controller: DesktopEditorController) {
             Button(
                 onClick = { controller.runAutoReframe() },
                 enabled = ui.modelStatus is AiModelStatus.Ready,
-                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                 modifier = Modifier.fillMaxWidth().height(36.dp)
             ) {
-                Text("Rastrear Rosto & Enquadrar IA", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Rastrear Rosto & Enquadrar IA", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
 
@@ -1221,15 +1245,15 @@ private fun TransitionInspector(controller: DesktopEditorController) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(
                     onClick = { controller.applyTransitionToAllCuts(activeTrans) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
+                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                     modifier = Modifier.weight(1f).height(34.dp),
                     contentPadding = PaddingValues(horizontal = 6.dp)
                 ) {
-                    Text("Aplicar em Todos", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("Aplicar em Todos", color = ZorinColors.OnSignal, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(
                     onClick = { controller.setMainClipTransition(fromClip.id, null) },
-                    border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                    border = BorderStroke(1.dp, ZorinColors.Border),
                     modifier = Modifier.weight(1f).height(34.dp),
                     contentPadding = PaddingValues(horizontal = 6.dp)
                 ) {
@@ -1382,7 +1406,7 @@ private fun AnimationInspector(controller: DesktopEditorController) {
         if (anim.isActive()) {
             OutlinedButton(
                 onClick = { controller.setSelectedOverlayAnimation(OverlayAnimationConfig()) },
-                border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 modifier = Modifier.fillMaxWidth().height(34.dp)
             ) {
                 Text("Limpar Animações", color = ZorinColors.AccentRed, fontSize = 11.sp)

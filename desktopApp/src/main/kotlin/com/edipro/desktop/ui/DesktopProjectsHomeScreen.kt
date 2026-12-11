@@ -80,7 +80,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.MovieFilter, null, tint = Color.Black, modifier = Modifier.size(28.dp))
+                    Icon(Icons.Default.MovieFilter, null, tint = ZorinColors.OnSignal, modifier = Modifier.size(28.dp))
                 }
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -173,10 +173,10 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                 if (updateState.installSucceeded) {
                     Button(
                         onClick = { controller.relaunchAfterUpdate() },
-                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentEmerald),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("Reiniciar EdiPRO", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("Reiniciar EdiPRO", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 } else if (!updateState.isDownloading && !updateState.isInstalling) {
                     Button(
@@ -184,7 +184,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                         colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("Atualizar Agora", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("Atualizar Agora", color = ZorinColors.OnSignal, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                     }
                     IconButton(onClick = { controller.dismissUpdateBanner() }, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Default.Close, "Dispensar", tint = ZorinColors.TextMuted, modifier = Modifier.size(16.dp))
@@ -209,9 +209,9 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.height(46.dp)
             ) {
-                Icon(Icons.Default.AddCircleOutline, null, tint = Color.Black, modifier = Modifier.size(20.dp))
+                Icon(Icons.Default.AddCircleOutline, null, tint = ZorinColors.OnSignal, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Novo Projeto", color = Color.Black, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("Novo Projeto", color = ZorinColors.OnSignal, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
 
             OutlinedButton(
@@ -227,7 +227,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
 
             OutlinedButton(
                 onClick = { controller.importPortableProjectDialog() },
-                border = BorderStroke(1.dp, ZorinColors.AccentPurple.copy(alpha = 0.65f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.height(46.dp)
             ) {
@@ -238,7 +238,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
 
             OutlinedButton(
                 onClick = { showBulkAiDialog = true },
-                border = BorderStroke(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.75f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.height(46.dp)
             ) {
@@ -363,7 +363,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan)
                 ) {
-                    Text("Criar e Abrir", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Criar e Abrir", color = ZorinColors.OnSignal, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -394,7 +394,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan)
                 ) {
-                    Text("Salvar", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Salvar", color = ZorinColors.OnSignal, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -511,7 +511,7 @@ fun DesktopProjectsHomeScreen(controller: DesktopEditorController) {
                 if (bulkAiState.isDownloading) {
                     OutlinedButton(
                         onClick = { controller.cancelBulkAiDownload() },
-                        border = BorderStroke(1.dp, ZorinColors.AccentRed),
+                        border = BorderStroke(1.dp, ZorinColors.Border),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = ZorinColors.AccentRed)
                     ) {
                         Text("Cancelar Download", fontWeight = FontWeight.Bold)
@@ -535,7 +535,7 @@ private fun HardwareBadge(label: String, color: Color) {
             .border(1.dp, color.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
             .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
-        Text(label, color = color, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
+        Text(label, color = color, fontSize = 11.sp, fontFamily = TimecodeFamily, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -608,7 +608,7 @@ private fun ProjectGridCard(
                         .background(Color.Black.copy(alpha = 0.72f))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Text(formatShortDuration(summary.durationMs), color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    Text(formatShortDuration(summary.durationMs), color = Color.White, fontSize = 10.sp, fontFamily = TimecodeFamily)
                 }
             }
 

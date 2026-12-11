@@ -162,12 +162,12 @@ fun DesktopPreviewViewport(
                     )
                     .aspectRatio(ar, matchHeightConstraintsFirst = ar < 1f)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(14.dp))
                     .background(Color.Black)
                     .border(
-                        width = if (isDropHovered) 2.5.dp else 1.dp,
-                        color = if (isDropHovered) ZorinColors.AccentCyan else ZorinColors.Border,
-                        shape = RoundedCornerShape(8.dp)
+                        width = if (isDropHovered) 2.5.dp else 0.dp,
+                        color = if (isDropHovered) ZorinColors.Signal else Color.Transparent,
+                        shape = RoundedCornerShape(14.dp)
                     )
                     .onSizeChanged { viewportSize = it }
                     .pointerInput(state.selection, viewportSize, previewZoom, activeTool) {
@@ -328,7 +328,7 @@ fun DesktopPreviewViewport(
                 ) {
                     Text(
                         "Solte aqui para adicionar ao projeto",
-                        color = Color.Black,
+                        color = ZorinColors.OnSignal,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -338,12 +338,11 @@ fun DesktopPreviewViewport(
             // Floating Preview Zoom Control Pill (top-right of stage)
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .align(Alignment.TopStart)
                     .padding(4.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(ZorinColors.BgPanel.copy(alpha = 0.88f))
-                    .border(1.dp, ZorinColors.Border, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ZorinColors.BgPanel.copy(alpha = 0.92f))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
@@ -360,7 +359,7 @@ fun DesktopPreviewViewport(
                         text = "${(previewZoom * 100f).roundToInt()}%",
                         color = if (previewZoom == 1.0f) ZorinColors.TextPrimary else ZorinColors.AccentCyan,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = TimecodeFamily,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(5.dp))
@@ -406,92 +405,72 @@ fun DesktopPreviewViewport(
             }
         }
 
-        // Transport Controls Bar
+        // Transport: timecode · play controls · fit (format lives in the header now)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(46.dp)
-                .background(ZorinColors.BgPanel)
-                .border(1.dp, ZorinColors.Border)
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .height(60.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left: Timecode
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Text(
-                    text = formatTimecode(state.playheadMs),
-                    color = ZorinColors.AccentCyan,
+                    text = androidx.compose.ui.text.buildAnnotatedString {
+                        append(formatTimecode(state.playheadMs))
+                        pushStyle(androidx.compose.ui.text.SpanStyle(color = ZorinColors.TextMuted))
+                        append(" / ${formatTimecode(totalDurationMs)}")
+                        pop()
+                    },
+                    color = ZorinColors.TextPrimary,
                     fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "/ ${formatTimecode(totalDurationMs)}",
-                    color = ZorinColors.TextMuted,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = TimecodeFamily,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
+            Spacer(Modifier.weight(1f))
 
-            // Center: Transport buttons
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                IconButton(onClick = { controller.seekTo(0L) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.SkipPrevious, "Início", tint = ZorinColors.TextSecondary, modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = { controller.stepFrame(-1) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.ChevronLeft, "Quadro anterior (←)", tint = ZorinColors.TextSecondary, modifier = Modifier.size(20.dp))
-                }
-                IconButton(
-                    onClick = { controller.togglePlayback() },
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TransportIcon(Icons.Default.SkipPrevious, "Ir para o início") { controller.seekTo(0L) }
+                TransportIcon(Icons.Default.ChevronLeft, "Quadro anterior (←)") { controller.stepFrame(-1) }
+                Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .padding(horizontal = 6.dp)
+                        .size(46.dp)
                         .clip(CircleShape)
-                        .background(ZorinColors.AccentCyan)
+                        .background(ZorinColors.TextPrimary)
+                        .clickable { controller.togglePlayback() },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        "Reproduzir/Pausar (Espaço)",
-                        tint = Color.Black,
-                        modifier = Modifier.size(22.dp)
+                        if (state.isPlaying) "Pausar (Espaço)" else "Reproduzir (Espaço)",
+                        tint = ZorinColors.BgDeep,
+                        modifier = Modifier.size(26.dp)
                     )
                 }
-                IconButton(onClick = { controller.stepFrame(1) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.ChevronRight, "Próximo quadro (→)", tint = ZorinColors.TextSecondary, modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = { controller.seekTo(totalDurationMs) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.SkipNext, "Fim", tint = ZorinColors.TextSecondary, modifier = Modifier.size(20.dp))
-                }
+                TransportIcon(Icons.Default.ChevronRight, "Próximo quadro (→)") { controller.stepFrame(1) }
+                TransportIcon(Icons.Default.SkipNext, "Ir para o fim") { controller.seekTo(totalDurationMs) }
             }
 
-            // Right: Aspect Ratio & Resolution quick chips
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                AspectRatioPreset.entries.forEach { preset ->
-                    StudioChip(
-                        label = preset.label,
-                        selected = state.aspectRatio == preset,
-                        onClick = { controller.setAspectRatio(preset) }
-                    )
-                }
-                Spacer(Modifier.width(4.dp))
-                var resMenu by remember { mutableStateOf(false) }
-                Box {
-                    StudioChip(
-                        label = state.exportResolution.label,
-                        selected = true,
-                        accent = ZorinColors.AccentTeal,
-                        onClick = { resMenu = true }
-                    )
-                    DropdownMenu(expanded = resMenu, onDismissRequest = { resMenu = false }) {
-                        ExportResolution.entries.forEach { r ->
-                            DropdownMenuItem(
-                                text = { Text("${r.label} (${r.shortEdgePx}p)") },
-                                onClick = { resMenu = false; controller.setExportResolution(r) }
-                            )
-                        }
-                    }
-                }
-            }
+            Spacer(Modifier.weight(1f))
         }
     }
 }
+
+@Composable
+private fun TransportIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, description: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, description, tint = ZorinColors.TextSecondary, modifier = Modifier.size(22.dp))
+    }
+}
+

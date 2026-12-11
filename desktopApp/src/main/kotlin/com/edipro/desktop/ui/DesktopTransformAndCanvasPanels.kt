@@ -92,7 +92,7 @@ fun TransformInspector(controller: DesktopEditorController) {
             ) {
                 Text(
                     text = if (nearKf != null) "◆ Remover Chave" else "◆ +Chave (${t.keyframes.size})",
-                    color = Color.Black,
+                    color = ZorinColors.OnSignal,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -123,7 +123,7 @@ fun TransformInspector(controller: DesktopEditorController) {
             }
             OutlinedButton(
                 onClick = { controller.clearSelectedTransformKeyframes() },
-                border = BorderStroke(1.dp, ZorinColors.AccentRed.copy(alpha = 0.5f)),
+                border = BorderStroke(1.dp, ZorinColors.Border),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                 modifier = Modifier.fillMaxWidth().height(30.dp)
             ) {

@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -77,7 +78,6 @@ fun DesktopTimeline(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(ZorinColors.BgPanel)
             .onPointerEvent(PointerEventType.Scroll) { evt ->
                 if (evt.keyboardModifiers.isCtrlPressed) {
                     val dy = evt.changes.firstOrNull()?.scrollDelta?.y ?: 0f
@@ -89,39 +89,38 @@ fun DesktopTimeline(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(38.dp)
-                .background(ZorinColors.BgCard)
-                .border(1.dp, ZorinColors.Border)
-                .padding(horizontal = 10.dp),
+                .height(52.dp)
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            TimelineActionButton(Icons.Default.ContentCut, "Dividir (S)", ZorinColors.AccentCyan) { controller.splitAtPlayhead() }
-            TimelineActionButton(Icons.Default.AcUnit, "Congelar", ZorinColors.AccentTeal) { controller.freezeFrameAtPlayhead() }
+            TimelineActionButton(Icons.Default.ContentCut, "Dividir", ZorinColors.TextSecondary, shortcut = "S") { controller.splitAtPlayhead() }
+            TimelineActionButton(Icons.Default.AcUnit, "Congelar", ZorinColors.TextSecondary) { controller.freezeFrameAtPlayhead() }
             TimelineActionButton(Icons.Default.ContentCopy, "Duplicar", ZorinColors.TextSecondary) { controller.duplicateSelected() }
-            TimelineActionButton(Icons.Default.DeleteOutline, "Excluir", ZorinColors.AccentRed) { controller.deleteSelected() }
+            TimelineActionButton(Icons.Default.DeleteOutline, "Excluir", ZorinColors.TextSecondary, shortcut = "Del") { controller.deleteSelected() }
 
-            VerticalDivider(modifier = Modifier.height(20.dp), color = ZorinColors.Border)
+            Spacer(Modifier.width(6.dp))
 
             // Universal Keyframe button (◆)
             TimelineActionButton(
                 icon = Icons.Default.Diamond,
-                label = if (kfStatus.hasKeyframeHere) "Remover ◆ (${kfStatus.count})" else "Chave ◆ (${kfStatus.count})",
+                label = if (kfStatus.hasKeyframeHere) "Remover chave · ${kfStatus.count}" else "Chave · ${kfStatus.count}",
                 tint = if (kfStatus.supported) {
-                    if (kfStatus.hasKeyframeHere) ZorinColors.AccentAmber else ZorinColors.AccentCyan
-                } else ZorinColors.TextMuted
+                    if (kfStatus.hasKeyframeHere) ZorinColors.Signal else ZorinColors.TextPrimary
+                } else ZorinColors.TextMuted,
+                highlighted = kfStatus.supported && kfStatus.hasKeyframeHere
             ) { controller.toggleUniversalKeyframe() }
 
-            VerticalDivider(modifier = Modifier.height(20.dp), color = ZorinColors.Border)
+            Spacer(Modifier.width(6.dp))
 
-            TimelineActionButton(Icons.Default.AddToPhotos, "+ Camada", ZorinColors.AccentPurple) { controller.openImportMediaDialog(asLayer = true) }
-            TimelineActionButton(Icons.Default.MusicNote, "+ Áudio", ZorinColors.AccentEmerald) { controller.openImportAudioDialog() }
-            TimelineActionButton(Icons.Default.Title, "+ Texto", ZorinColors.AccentAmber) { controller.addTextOverlay() }
-            TimelineActionButton(Icons.Default.Layers, "+ Trilha", ZorinColors.TextSecondary) { controller.addOverlayTrack() }
+            TimelineActionButton(Icons.Default.AddToPhotos, "Camada", ZorinColors.TrackOverlay) { controller.openImportMediaDialog(asLayer = true) }
+            TimelineActionButton(Icons.Default.MusicNote, "Áudio", ZorinColors.TrackAudio) { controller.openImportAudioDialog() }
+            TimelineActionButton(Icons.Default.Title, "Texto", ZorinColors.TrackText) { controller.addTextOverlay() }
+            TimelineActionButton(Icons.Default.Layers, "Trilha", ZorinColors.TextSecondary) { controller.addOverlayTrack() }
 
             Spacer(Modifier.weight(1f))
 
-            Text("Zoom:", color = ZorinColors.TextMuted, fontSize = 11.sp)
+            CapsLabel("Zoom", color = ZorinColors.TextMuted)
             IconButton(onClick = { controller.zoomTimeline(0.8f) }, modifier = Modifier.size(26.dp)) {
                 Icon(Icons.Default.ZoomOut, "Menos zoom", tint = ZorinColors.TextSecondary, modifier = Modifier.size(16.dp))
             }
@@ -137,29 +136,27 @@ fun DesktopTimeline(
                 modifier = Modifier
                     .width(headerWidth)
                     .fillMaxHeight()
-                    .background(ZorinColors.BgCard)
-                    .border(1.dp, ZorinColors.Border)
+                    .padding(start = 10.dp)
             ) {
                 // Ruler corner cell
                 Box(
-                    modifier = Modifier.fillMaxWidth().height(26.dp).border(0.5.dp, ZorinColors.Border),
-                    contentAlignment = Alignment.Center
+                    modifier = Modifier.fillMaxWidth().height(26.dp).padding(start = 4.dp),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Text(
-                        if (state.beatMarkersMs.isNotEmpty()) "♪ ${state.beatMarkersMs.size} batidas" else "Linha do Tempo",
+                    CapsLabel(
+                        if (state.beatMarkersMs.isNotEmpty()) "${state.beatMarkersMs.size} batidas" else "Linha do tempo",
                         color = if (state.beatMarkersMs.isNotEmpty()) ZorinColors.AccentAmber else ZorinColors.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 10.sp
                     )
                 }
 
                 Column(modifier = Modifier.fillMaxSize().verticalScroll(vScroll)) {
-                    TrackHeaderRow(title = "Principal", accent = ZorinColors.AccentCyan, height = 52.dp)
-                    TrackHeaderRow(title = "Áudio", accent = ZorinColors.AccentEmerald, height = 44.dp)
+                    TrackHeaderRow(title = "Principal", accent = ZorinColors.TrackVideo, height = 64.dp)
+                    TrackHeaderRow(title = "Áudio", accent = ZorinColors.TrackAudio, height = 48.dp)
                     state.overlayTracks.forEach { tr ->
                         TrackHeaderRow(
                             title = tr.name,
-                            accent = if (tr.id == DesktopEditorController.AUTO_CAPTIONS_TRACK_ID) ZorinColors.AccentAmber else ZorinColors.AccentPurple,
+                            accent = if (tr.id == DesktopEditorController.AUTO_CAPTIONS_TRACK_ID) ZorinColors.TrackText else ZorinColors.TrackOverlay,
                             height = 42.dp,
                             visible = tr.isVisible,
                             onToggleVisibility = { controller.toggleOverlayTrackVisibility(tr.id) }
@@ -182,7 +179,6 @@ fun DesktopTimeline(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(26.dp)
-                                .background(ZorinColors.BgDeep)
                                 .pointerInput(pxPerSec) {
                                     detectTapGestures { offset -> controller.seekTo(pxToMs(offset.x)) }
                                 }
@@ -200,8 +196,8 @@ fun DesktopTimeline(
                                     val x = s * pxPerSec
                                     val major = s % stepSec == 0
                                     drawLine(
-                                        color = if (major) ZorinColors.TextMuted else ZorinColors.Border,
-                                        start = Offset(x, if (major) 10f else 17f),
+                                        color = if (major) ZorinColors.TextMuted.copy(alpha = 0.7f) else ZorinColors.Border,
+                                        start = Offset(x, if (major) 14f else 19f),
                                         end = Offset(x, size.height),
                                         strokeWidth = if (major) 1.5f else 1f
                                     )
@@ -219,8 +215,8 @@ fun DesktopTimeline(
                                 Text(
                                     text = formatShortDuration(s * 1000L),
                                     color = ZorinColors.TextMuted,
-                                    fontSize = 9.sp,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    fontFamily = TimecodeFamily,
                                     modifier = Modifier.offset(x = msToDp(s * 1000L) + 3.dp, y = 2.dp)
                                 )
                             }
@@ -233,14 +229,11 @@ fun DesktopTimeline(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(52.dp)
-                                    .background(
-                                        if (mainDropHover) ZorinColors.AccentCyan.copy(alpha = 0.16f)
-                                        else ZorinColors.BgDeep.copy(alpha = 0.55f)
-                                    )
+                                    .height(64.dp)
+                                    .background(if (mainDropHover) ZorinColors.Signal.copy(alpha = 0.14f) else Color.Transparent)
                                     .border(
-                                        width = if (mainDropHover) 1.5.dp else 0.5.dp,
-                                        color = if (mainDropHover) ZorinColors.AccentCyan else ZorinColors.Border
+                                        width = if (mainDropHover) 1.5.dp else 0.dp,
+                                        color = if (mainDropHover) ZorinColors.Signal else Color.Transparent
                                     )
                                     .onGloballyPositioned { coords ->
                                         val rect = coords.boundsInRoot()
@@ -271,19 +264,28 @@ fun DesktopTimeline(
                                         modifier = Modifier
                                             .offset(x = msToDp(startMs), y = 4.dp)
                                             .width(clipW)
-                                            .height(44.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isSel) ZorinColors.AccentCyan.copy(alpha = 0.25f) else Color(0xFF1A2D46))
+                                            .height(56.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(ZorinColors.TrackVideoFill)
+                                            .drawBehind {
+                                                // Film-frame stripes: one thumbnail cell every 54dp.
+                                                val cell = 54.dp.toPx()
+                                                var fx = cell
+                                                while (fx < size.width) {
+                                                    drawLine(ZorinColors.BgDeep.copy(alpha = 0.55f), Offset(fx, 0f), Offset(fx, size.height), strokeWidth = 2.dp.toPx())
+                                                    fx += cell
+                                                }
+                                            }
                                             .border(
-                                                width = if (isSel) 2.dp else 1.dp,
-                                                color = if (isSel) ZorinColors.AccentCyan else Color(0xFF2F4D73),
-                                                shape = RoundedCornerShape(6.dp)
+                                                width = if (isSel) 2.dp else 0.dp,
+                                                color = if (isSel) ZorinColors.Signal else Color.Transparent,
+                                                shape = RoundedCornerShape(10.dp)
                                             )
                                             .clickable {
                                                 focusManager.clearFocus()
                                                 controller.setSelection(SelectionTarget.MainClipTarget(clip.id))
                                             }
-                                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
                                     ) {
                                         if (clip.transform.keyframes.isNotEmpty()) {
                                             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -308,9 +310,9 @@ fun DesktopTimeline(
                                         Column(verticalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxSize()) {
                                             Text(
                                                 clip.displayName,
-                                                color = Color.White,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
+                                                color = ZorinColors.TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -339,18 +341,18 @@ fun DesktopTimeline(
                                     val trActive = state.mainClips[clipIdx].transitionOut?.isActive() == true
                                     Box(
                                         modifier = Modifier
-                                            .offset(x = msToDp(cutMs) - 11.dp, y = 15.dp)
-                                            .size(22.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (trActive) ZorinColors.AccentCyan else ZorinColors.BgCard)
-                                            .border(1.2.dp, if (trActive) Color.White else ZorinColors.TextMuted, RoundedCornerShape(6.dp))
+                                            .offset(x = msToDp(cutMs) - 12.dp, y = 20.dp)
+                                            .size(24.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (trActive) ZorinColors.Signal else ZorinColors.BgElevated)
+                                            .border(2.dp, ZorinColors.BgPanel, RoundedCornerShape(8.dp))
                                             .clickable { controller.selectTransitionCut(clipIdx) },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.CompareArrows,
                                             contentDescription = "Transição",
-                                            tint = if (trActive) Color.Black else ZorinColors.TextSecondary,
+                                            tint = if (trActive) ZorinColors.OnSignal else ZorinColors.TextSecondary,
                                             modifier = Modifier.size(13.dp)
                                         )
                                     }
@@ -362,14 +364,11 @@ fun DesktopTimeline(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(44.dp)
-                                    .background(
-                                        if (audioDropHover) ZorinColors.AccentEmerald.copy(alpha = 0.16f)
-                                        else ZorinColors.BgPanel
-                                    )
+                                    .height(48.dp)
+                                    .background(if (audioDropHover) ZorinColors.TrackAudio.copy(alpha = 0.16f) else Color.Transparent)
                                     .border(
-                                        width = if (audioDropHover) 1.5.dp else 0.5.dp,
-                                        color = if (audioDropHover) ZorinColors.AccentEmerald else ZorinColors.Border
+                                        width = if (audioDropHover) 1.5.dp else 0.dp,
+                                        color = if (audioDropHover) ZorinColors.TrackAudio else Color.Transparent
                                     )
                                     .onGloballyPositioned { coords ->
                                         val rect = coords.boundsInRoot()
@@ -391,10 +390,10 @@ fun DesktopTimeline(
                                         modifier = Modifier
                                             .offset(x = msToDp(ac.startMs), y = 4.dp)
                                             .width(clipW)
-                                            .height(36.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isSel) ZorinColors.AccentEmerald.copy(alpha = 0.28f) else Color(0xFF14352B))
-                                            .border(if (isSel) 2.dp else 1.dp, if (isSel) ZorinColors.AccentEmerald else Color(0xFF235D4B), RoundedCornerShape(6.dp))
+                                            .height(40.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(ZorinColors.TrackAudio)
+                                            .border(if (isSel) 2.dp else 0.dp, if (isSel) ZorinColors.Signal else Color.Transparent, RoundedCornerShape(10.dp))
                                             .clickable {
                                                 focusManager.clearFocus()
                                                 controller.setSelection(SelectionTarget.AudioClipTarget(ac.id))
@@ -416,7 +415,7 @@ fun DesktopTimeline(
                                                     val h = (size.height * pk.coerceIn(0.1f, 1f))
                                                     val x = idx * barW
                                                     drawLine(
-                                                        color = ZorinColors.AccentEmerald.copy(alpha = 0.45f),
+                                                        color = AudioInk.copy(alpha = 0.75f),
                                                         start = Offset(x, (size.height - h) / 2f),
                                                         end = Offset(x, (size.height + h) / 2f),
                                                         strokeWidth = (barW * 0.65f).coerceAtLeast(1f)
@@ -426,7 +425,7 @@ fun DesktopTimeline(
                                         }
                                         Text(
                                             ac.displayName,
-                                            color = Color.White,
+                                            color = AudioInk,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
@@ -447,13 +446,10 @@ fun DesktopTimeline(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(42.dp)
-                                        .background(
-                                            if (overlayDropHover) ZorinColors.AccentPurple.copy(alpha = 0.2f)
-                                            else ZorinColors.BgDeep.copy(alpha = 0.35f)
-                                        )
+                                        .background(if (overlayDropHover) ZorinColors.TrackOverlay.copy(alpha = 0.2f) else Color.Transparent)
                                         .border(
-                                            width = if (overlayDropHover) 1.5.dp else 0.5.dp,
-                                            color = if (overlayDropHover) ZorinColors.AccentPurple else ZorinColors.Border
+                                            width = if (overlayDropHover) 1.5.dp else 0.dp,
+                                            color = if (overlayDropHover) ZorinColors.TrackOverlay else Color.Transparent
                                         )
                                         .onGloballyPositioned { coords ->
                                             val rect = coords.boundsInRoot()
@@ -473,20 +469,16 @@ fun DesktopTimeline(
                                         val isSel = (state.selection as? SelectionTarget.OverlayItemTarget)?.let { it.trackId == track.id && it.itemId == item.id } == true
                                         val effDur = state.effectiveDurationMs(item)
                                         val itemW = msToDp(effDur).coerceAtLeast(24.dp)
-                                        val baseBg = when (item.type) {
-                                            OverlayType.TEXT -> Color(0xFF423117)
-                                            OverlayType.IMAGE -> Color(0xFF33214E)
-                                            OverlayType.VIDEO -> Color(0xFF29204A)
-                                        }
-                                        val accent = if (item.type == OverlayType.TEXT) ZorinColors.AccentAmber else ZorinColors.AccentPurple
+                                        val baseBg = if (item.type == OverlayType.TEXT) ZorinColors.TrackText else ZorinColors.TrackOverlay
+                                        val ink = if (item.type == OverlayType.TEXT) TextClipInk else OverlayClipInk
                                         Box(
                                             modifier = Modifier
                                                 .offset(x = msToDp(item.startMs), y = 4.dp)
                                                 .width(itemW)
                                                 .height(34.dp)
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (isSel) accent.copy(alpha = 0.32f) else baseBg)
-                                                .border(if (isSel) 2.dp else 1.dp, if (isSel) accent else accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(baseBg)
+                                                .border(if (isSel) 2.dp else 0.dp, if (isSel) ZorinColors.Signal else Color.Transparent, RoundedCornerShape(10.dp))
                                                 .clickable {
                                                     focusManager.clearFocus()
                                                     controller.setSelection(SelectionTarget.OverlayItemTarget(track.id, item.id))
@@ -517,7 +509,7 @@ fun DesktopTimeline(
                                                                 lineTo(fx - r, fy)
                                                                 close()
                                                             },
-                                                            color = ZorinColors.AccentAmber
+                                                            color = ink
                                                         )
                                                     }
                                                 }
@@ -535,9 +527,9 @@ fun DesktopTimeline(
                                             }
                                             Text(
                                                 text = "$prefix${item.displayName}",
-                                                color = Color.White,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Medium,
+                                                color = ink,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -552,16 +544,17 @@ fun DesktopTimeline(
                     Box(
                         modifier = Modifier
                             .offset(x = msToDp(state.playheadMs) - 1.dp)
-                            .width(2.dp)
+                            .width(3.dp)
                             .fillMaxHeight()
-                            .background(Color.White)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(ZorinColors.TextPrimary)
                     )
                     Box(
                         modifier = Modifier
-                            .offset(x = msToDp(state.playheadMs) - 6.dp, y = 0.dp)
-                            .size(width = 12.dp, height = 10.dp)
-                            .clip(RoundedCornerShape(bottomStart = 4.dp, bottomEnd = 4.dp))
-                            .background(ZorinColors.AccentCyan)
+                            .offset(x = msToDp(state.playheadMs) - 7.dp, y = 0.dp)
+                            .size(15.dp)
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(ZorinColors.TextPrimary)
                     )
                 }
             }
@@ -569,24 +562,34 @@ fun DesktopTimeline(
     }
 }
 
+private val AudioInk = Color(0xFF1C2A15)
+private val TextClipInk = Color(0xFF2A1C00)
+private val OverlayClipInk = Color(0xFF221A28)
+
 @Composable
 private fun TimelineActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     tint: Color,
+    shortcut: String? = null,
+    highlighted: Boolean = false,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(ZorinColors.BgElevated)
+            .height(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (highlighted) ZorinColors.Signal.copy(alpha = 0.16f) else ZorinColors.BgCard)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(icon, label, tint = tint, modifier = Modifier.size(14.dp))
-        Text(label, color = ZorinColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Icon(icon, label, tint = tint, modifier = Modifier.size(16.dp))
+        CapsLabel(label, color = if (highlighted) ZorinColors.Signal else ZorinColors.TextPrimary, fontSize = 12.sp)
+        if (shortcut != null) {
+            Text(shortcut, color = ZorinColors.TextMuted, fontSize = 10.sp, fontFamily = TimecodeFamily)
+        }
     }
 }
 
@@ -602,21 +605,20 @@ private fun TrackHeaderRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(height)
-            .border(0.5.dp, ZorinColors.Border)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-            Box(Modifier.size(width = 3.dp, height = 18.dp).clip(RoundedCornerShape(2.dp)).background(accent))
-            Text(title, color = if (visible) ZorinColors.TextPrimary else ZorinColors.TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+            Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(if (visible) accent else accent.copy(alpha = 0.35f)))
+            CapsLabel(title, color = if (visible) ZorinColors.TextSecondary else ZorinColors.TextMuted)
         }
         if (onToggleVisibility != null) {
             Icon(
                 imageVector = if (visible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                contentDescription = "Visibilidade",
+                contentDescription = if (visible) "Ocultar trilha" else "Mostrar trilha",
                 tint = if (visible) ZorinColors.TextSecondary else ZorinColors.TextMuted,
-                modifier = Modifier.size(15.dp).clickable(onClick = onToggleVisibility)
+                modifier = Modifier.size(16.dp).clickable(onClick = onToggleVisibility)
             )
         }
     }
@@ -630,6 +632,6 @@ private fun MiniBadge(text: String, bg: Color) {
             .background(bg)
             .padding(horizontal = 4.dp, vertical = 1.dp)
     ) {
-        Text(text, color = Color.Black, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+        Text(text, color = ZorinColors.OnSignal, fontSize = 8.sp, fontWeight = FontWeight.Bold)
     }
 }

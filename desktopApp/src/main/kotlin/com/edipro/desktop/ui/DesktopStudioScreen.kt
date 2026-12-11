@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.sp
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.DesktopToolTab
 import com.edipro.desktop.state.MediaDragCoordinator
+import com.edipro.videoeditor.model.AspectRatioPreset
+import com.edipro.videoeditor.model.ExportResolution
 import java.io.File
 
 @Composable
@@ -45,272 +47,215 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf(state.projectName) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(ZorinColors.BgDeep)
-        ) {
-            // 1. Top Studio Header Bar
+    var lastToolByCategory by remember { mutableStateOf(mapOf<StudioToolCategory, DesktopToolTab>()) }
+    LaunchedEffect(activeTool) {
+        lastToolByCategory = lastToolByCategory + (StudioToolCategory.of(activeTool) to activeTool)
+    }
+    val activeCategory = StudioToolCategory.of(activeTool)
+
+    Box(modifier = Modifier.fillMaxSize().background(ZorinColors.BgDeep)) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Header: back · project · history · keyframe | status · format · phone · export
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .background(ZorinColors.BgPanel)
-                    .border(1.dp, ZorinColors.Border)
-                    .padding(horizontal = 12.dp),
+                    .height(64.dp)
+                    .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedButton(
-                    onClick = { controller.returnToProjectsHome() },
-                    border = BorderStroke(1.dp, ZorinColors.Border),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    Icon(Icons.Default.ArrowBack, null, tint = ZorinColors.TextPrimary, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Projetos", color = ZorinColors.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                }
+                HeaderSquareButton(Icons.Default.ArrowBack, "Voltar para projetos") { controller.returnToProjectsHome() }
+                HeaderSquareButton(
+                    Icons.Default.VideoLibrary,
+                    if (isMediaBinVisible) "Ocultar biblioteca de mídias" else "Mostrar biblioteca de mídias",
+                    active = isMediaBinVisible
+                ) { controller.toggleMediaBinVisible() }
 
-                // Toggle Left Media Bin Sidebar
-                OutlinedButton(
-                    onClick = { controller.toggleMediaBinVisible() },
-                    border = BorderStroke(1.dp, if (isMediaBinVisible) ZorinColors.AccentCyan else ZorinColors.Border),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    Icon(
-                        Icons.Default.VideoLibrary,
-                        null,
-                        tint = if (isMediaBinVisible) ZorinColors.AccentCyan else ZorinColors.TextSecondary,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        "Mídias (${mediaBinCount.size})",
-                        color = if (isMediaBinVisible) ZorinColors.AccentCyan else ZorinColors.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-
-                Row(
+                Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .clickable {
                             renameText = state.projectName
                             showRenameDialog = true
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
                         state.projectName,
                         color = ZorinColors.TextPrimary,
-                        fontSize = 13.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Icon(Icons.Default.Edit, "Renomear", tint = ZorinColors.TextMuted, modifier = Modifier.size(13.dp))
-                }
-
-                VerticalDivider(modifier = Modifier.height(22.dp), color = ZorinColors.Border)
-
-                // Undo / Redo + Universal Keyframe (◆)
-                IconButton(onClick = { controller.undo() }, enabled = canUndo, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Undo, "Desfazer (Ctrl+Z)", tint = if (canUndo) ZorinColors.TextPrimary else ZorinColors.TextMuted, modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = { controller.redo() }, enabled = canRedo, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Redo, "Refazer (Ctrl+Shift+Z)", tint = if (canRedo) ZorinColors.TextPrimary else ZorinColors.TextMuted, modifier = Modifier.size(18.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(
-                            if (kfStatus.supported && kfStatus.hasKeyframeHere) ZorinColors.AccentAmber.copy(alpha = 0.24f)
-                            else ZorinColors.BgElevated
-                        )
-                        .border(
-                            1.dp,
-                            if (kfStatus.supported) {
-                                if (kfStatus.hasKeyframeHere) ZorinColors.AccentAmber else ZorinColors.AccentCyan.copy(alpha = 0.55f)
-                            } else ZorinColors.Border,
-                            RoundedCornerShape(7.dp)
-                        )
-                        .clickable { controller.toggleUniversalKeyframe() }
-                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                ) {
                     Text(
-                        text = if (kfStatus.supported) "◆ ${kfStatus.label} (${kfStatus.count})" else "◆ Chave",
-                        color = if (kfStatus.supported) {
-                            if (kfStatus.hasKeyframeHere) ZorinColors.AccentAmber else ZorinColors.AccentCyan
-                        } else ZorinColors.TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        "${state.aspectRatio.label} · ${state.exportResolution.label} · ${mediaBinCount.size} mídias",
+                        color = ZorinColors.TextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1
+                    )
+                }
+
+                HeaderSquareButton(Icons.Default.Undo, "Desfazer (Ctrl+Z)", enabled = canUndo, subtle = true) { controller.undo() }
+                HeaderSquareButton(Icons.Default.Redo, "Refazer (Ctrl+Shift+Z)", enabled = canRedo, subtle = true) { controller.redo() }
+
+                // Universal keyframe (◆)
+                Row(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (kfStatus.supported && kfStatus.hasKeyframeHere) ZorinColors.Signal.copy(alpha = 0.16f)
+                            else ZorinColors.BgPanel
+                        )
+                        .clickable(enabled = kfStatus.supported) { controller.toggleUniversalKeyframe() }
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Diamond, null,
+                        tint = when {
+                            !kfStatus.supported -> ZorinColors.TextMuted
+                            kfStatus.hasKeyframeHere -> ZorinColors.Signal
+                            else -> ZorinColors.TextSecondary
+                        },
+                        modifier = Modifier.size(14.dp)
+                    )
+                    CapsLabel(
+                        if (kfStatus.supported) "${kfStatus.label} · ${kfStatus.count}" else "Chave",
+                        color = when {
+                            !kfStatus.supported -> ZorinColors.TextMuted
+                            kfStatus.hasKeyframeHere -> ZorinColors.Signal
+                            else -> ZorinColors.TextPrimary
+                        },
+                        fontSize = 12.sp
                     )
                 }
 
                 Spacer(Modifier.weight(1f))
 
-                // Live status banner pill
                 banner?.let { msg ->
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(ZorinColors.BgElevated)
-                            .border(1.dp, ZorinColors.AccentCyan.copy(alpha = 0.4f), RoundedCornerShape(7.dp))
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                            .widthIn(max = 420.dp)
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ZorinColors.BgPanel)
+                            .padding(start = 14.dp, end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(msg, color = ZorinColors.TextPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(
-                            Icons.Default.Close, null, tint = ZorinColors.TextMuted,
-                            modifier = Modifier.size(13.dp).clickable { controller.dismissBanner() }
-                        )
-                    }
-                }
-
-                updateState.availableRelease?.let { rel ->
-                    OutlinedButton(
-                        onClick = {
-                            if (updateState.installSucceeded) controller.relaunchAfterUpdate()
-                            else controller.downloadAndInstallUpdate()
-                        },
-                        enabled = !updateState.isDownloading && !updateState.isInstalling,
-                        border = BorderStroke(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.8f)),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Icon(Icons.Default.SystemUpdateAlt, null, tint = ZorinColors.AccentAmber, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            when {
-                                updateState.installSucceeded -> "Reiniciar"
-                                updateState.isDownloading -> "${(updateState.downloadProgress * 100f).toInt()}%"
-                                updateState.isInstalling -> "Instalando..."
-                                else -> "Atualizar v${rel.versionName}"
-                            },
-                            color = ZorinColors.AccentAmber,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = { controller.exportPortableProject() },
-                    border = BorderStroke(1.dp, ZorinColors.AccentPurple.copy(alpha = 0.7f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    Icon(Icons.Default.PhoneAndroid, null, tint = ZorinColors.AccentPurple, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Celular (.zip)", color = ZorinColors.AccentPurple, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                }
-
-                Button(
-                    onClick = { controller.startExportDialog() },
-                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Icon(Icons.Default.MovieCreation, null, tint = Color.Black, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Exportar MP4", color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
-                }
-            }
-
-            // 2. Main Middle Studio Workspace (Tool Rail | Media Bin Sidebar | Preview | Inspector)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) {
-                // Left Vertical Tool Rail
-                val railScroll = rememberScrollState()
-                Column(
-                    modifier = Modifier
-                        .width(78.dp)
-                        .fillMaxHeight()
-                        .background(ZorinColors.BgPanel)
-                        .border(1.dp, ZorinColors.Border)
-                        .verticalScroll(railScroll)
-                        .padding(vertical = 6.dp, horizontal = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    DesktopToolTab.entries.forEach { tab ->
-                        val selected = activeTool == tab
-                        val (icon, tint) = toolIconAndTint(tab)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) tint.copy(alpha = 0.20f) else Color.Transparent)
-                                .border(
-                                    width = if (selected) 1.dp else 0.dp,
-                                    color = if (selected) tint else Color.Transparent,
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                                .clickable { controller.selectTool(tab) }
-                                .padding(vertical = 7.dp, horizontal = 3.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(icon, tab.label, tint = if (selected) tint else ZorinColors.TextSecondary, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = tab.label,
-                                color = if (selected) tint else ZorinColors.TextSecondary,
-                                fontSize = 10.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        Box(Modifier.size(6.dp).clip(RoundedCornerShape(3.dp)).background(ZorinColors.Signal))
+                        Text(msg, color = ZorinColors.TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        IconButton(onClick = { controller.dismissBanner() }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Close, "Fechar aviso", tint = ZorinColors.TextMuted, modifier = Modifier.size(14.dp))
                         }
                     }
                 }
 
-                // Collapsible Left Media Bin Sidebar (Load -> Multi-select -> Drag to Project)
+                updateState.availableRelease?.let { rel ->
+                    HeaderTextButton(
+                        icon = Icons.Default.SystemUpdateAlt,
+                        label = when {
+                            updateState.installSucceeded -> "Reiniciar"
+                            updateState.isDownloading -> "${(updateState.downloadProgress * 100f).toInt()}%"
+                            updateState.isInstalling -> "Instalando"
+                            else -> "Atualizar v${rel.versionName}"
+                        },
+                        enabled = !updateState.isDownloading && !updateState.isInstalling,
+                        tint = ZorinColors.AccentAmber
+                    ) {
+                        if (updateState.installSucceeded) controller.relaunchAfterUpdate()
+                        else controller.downloadAndInstallUpdate()
+                    }
+                }
+
+                ProjectFormatMenu(controller = controller)
+
+                HeaderTextButton(icon = Icons.Default.PhoneAndroid, label = "Enviar p/ celular") { controller.exportPortableProject() }
+
+                Row(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ZorinColors.Signal)
+                        .clickable { controller.startExportDialog() }
+                        .padding(horizontal = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CapsLabel("Exportar", color = ZorinColors.OnSignal, fontSize = 14.sp)
+                    Icon(Icons.Default.FileDownload, null, tint = ZorinColors.OnSignal, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            // 2. Workspace: category rail | media bin | preview | inspector
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(84.dp)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StudioToolCategory.entries.forEach { cat ->
+                        val selected = cat == activeCategory
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(62.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (selected) ZorinColors.Signal else ZorinColors.BgPanel)
+                                .clickable { controller.selectTool(lastToolByCategory[cat] ?: cat.tools.first()) },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(cat.icon, null, tint = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary, modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.height(5.dp))
+                            CapsLabel(cat.label, color = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+
                 if (isMediaBinVisible) {
                     DesktopMediaBinPanel(
                         controller = controller,
                         dragCoordinator = dragCoordinator,
-                        modifier = Modifier.width(248.dp)
+                        modifier = Modifier.width(264.dp).fillMaxHeight().clip(RoundedCornerShape(18.dp))
                     )
                 }
 
-                // Center Preview Viewport + Zoom + Transport Bar
                 DesktopPreviewViewport(
                     controller = controller,
                     dragCoordinator = dragCoordinator,
                     modifier = Modifier.weight(1f).fillMaxHeight()
                 )
 
-                // Right Inspector Pane
                 DesktopInspectorPane(
                     controller = controller,
                     modifier = Modifier.width(332.dp)
                 )
             }
 
-            // 3. Bottom Multi-Track Horizontal Timeline (with Media Bin Drop Zones)
+            // 3. Timeline card
             DesktopTimeline(
                 controller = controller,
                 dragCoordinator = dragCoordinator,
-                modifier = Modifier.height(235.dp)
+                modifier = Modifier
+                    .padding(12.dp)
+                    .height(264.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(ZorinColors.BgPanel)
             )
         }
 
-        // Floating Drag Preview Overlay (tracks cursor across Media Bin -> Preview / Timeline)
         MediaDragFloatingPreview(dragCoordinator = dragCoordinator)
     }
 
@@ -336,7 +281,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan)
                 ) {
-                    Text("Salvar", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Salvar", color = ZorinColors.OnSignal, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = { TextButton(onClick = { showRenameDialog = false }) { Text("Cancelar") } }
@@ -373,7 +318,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                             Text(
                                 "${(exportState.progress * 100).toInt()}%",
                                 color = ZorinColors.AccentCyan,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = TimecodeFamily,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -382,7 +327,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                             Text(
                                 exportState.exportedFilePath ?: "",
                                 color = ZorinColors.AccentEmerald,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = TimecodeFamily,
                                 fontSize = 11.sp
                             )
                         }
@@ -413,7 +358,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                             onClick = { controller.dismissExportDialog() },
                             colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan)
                         ) {
-                            Text("Concluir", color = Color.Black, fontWeight = FontWeight.Bold)
+                            Text("Concluir", color = ZorinColors.OnSignal, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -422,28 +367,99 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
     }
 }
 
-private fun toolIconAndTint(tab: DesktopToolTab): Pair<ImageVector, Color> = when (tab) {
-    DesktopToolTab.MEDIA -> Icons.Default.PermMedia to ZorinColors.AccentCyan
-    DesktopToolTab.EDIT -> Icons.Default.ContentCut to ZorinColors.AccentCyan
-    DesktopToolTab.TRANSFORM -> Icons.Default.OpenWith to ZorinColors.AccentAmber
-    DesktopToolTab.CANVAS_BG -> Icons.Default.Wallpaper to ZorinColors.AccentTeal
-    DesktopToolTab.TRANSITION -> Icons.Default.CompareArrows to ZorinColors.AccentCyan
-    DesktopToolTab.TEXT -> Icons.Default.Title to ZorinColors.AccentAmber
-    DesktopToolTab.ANIMATION -> Icons.Default.Animation to ZorinColors.AccentPink
-    DesktopToolTab.EFFECTS -> Icons.Default.Flare to ZorinColors.AccentCyan
-    DesktopToolTab.MASK -> Icons.Default.Vignette to ZorinColors.AccentPurple
-    DesktopToolTab.BLEND -> Icons.Default.Tonality to ZorinColors.AccentAmber
-    DesktopToolTab.CHROMA_KEY -> Icons.Default.Colorize to ZorinColors.AccentEmerald
-    DesktopToolTab.VOLUME -> Icons.Default.VolumeUp to ZorinColors.AccentEmerald
-    DesktopToolTab.SPEED -> Icons.Default.Speed to ZorinColors.AccentTeal
-    DesktopToolTab.FPS_BOOST -> Icons.Default.SlowMotionVideo to ZorinColors.AccentCyan
-    DesktopToolTab.VOICE_FX -> Icons.Default.GraphicEq to ZorinColors.AccentPurple
-    DesktopToolTab.VOICE_AI -> Icons.Default.RecordVoiceOver to ZorinColors.AccentCyan
-    DesktopToolTab.STEMS -> Icons.Default.Equalizer to ZorinColors.AccentEmerald
-    DesktopToolTab.CUTOUT -> Icons.Default.PersonRemove to ZorinColors.AccentPink
-    DesktopToolTab.RELIGHT -> Icons.Default.WbIncandescent to ZorinColors.AccentAmber
-    DesktopToolTab.CAPTIONS -> Icons.Default.ClosedCaption to ZorinColors.AccentCyan
-    DesktopToolTab.SMART_CUT -> Icons.Default.AutoFixHigh to ZorinColors.AccentAmber
-    DesktopToolTab.ENHANCE -> Icons.Default.AutoAwesome to ZorinColors.AccentEmerald
-    DesktopToolTab.REFRAME -> Icons.Default.CenterFocusStrong to ZorinColors.AccentCyan
+@Composable
+private fun HeaderSquareButton(
+    icon: ImageVector,
+    description: String,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    subtle: Boolean = false,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                when {
+                    active -> ZorinColors.BgElevated
+                    subtle -> Color.Transparent
+                    else -> ZorinColors.BgPanel
+                }
+            )
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            icon, description,
+            tint = when {
+                !enabled -> ZorinColors.TextMuted.copy(alpha = 0.4f)
+                active -> ZorinColors.TextPrimary
+                else -> ZorinColors.TextSecondary
+            },
+            modifier = Modifier.size(19.dp)
+        )
+    }
+}
+
+@Composable
+private fun HeaderTextButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean = true,
+    tint: Color = ZorinColors.TextSecondary,
+    trailing: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(ZorinColors.BgPanel)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(16.dp))
+        CapsLabel(label, color = ZorinColors.TextPrimary, fontSize = 12.sp)
+        trailing?.invoke()
+    }
+}
+
+/** Aspect ratio and export resolution are project decisions, so they live in the header, not the transport bar. */
+@Composable
+private fun ProjectFormatMenu(controller: DesktopEditorController) {
+    val state by controller.projectState.collectAsState()
+    var open by remember { mutableStateOf(false) }
+    Box {
+        HeaderTextButton(
+            icon = Icons.Default.AspectRatio,
+            label = "${state.aspectRatio.label} · ${state.exportResolution.label}",
+            trailing = { Icon(Icons.Default.ExpandMore, null, tint = ZorinColors.TextMuted, modifier = Modifier.size(16.dp)) }
+        ) { open = true }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            modifier = Modifier.background(ZorinColors.BgCard)
+        ) {
+            CapsLabel("Proporção", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = ZorinColors.TextMuted)
+            AspectRatioPreset.entries.forEach { preset ->
+                DropdownMenuItem(
+                    text = { Text(preset.label, color = ZorinColors.TextPrimary, fontWeight = if (preset == state.aspectRatio) FontWeight.Bold else FontWeight.Normal) },
+                    trailingIcon = { if (preset == state.aspectRatio) Icon(Icons.Default.Check, null, tint = ZorinColors.Signal, modifier = Modifier.size(16.dp)) },
+                    onClick = { controller.setAspectRatio(preset); open = false }
+                )
+            }
+            HorizontalDivider(color = ZorinColors.Border, modifier = Modifier.padding(vertical = 4.dp))
+            CapsLabel("Resolução de exportação", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = ZorinColors.TextMuted)
+            ExportResolution.entries.forEach { res ->
+                DropdownMenuItem(
+                    text = { Text(res.label, color = ZorinColors.TextPrimary, fontWeight = if (res == state.exportResolution) FontWeight.Bold else FontWeight.Normal) },
+                    trailingIcon = { if (res == state.exportResolution) Icon(Icons.Default.Check, null, tint = ZorinColors.Signal, modifier = Modifier.size(16.dp)) },
+                    onClick = { controller.setExportResolution(res); open = false }
+                )
+            }
+        }
+    }
 }

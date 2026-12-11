@@ -78,38 +78,35 @@ fun DesktopMediaBinPanel(
         modifier = modifier
             .fillMaxHeight()
             .background(ZorinColors.BgPanel)
-            .border(1.dp, ZorinColors.Border)
     ) {
         // 1. Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ZorinColors.BgCard)
-                .border(0.5.dp, ZorinColors.Border)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(start = 16.dp, end = 10.dp, top = 14.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Default.VideoLibrary, null, tint = ZorinColors.AccentCyan, modifier = Modifier.size(16.dp))
                 Text(
-                    "Mídias (${allItems.size})",
+                    "Mídias",
                     color = ZorinColors.TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.ExtraBold
                 )
+                Text("${allItems.size}", color = ZorinColors.TextMuted, fontSize = 13.sp, fontFamily = TimecodeFamily)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Button(
                     onClick = { controller.openImportToMediaBinDialog() },
-                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
-                    shape = RoundedCornerShape(6.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(26.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.BgCard),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp)
                 ) {
-                    Icon(Icons.Default.Add, null, tint = Color.Black, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Carregar", color = Color.Black, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                    Icon(Icons.Default.Add, null, tint = ZorinColors.TextPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    CapsLabel("Importar", color = ZorinColors.TextPrimary, fontSize = 12.sp)
                 }
                 IconButton(
                     onClick = { controller.toggleMediaBinVisible() },
@@ -120,11 +117,14 @@ fun DesktopMediaBinPanel(
             }
         }
 
-        // 2. Filter Row
+        // 2. Filter Row (segmented, same language as the inspector sub-tabs)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(ZorinColors.BgCard)
+                .padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             MediaBinFilter.entries.forEach { f ->
@@ -132,24 +132,13 @@ fun DesktopMediaBinPanel(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (sel) ZorinColors.AccentCyan.copy(alpha = 0.2f) else ZorinColors.BgElevated)
-                        .border(
-                            0.8.dp,
-                            if (sel) ZorinColors.AccentCyan else ZorinColors.Border,
-                            RoundedCornerShape(6.dp)
-                        )
-                        .clickable { controller.setMediaBinFilter(f) }
-                        .padding(vertical = 4.dp),
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (sel) ZorinColors.BgElevated else Color.Transparent)
+                        .clickable { controller.setMediaBinFilter(f) },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        f.label,
-                        color = if (sel) ZorinColors.AccentCyan else ZorinColors.TextSecondary,
-                        fontSize = 10.sp,
-                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1
-                    )
+                    CapsLabel(f.label, color = if (sel) ZorinColors.TextPrimary else ZorinColors.TextSecondary, fontSize = 11.sp)
                 }
             }
         }
@@ -279,20 +268,20 @@ fun DesktopMediaBinPanel(
                             controller.addMediaBinItemsToProject(selectedItems, MediaDropZoneKind.MAIN_TRACK)
                             controller.clearMediaBinSelection()
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.AccentCyan),
-                        shape = RoundedCornerShape(6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = ZorinColors.TextPrimary),
+                        shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         modifier = Modifier.weight(1f).height(28.dp)
                     ) {
-                        Text("+ Projeto (${selectedItems.size})", color = Color.Black, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        Text("+ Projeto (${selectedItems.size})", color = ZorinColors.OnSignal, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = {
                             controller.addMediaBinItemsToProject(selectedItems, MediaDropZoneKind.OVERLAY_TRACK)
                             controller.clearMediaBinSelection()
                         },
-                        border = BorderStroke(1.dp, ZorinColors.AccentPurple),
-                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, ZorinColors.Border),
+                        shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         modifier = Modifier.weight(1f).height(28.dp)
                     ) {
@@ -413,7 +402,7 @@ private fun MediaBinCard(
                 contentAlignment = Alignment.Center
             ) {
                 if (isSelected) {
-                    Icon(Icons.Default.Check, null, tint = Color.Black, modifier = Modifier.size(12.dp))
+                    Icon(Icons.Default.Check, null, tint = ZorinColors.OnSignal, modifier = Modifier.size(12.dp))
                 }
             }
 
@@ -458,7 +447,7 @@ private fun MediaBinCard(
                         formatShortDuration(item.durationMs),
                         color = Color.White,
                         fontSize = 8.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = TimecodeFamily
                     )
                 }
             }

@@ -397,6 +397,7 @@ data class MainClip(
     val mask: MaskConfig = MaskConfig(),
     val chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
     val transform: ClipTransformData = ClipTransformData(),
+    val colorManagement: ColorManagementConfig = ColorManagementConfig(),
     val thumbnailPaths: List<String> = emptyList()
 ) {
     val rawTrimDurationMs: Long
@@ -477,7 +478,8 @@ data class OverlayItem(
     val mask: MaskConfig = MaskConfig(),
     val blendMode: BlendModeType = BlendModeType.NORMAL,
     val chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
-    val transform: ClipTransformData = ClipTransformData()
+    val transform: ClipTransformData = ClipTransformData(),
+    val colorManagement: ColorManagementConfig = ColorManagementConfig()
 ) {
     val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)

@@ -112,6 +112,7 @@ fun DesktopInspectorPane(
                 DesktopToolTab.SMART_CUT -> SmartCutInspector(controller)
                 DesktopToolTab.ENHANCE -> EnhanceInspector(controller)
                 DesktopToolTab.REFRAME -> ReframeInspector(controller)
+                DesktopToolTab.COLOR -> ColorLogInspector(controller)
             }
         }
     }

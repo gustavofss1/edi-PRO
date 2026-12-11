@@ -29,6 +29,7 @@ import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
+import com.edipro.videoeditor.model.LogProfile
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -41,7 +42,9 @@ data class MediaProbeResult(
     val height: Int,
     val fps: Float,
     val hasVideo: Boolean,
-    val hasAudio: Boolean
+    val hasAudio: Boolean,
+    /** Camera encoding detected from ffprobe color tags / QuickTime metadata. */
+    val colorProfile: LogProfile = LogProfile.REC709
 )
 
 /**
@@ -122,6 +125,7 @@ object DesktopMediaEngine {
             var height = 0
             var fps = 30f
             var streamDurSec = 0.0
+            var videoStream: JsonObject? = null
 
             val streams = root["streams"] as? JsonArray
             if (streams != null) {
@@ -135,6 +139,7 @@ object DesktopMediaEngine {
                         val attachedPic = (disp?.get("attached_pic") as? JsonPrimitive)?.intOrNull ?: 0
                         if (attachedPic == 0) {
                             hasVideo = true
+                            videoStream = s
                             width = (s["width"] as? JsonPrimitive)?.intOrNull ?: 1280
                             height = (s["height"] as? JsonPrimitive)?.intOrNull ?: 720
                             val rRate = (s["avg_frame_rate"] as? JsonPrimitive)?.contentOrNull
@@ -155,10 +160,45 @@ object DesktopMediaEngine {
                 height = if (height > 0) height else 720,
                 fps = fps.coerceIn(10f, 120f),
                 hasVideo = hasVideo,
-                hasAudio = hasAudio
+                hasAudio = hasAudio,
+                colorProfile = videoStream?.let { detectColorProfile(it, fmt) } ?: LogProfile.REC709
             )
         }.getOrElse {
             MediaProbeResult(5_000L, 1280, 720, 30f, true, true)
+        }
+    }
+
+    /**
+     * Guesses the camera encoding of a video stream:
+     *  - any tag mentioning Apple Log / S-Log3 / "log" profile wins;
+     *  - ARIB STD-B67 transfer = HLG (default HDR recording of iPhone 12+);
+     *  - Apple-made ProRes/HEVC in BT.2020 primaries with no HDR transfer = Apple Log
+     *    (iPhone 15 Pro+ writes Apple Log without a standard transfer tag).
+     */
+    fun detectColorProfile(stream: JsonObject, format: JsonObject?): LogProfile {
+        fun prim(o: JsonObject?, k: String) = (o?.get(k) as? JsonPrimitive)?.contentOrNull?.lowercase().orEmpty()
+        val transfer = prim(stream, "color_transfer")
+        val primaries = prim(stream, "color_primaries")
+        val codec = prim(stream, "codec_name")
+        val tagText = buildString {
+            (stream["tags"] as? JsonObject)?.forEach { (k, v) -> append(k).append('=').append(v.toString()).append(' ') }
+            (format?.get("tags") as? JsonObject)?.forEach { (k, v) -> append(k).append('=').append(v.toString()).append(' ') }
+            (stream["side_data_list"] as? JsonArray)?.forEach { append(it.toString()).append(' ') }
+        }.lowercase()
+        return detectColorProfileFromTags(transfer, primaries, codec, tagText)
+    }
+
+    fun detectColorProfileFromTags(transfer: String, primaries: String, codec: String, tagText: String): LogProfile {
+        val compact = tagText.replace(" ", "").replace("_", "").replace("-", "")
+        return when {
+            "applelog" in compact -> LogProfile.APPLE_LOG
+            "slog3" in compact -> LogProfile.SLOG3
+            transfer == "arib-std-b67" -> LogProfile.HLG
+            transfer == "smpte2084" -> LogProfile.REC709
+            primaries == "bt2020" && "apple" in tagText &&
+                (codec.startsWith("prores") || transfer.isBlank() || transfer == "unknown" || transfer == "bt709") ->
+                LogProfile.APPLE_LOG
+            else -> LogProfile.REC709
         }
     }
 

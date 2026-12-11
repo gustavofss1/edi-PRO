@@ -61,10 +61,12 @@ object PortableProjectBundler {
                     uniqueUris.add(item.uriString!!)
                 }
                 item.cutout?.bgImageUriString?.takeIf { it.isNotBlank() }?.let { uniqueUris.add(it) }
+                item.colorManagement.lutPath?.takeIf { it.isNotBlank() }?.let { uniqueUris.add(it) }
             }
         }
         state.mainClips.forEach { c ->
             c.cutout?.bgImageUriString?.takeIf { it.isNotBlank() }?.let { uniqueUris.add(it) }
+            c.colorManagement.lutPath?.takeIf { it.isNotBlank() }?.let { uniqueUris.add(it) }
         }
 
         val uriToRelPath = LinkedHashMap<String, String>()
@@ -214,6 +216,7 @@ object PortableProjectBundler {
             mainClips = state.mainClips.map { c ->
                 c.copy(
                     uriString = uriMap[c.uriString] ?: c.uriString,
+                    colorManagement = c.colorManagement.copy(lutPath = c.colorManagement.lutPath?.let { uriMap[it] ?: it }),
                     thumbnailPaths = emptyList(),
                     enhancedAudioPath = null,
                     voiceEffectAudioPath = null,
@@ -249,6 +252,7 @@ object PortableProjectBundler {
                     items = t.items.map { item ->
                         item.copy(
                             uriString = item.uriString?.let { uriMap[it] ?: it },
+                            colorManagement = item.colorManagement.copy(lutPath = item.colorManagement.lutPath?.let { uriMap[it] ?: it }),
                             enhancedAudioPath = null,
                             voiceEffectAudioPath = null,
                             stems = null,
@@ -283,6 +287,7 @@ object PortableProjectBundler {
             mainClips = state.mainClips.map { c ->
                 c.copy(
                     uriString = relMap[c.uriString] ?: c.uriString,
+                    colorManagement = c.colorManagement.copy(lutPath = c.colorManagement.lutPath?.let { relMap[it] ?: it }),
                     cutout = c.cutout?.let { co ->
                         co.copy(bgImageUriString = co.bgImageUriString?.let { relMap[it] ?: it })
                     }
@@ -296,6 +301,7 @@ object PortableProjectBundler {
                     items = t.items.map { item ->
                         item.copy(
                             uriString = item.uriString?.let { relMap[it] ?: it },
+                            colorManagement = item.colorManagement.copy(lutPath = item.colorManagement.lutPath?.let { relMap[it] ?: it }),
                             cutout = item.cutout?.let { co ->
                                 co.copy(bgImageUriString = co.bgImageUriString?.let { relMap[it] ?: it })
                             }

@@ -5,6 +5,9 @@ import com.edipro.desktop.ai.DesktopAiWorkerClient
 import com.edipro.desktop.ai.DesktopAiWorkerMain
 import com.edipro.desktop.ai.DesktopModelManager
 import com.edipro.desktop.media.DesktopAudioPreviewPlayer
+import com.edipro.desktop.media.DesktopLutEntry
+import com.edipro.desktop.media.DesktopLutLibrary
+import com.edipro.desktop.media.MediaProbeResult
 import com.edipro.desktop.media.DesktopMediaEngine
 import com.edipro.desktop.media.DesktopVideoExportEngine
 import com.edipro.desktop.platform.DesktopPaths
@@ -70,7 +73,8 @@ enum class DesktopToolTab(val label: String) {
     CAPTIONS("Legendas"),
     SMART_CUT("Corte IA"),
     ENHANCE("Qualidade"),
-    REFRAME("Enquadrar")
+    REFRAME("Enquadrar"),
+    COLOR("Cor & LOG")
 }
 
 data class DesktopKeyframeStatus(
@@ -943,7 +947,8 @@ class DesktopEditorController(
                         sourceDurationMs = probe.durationMs,
                         trimStartMs = 0L,
                         trimEndMs = probe.durationMs,
-                        scale = 0.65f
+                        scale = 0.65f,
+                        colorManagement = autoColorManagement(probe)
                     )
                     commitMutation { st ->
                         val tracks = st.overlayTracks.ifEmpty { listOf(OverlayTrack(name = "Camada 1")) }
@@ -975,7 +980,8 @@ class DesktopEditorController(
                         sourceDurationMs = probe.durationMs,
                         trimStartMs = 0L,
                         trimEndMs = probe.durationMs,
-                        thumbnailPaths = thumbs
+                        thumbnailPaths = thumbs,
+                        colorManagement = autoColorManagement(probe)
                     )
                     commitMutation { st ->
                         val nextAspect = if (st.mainClips.isEmpty() && probe.width > 0 && probe.height > 0) {
@@ -1006,6 +1012,10 @@ class DesktopEditorController(
                 if (addedCount == 1) "'${items.first().displayName}' adicionado à $destLabel!"
                 else "$addedCount mídias adicionadas à $destLabel!"
             )
+            pendingLogNotice?.let { profile ->
+                pendingLogNotice = null
+                notifyUser("${profile.label} detectado — convertido para Rec.709. Ajuste em Cor & LOG.")
+            }
         }
     }
 
@@ -1537,6 +1547,114 @@ class DesktopEditorController(
                 }) else tr
             })
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Color management: LOG / Apple Log / HLG input profiles and .cube LUTs
+    // -------------------------------------------------------------------------
+
+    data class DesktopColorTarget(
+        val label: String,
+        val isOverlay: Boolean,
+        val config: ColorManagementConfig
+    )
+
+    private val _lutLibrary = MutableStateFlow(DesktopLutLibrary.listLibrary())
+    val lutLibrary: StateFlow<List<DesktopLutEntry>> = _lutLibrary.asStateFlow()
+
+    private var pendingLogNotice: LogProfile? = null
+
+    private fun autoColorManagement(probe: MediaProbeResult): ColorManagementConfig {
+        if (probe.colorProfile == LogProfile.REC709) return ColorManagementConfig()
+        pendingLogNotice = probe.colorProfile
+        return ColorManagementConfig(inputProfile = probe.colorProfile, autoDetected = true)
+    }
+
+    fun resolveColorTarget(st: ProjectState = _projectState.value): DesktopColorTarget? {
+        st.selectedOverlayItem()?.second?.takeIf { it.type != OverlayType.TEXT }?.let { item ->
+            return DesktopColorTarget("Camada: ${item.displayName}", isOverlay = true, config = item.colorManagement)
+        }
+        val mainClip = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull()
+            ?: return null
+        return DesktopColorTarget("Principal: ${mainClip.displayName}", isOverlay = false, config = mainClip.colorManagement)
+    }
+
+    fun setSelectedColorManagement(config: ColorManagementConfig, recordUndo: Boolean = true) {
+        val st = _projectState.value
+        val ovSel = st.selection as? SelectionTarget.OverlayItemTarget
+        if (ovSel != null && st.selectedOverlayItem()?.second?.type != OverlayType.TEXT) {
+            commitMutation(recordUndo = recordUndo) { cur ->
+                cur.copy(overlayTracks = cur.overlayTracks.map { tr ->
+                    if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
+                        if (item.id == ovSel.itemId) item.copy(colorManagement = config) else item
+                    }) else tr
+                })
+            }
+            return
+        }
+        val targetMain = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull() ?: return
+        commitMutation(recordUndo = recordUndo) { cur ->
+            cur.copy(mainClips = cur.mainClips.map { c ->
+                if (c.id == targetMain.id) c.copy(colorManagement = config) else c
+            })
+        }
+    }
+
+    /**
+     * Copies [config] to every video/photo clip whose input profile matches it (or to all clips when
+     * [sameProfileOnly] is false), so a whole Apple Log shoot gets the same LUT in one click.
+     */
+    fun applyColorManagementToAll(config: ColorManagementConfig, sameProfileOnly: Boolean) {
+        var count = 0
+        commitMutation { cur ->
+            fun matches(cm: ColorManagementConfig) = !sameProfileOnly || cm.inputProfile == config.inputProfile
+            cur.copy(
+                mainClips = cur.mainClips.map { c ->
+                    if (matches(c.colorManagement)) { count++; c.copy(colorManagement = config) } else c
+                },
+                overlayTracks = cur.overlayTracks.map { tr ->
+                    tr.copy(items = tr.items.map { item ->
+                        if (item.type != OverlayType.TEXT && matches(item.colorManagement)) {
+                            count++; item.copy(colorManagement = config)
+                        } else item
+                    })
+                }
+            )
+        }
+        notifyUser("Cor aplicada em $count clipe(s).")
+    }
+
+    fun openImportLutDialog() {
+        scope.launch(Dispatchers.IO) {
+            val files = ZorinFileDialogs.openFiles(
+                title = "Importar LUT (.cube)",
+                filterLabel = "LUT 3D (.cube)",
+                extensions = listOf("cube")
+            )
+            val file = files.firstOrNull() ?: return@launch
+            importLutFile(file)
+        }
+    }
+
+    fun importLutFile(file: File) {
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching { DesktopLutLibrary.importIntoLibrary(file) }
+            result.onSuccess { stored ->
+                _lutLibrary.value = DesktopLutLibrary.listLibrary()
+                val cur = resolveColorTarget()?.config ?: ColorManagementConfig()
+                setSelectedColorManagement(
+                    cur.copy(lutPath = stored.absolutePath, lutName = stored.nameWithoutExtension, lutIntensity = 1f)
+                )
+                notifyUser("LUT '${stored.nameWithoutExtension}' aplicada.")
+            }.onFailure { e ->
+                notifyUser("Não foi possível abrir a LUT: ${e.message ?: file.name}")
+            }
+        }
+    }
+
+    fun removeLutFromLibrary(path: String) {
+        DesktopLutLibrary.delete(path)
+        _lutLibrary.value = DesktopLutLibrary.listLibrary()
     }
 
     // -------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import com.edipro.videoeditor.ai.AutoReframeMath
 import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.ai.VisualFxProcessor
+import com.edipro.videoeditor.model.ColorManagementConfig
 import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.CanvasBackgroundConfig
 import com.edipro.videoeditor.model.CanvasBackgroundMode
@@ -153,9 +154,20 @@ object DesktopFrameCompositor {
         enhance: VideoEnhanceData? = null,
         videoEffect: VideoEffectConfig = VideoEffectConfig(),
         mask: MaskConfig = MaskConfig(),
-        localTimeMs: Long = 0L
+        localTimeMs: Long = 0L,
+        colorManagement: ColorManagementConfig = ColorManagementConfig()
     ): BufferedImage {
         var working = DesktopMediaEngine.toArgb(src)
+        // LOG/HDR → Rec.709 + LUT first, so keying, relight and grading all see display-ready color.
+        DesktopLutLibrary.prepared(colorManagement)?.let { prep ->
+            val w = working.width
+            val h = working.height
+            val px = IntArray(w * h)
+            working.getRGB(0, 0, w, h, px, 0, w)
+            val next = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            next.setRGB(0, 0, w, h, prep.apply(px), 0, w)
+            working = next
+        }
         if (chromaKey.isActive()) {
             val w = working.width
             val h = working.height
@@ -675,6 +687,8 @@ class DesktopVideoExportEngine {
                 } else {
                     addAll(listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"))
                 }
+                // Frames leave the compositor as display-referred Rec.709 (LOG/HDR already converted).
+                addAll(listOf("-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"))
                 addAll(
                     listOf(
                         "-c:a", "aac", "-b:a", "192k",
@@ -973,7 +987,8 @@ class DesktopVideoExportEngine {
                     enhance = enhance,
                     videoEffect = clip.videoEffect,
                     mask = MaskConfig(),
-                    localTimeMs = localMs
+                    localTimeMs = localMs,
+                    colorManagement = clip.colorManagement
                 )
                 val savedTx = AffineTransform(contentG.transform)
                 val savedComp = contentG.composite
@@ -1120,7 +1135,8 @@ class DesktopVideoExportEngine {
                     enhance = enhance,
                     videoEffect = item.videoEffect,
                     mask = item.mask,
-                    localTimeMs = localMs
+                    localTimeMs = localMs,
+                    colorManagement = item.colorManagement
                 )
             } else null
         }

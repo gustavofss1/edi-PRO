@@ -36,6 +36,7 @@ object DesktopPaths {
     val modelsDir: File by lazy { File(dataDir, "models").apply { mkdirs() } }
     val aiCacheDir: File by lazy { File(dataDir, "ai_cache").apply { mkdirs() } }
     val freezeDir: File by lazy { File(dataDir, "freeze_frames").apply { mkdirs() } }
+    val lutsDir: File by lazy { File(dataDir, "luts").apply { mkdirs() } }
     val thumbsDir: File by lazy { File(cacheDir, "thumbnails").apply { mkdirs() } }
     val workerDir: File by lazy { File(cacheDir, "worker").apply { mkdirs() } }
     val updatesDir: File by lazy { File(cacheDir, "updates").apply { mkdirs() } }

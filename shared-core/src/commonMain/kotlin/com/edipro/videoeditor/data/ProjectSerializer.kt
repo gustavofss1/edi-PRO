@@ -10,6 +10,8 @@ import com.edipro.videoeditor.model.CanvasBackgroundConfig
 import com.edipro.videoeditor.model.CanvasBackgroundMode
 import com.edipro.videoeditor.model.CanvasGradientPreset
 import com.edipro.videoeditor.model.ChromaKeyConfig
+import com.edipro.videoeditor.model.ColorManagementConfig
+import com.edipro.videoeditor.model.LogProfile
 import com.edipro.videoeditor.model.ClipTransformData
 import com.edipro.videoeditor.model.ClipTransition
 import com.edipro.videoeditor.model.ClipTransitionType
@@ -575,6 +577,7 @@ object ProjectSerializer {
         if (c.mask.isActive()) put("mask", encodeMask(c.mask))
         if (c.chromaKey.isActive()) put("chromaKey", encodeChromaKey(c.chromaKey))
         if (c.transform.isActive()) put("transform", encodeTransform(c.transform))
+        if (c.colorManagement != ColorManagementConfig.DEFAULT) put("colorManagement", encodeColorManagement(c.colorManagement))
         put("thumbnailPaths", buildJsonArray { c.thumbnailPaths.forEach { add(JsonPrimitive(it)) } })
     }
 
@@ -617,6 +620,7 @@ object ProjectSerializer {
             mask = obj.obj("mask")?.let(::decodeMask) ?: MaskConfig(),
             chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig(),
             transform = obj.obj("transform")?.let(::decodeTransform) ?: ClipTransformData(),
+            colorManagement = obj.obj("colorManagement")?.let(::decodeColorManagement) ?: ColorManagementConfig(),
             thumbnailPaths = thumbs
         )
     }
@@ -725,6 +729,7 @@ object ProjectSerializer {
         if (item.blendMode != BlendModeType.NORMAL) put("blendMode", item.blendMode.name)
         if (item.chromaKey.isActive()) put("chromaKey", encodeChromaKey(item.chromaKey))
         if (item.transform.isActive()) put("transform", encodeTransform(item.transform))
+        if (item.colorManagement != ColorManagementConfig.DEFAULT) put("colorManagement", encodeColorManagement(item.colorManagement))
     }
 
     private fun decodeOverlayItem(obj: JsonObject): OverlayItem {
@@ -781,9 +786,30 @@ object ProjectSerializer {
             mask = obj.obj("mask")?.let(::decodeMask) ?: MaskConfig(),
             blendMode = enumOrDefault(obj.str("blendMode"), BlendModeType.NORMAL),
             chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig(),
-            transform = decodedTransform
+            transform = decodedTransform,
+            colorManagement = obj.obj("colorManagement")?.let(::decodeColorManagement) ?: ColorManagementConfig()
         )
     }
+
+    private fun encodeColorManagement(cm: ColorManagementConfig): JsonObject = buildJsonObject {
+        put("inputProfile", cm.inputProfile.name)
+        put("autoDetected", cm.autoDetected)
+        put("builtInConversion", cm.builtInConversion)
+        put("exposureStops", cm.exposureStops.toDouble())
+        cm.lutPath?.let { put("lutPath", it) }
+        cm.lutName?.let { put("lutName", it) }
+        put("lutIntensity", cm.lutIntensity.toDouble())
+    }
+
+    private fun decodeColorManagement(obj: JsonObject): ColorManagementConfig = ColorManagementConfig(
+        inputProfile = enumOrDefault(obj.str("inputProfile"), LogProfile.REC709),
+        autoDetected = obj.bool("autoDetected", false),
+        builtInConversion = obj.bool("builtInConversion", true),
+        exposureStops = obj.dbl("exposureStops", 0.0).toFloat().coerceIn(-2f, 2f),
+        lutPath = obj.strOrNull("lutPath"),
+        lutName = obj.strOrNull("lutName"),
+        lutIntensity = obj.dbl("lutIntensity", 1.0).toFloat().coerceIn(0f, 1f)
+    )
 
     private fun encodeTransition(tr: ClipTransition): JsonObject = buildJsonObject {
         put("type", tr.type.name)

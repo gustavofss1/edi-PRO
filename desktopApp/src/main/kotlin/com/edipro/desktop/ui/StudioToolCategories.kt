@@ -21,6 +21,7 @@ enum class StudioToolCategory(val label: String, val icon: ImageVector, val tool
         "Efeitos", Icons.Default.AutoAwesomeMotion,
         listOf(DesktopToolTab.TRANSITION, DesktopToolTab.EFFECTS, DesktopToolTab.MASK, DesktopToolTab.BLEND, DesktopToolTab.CHROMA_KEY)
     ),
+    COLOR("Cor", Icons.Default.Palette, listOf(DesktopToolTab.COLOR)),
     AUDIO("Áudio", Icons.Default.MusicNote, listOf(DesktopToolTab.VOLUME, DesktopToolTab.VOICE_FX)),
     AI(
         "IA", Icons.Default.AutoAwesome,

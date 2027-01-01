@@ -116,6 +116,7 @@ fun DesktopTimeline(
             TimelineActionButton(Icons.Default.AddToPhotos, "Camada", ZorinColors.TrackOverlay) { controller.openImportMediaDialog(asLayer = true) }
             TimelineActionButton(Icons.Default.MusicNote, "Áudio", ZorinColors.TrackAudio) { controller.openImportAudioDialog() }
             TimelineActionButton(Icons.Default.Title, "Texto", ZorinColors.TrackText) { controller.addTextOverlay() }
+            TimelineActionButton(Icons.Default.Flare, "Partículas", ZorinColors.TrackParticles) { controller.addParticleOverlay() }
             TimelineActionButton(Icons.Default.Layers, "Trilha", ZorinColors.TextSecondary) { controller.addOverlayTrack() }
 
             Spacer(Modifier.weight(1f))
@@ -470,8 +471,16 @@ fun DesktopTimeline(
                                         val isSel = (state.selection as? SelectionTarget.OverlayItemTarget)?.let { it.trackId == track.id && it.itemId == item.id } == true
                                         val effDur = state.effectiveDurationMs(item)
                                         val itemW = msToDp(effDur).coerceAtLeast(24.dp)
-                                        val baseBg = if (item.type == OverlayType.TEXT) ZorinColors.TrackText else ZorinColors.TrackOverlay
-                                        val ink = if (item.type == OverlayType.TEXT) TextClipInk else OverlayClipInk
+                                        val baseBg = when (item.type) {
+                                            OverlayType.TEXT -> ZorinColors.TrackText
+                                            OverlayType.PARTICLES -> ZorinColors.TrackParticles
+                                            else -> ZorinColors.TrackOverlay
+                                        }
+                                        val ink = when (item.type) {
+                                            OverlayType.TEXT -> TextClipInk
+                                            OverlayType.PARTICLES -> ParticleClipInk
+                                            else -> OverlayClipInk
+                                        }
                                         Box(
                                             modifier = Modifier
                                                 .offset(x = msToDp(item.startMs), y = 4.dp)
@@ -526,6 +535,11 @@ fun DesktopTimeline(
                                                 if (item.chromaKey.isActive()) append("CK ")
                                                 if (item.blendMode != BlendModeType.NORMAL) append("◈ ")
                                                 if (item.type == OverlayType.TEXT) append("T ")
+                                                if (item.type == OverlayType.PARTICLES) {
+                                                    append("✺ ")
+                                                    if (item.particles?.isTracked() == true) append("◎ ")
+                                                    if (item.particles?.light?.enabled == true) append("LUZ ")
+                                                }
                                             }
                                             Text(
                                                 text = "$prefix${item.displayName}",
@@ -569,6 +583,7 @@ fun DesktopTimeline(
 private val AudioInk = Color(0xFF1C2A15)
 private val TextClipInk = Color(0xFF2A1C00)
 private val OverlayClipInk = Color(0xFF221A28)
+private val ParticleClipInk = Color(0xFF0F2220)
 
 @Composable
 private fun TimelineActionButton(

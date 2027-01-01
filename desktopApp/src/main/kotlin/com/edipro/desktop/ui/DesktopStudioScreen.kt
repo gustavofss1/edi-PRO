@@ -217,9 +217,29 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
-                            Icon(cat.icon, null, tint = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary, modifier = Modifier.size(22.dp))
-                            Spacer(Modifier.height(5.dp))
-                            CapsLabel(cat.label, color = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary, fontSize = 11.sp)
+                            val twoLines = '\n' in cat.railLabel
+                            Icon(
+                                cat.icon, null,
+                                tint = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary,
+                                modifier = Modifier.size(if (twoLines) 20.dp else 22.dp)
+                            )
+                            Spacer(Modifier.height(if (twoLines) 3.dp else 5.dp))
+                            if (twoLines) {
+                                Text(
+                                    text = cat.railLabel.uppercase(),
+                                    color = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    lineHeight = 11.sp,
+                                    fontFamily = ArchivoCondensedFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.5.sp,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else {
+                                CapsLabel(cat.railLabel, color = if (selected) ZorinColors.OnSignal else ZorinColors.TextSecondary, fontSize = 11.sp)
+                            }
                         }
                     }
                 }

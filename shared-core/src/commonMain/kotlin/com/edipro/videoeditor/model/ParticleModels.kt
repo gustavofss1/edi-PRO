@@ -73,6 +73,22 @@ enum class ParticleType(
     )
 }
 
+/**
+ * Emitter placement at one instant, in canvas pixels (the renderers pass a `(localMs) -> ParticleEmitterPose`
+ * callback to the particle simulation; see ai/ParticleTrackResolver.emitterPoseAt).
+ */
+data class ParticleEmitterPose(
+    /** Emitter centre, canvas px. */
+    val x: Float,
+    val y: Float,
+    /** Size/spread multiplier (layer scale × tracked-object scale). */
+    val scale: Float = 1f,
+    /** Added to [ParticleEmitterConfig.directionDeg] (layer rotation + tracked rotation delta). */
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f,
+    val visible: Boolean = true
+)
+
 /** Which point of a tracked hand the emitter sticks to; [POINT] is a generic object or an offset on the hand. */
 enum class ParticleAnchor(val label: String, val landmarkIndex: Int) {
     PALM_CENTER("Palma", -1),

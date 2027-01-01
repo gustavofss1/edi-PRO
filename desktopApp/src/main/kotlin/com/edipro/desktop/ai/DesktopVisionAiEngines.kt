@@ -4,11 +4,15 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import com.edipro.desktop.media.DesktopMediaEngine
+import com.edipro.desktop.media.DesktopRelightDepth
 import com.edipro.desktop.platform.DesktopPaths
 import com.edipro.videoeditor.ai.AutoReframeMath
 import com.edipro.videoeditor.ai.DetectedFaceBox
 import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DRenderer
+import com.edipro.videoeditor.ai.RelightAnalysisPlan
+import com.edipro.videoeditor.ai.RelightCachePolicy
+import com.edipro.videoeditor.ai.RelightDepthRangeStabilizer
 import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.BackgroundCutoutData
 import com.edipro.videoeditor.model.BgRemovalModelVariant
@@ -76,9 +80,25 @@ object DesktopVisionHelpers {
         return img
     }
 
+    /** Outcome of one FFmpeg frame extraction: the frames written, FFmpeg's exit code and the tail of its log. */
+    class FrameExtraction(val frames: List<File>, val exitCode: Int, val log: String) {
+        val failed: Boolean get() = exitCode != 0
+
+        /** User-facing explanation of a failed extraction. */
+        fun failureMessage(): String {
+            val detail = log.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.lastOrNull()
+            return if (detail.isNullOrBlank()) {
+                "O FFmpeg não conseguiu extrair os quadros do vídeo (código $exitCode)."
+            } else {
+                "O FFmpeg não conseguiu extrair os quadros do vídeo (código $exitCode): ${detail.take(240)}"
+            }
+        }
+    }
+
     /**
      * Single-pass FFmpeg sequential frame extractor — 10x faster on Intel Core i3 than per-frame seeking
-     * and avoids B-frame seek glitches completely.
+     * and avoids B-frame seek glitches completely. Throws with FFmpeg's message when it fails without producing a
+     * single frame; a partial extraction returns the frames it managed to write.
      */
     suspend fun extractSequenceFrames(
         sourceFile: File,
@@ -88,7 +108,22 @@ object DesktopVisionHelpers {
         maxDim: Int,
         maxFrames: Int,
         outDir: File
-    ): List<File> = withContext(Dispatchers.IO) {
+    ): List<File> {
+        val result = extractSequenceFramesDetailed(sourceFile, trimStartMs, trimEndMs, fps, maxDim, maxFrames, outDir)
+        if (result.failed && result.frames.isEmpty()) throw IllegalStateException(result.failureMessage())
+        return result.frames
+    }
+
+    /** [extractSequenceFrames] with FFmpeg's exit code and log, for callers that report coverage problems. */
+    suspend fun extractSequenceFramesDetailed(
+        sourceFile: File,
+        trimStartMs: Long,
+        trimEndMs: Long,
+        fps: Int,
+        maxDim: Int,
+        maxFrames: Int,
+        outDir: File
+    ): FrameExtraction = withContext(Dispatchers.IO) {
         outDir.mkdirs()
         val safeStart = minOf(trimStartMs, trimEndMs).coerceAtLeast(0L)
         val safeEnd = maxOf(trimStartMs, trimEndMs).coerceAtLeast(safeStart + 250L)
@@ -105,15 +140,17 @@ object DesktopVisionHelpers {
             File(outDir, "frame_%05d.jpg").absolutePath
         )
         val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-        try {
-            proc.inputStream.readBytes()
-            proc.waitFor()
+        val (exitCode, log) = try {
+            val bytes = proc.inputStream.readBytes()
+            val code = proc.waitFor()
+            code to String(bytes, Charsets.UTF_8).takeLast(4000)
         } finally {
             if (proc.isAlive) proc.destroyForcibly()
         }
-        outDir.listFiles { f -> f.isFile && f.name.startsWith("frame_") && f.name.endsWith(".jpg") }
+        val frames = outDir.listFiles { f -> f.isFile && f.name.startsWith("frame_") && f.name.endsWith(".jpg") }
             ?.sortedBy { it.name }
             ?: emptyList()
+        FrameExtraction(frames, exitCode, log)
     }
 }
 
@@ -669,11 +706,56 @@ class DesktopRifeEngine(
 
 /**
  * 8. Depth Anything V2 Small (INT8/FP16) ONNX 3D Relight Depth Analyzer on Desktop.
+ *
+ * Depth is stored as 16-bit PNGs ([DesktopRelightDepth.writeDepthPng]). Videos are analysed over the whole trimmed
+ * clip (the analysis fps drops for long clips instead of cutting the end), the depth range is stabilised over time
+ * so the relief does not pulse, and unreadable frames repeat the previous depth so indices stay aligned with time.
  */
 class DesktopRelightEngine(
     private val models: DesktopModelManager,
     private val cacheRoot: File = File(DesktopPaths.aiCacheDir, "ai_relight").apply { mkdirs() }
 ) {
+    companion object {
+        /** Inference size (long side) for photos and video frames: the detail the renderer needs when zoomed in. */
+        const val PHOTO_INFER_DIM = 518
+        const val VIDEO_INFER_DIM = 518
+
+        /**
+         * Inference size for long clips (more frames than [RelightAnalysisPlan.TARGET_MAX_FRAMES] even at the minimum
+         * fps): ~1.7x faster and ~1.7x smaller depth files, the size Android uses for every video.
+         */
+        const val VIDEO_INFER_DIM_LONG = 392
+
+        /** Long side of the frames FFmpeg extracts for the analysis (larger than the inference size). */
+        const val VIDEO_FRAME_MAX_DIM = 720
+
+        /** Absolute safety cap (5 min at 12 fps). */
+        const val HARD_MAX_FRAMES = 3600
+
+        /** Analysis fps covering the whole clip (see [RelightAnalysisPlan.fps]). */
+        fun analysisFps(selectedFps: Int, durationMs: Long): Int = RelightAnalysisPlan.fps(selectedFps, durationMs)
+
+        /** Frames needed to cover the clip at [fps], capped at [HARD_MAX_FRAMES]. */
+        fun analysisFrameBudget(fps: Int, durationMs: Long): Int =
+            RelightAnalysisPlan.frameCount(fps, durationMs, HARD_MAX_FRAMES)
+
+        /** Inference size of a video analysis with [frameBudget] frames. */
+        fun videoInferDim(frameBudget: Int): Int =
+            if (frameBudget > RelightAnalysisPlan.TARGET_MAX_FRAMES) VIDEO_INFER_DIM_LONG else VIDEO_INFER_DIM
+
+        /** Short pt-BR estimate of the time left ("faltam ~3 min"), or "" before there is enough data. */
+        fun remainingLabel(done: Int, total: Int, elapsedMs: Long): String {
+            if (done < 2 || total <= done || elapsedMs <= 0L) return ""
+            val leftMs = elapsedMs.toDouble() / done * (total - done)
+            val sec = (leftMs / 1000.0).toLong()
+            return when {
+                sec < 60 -> " · faltam ~${maxOf(5L, (sec + 4) / 5 * 5)} s"
+                sec < 3600 -> " · faltam ~${(sec + 30) / 60} min"
+                else -> " · faltam ~${sec / 3600} h ${((sec % 3600) + 30) / 60} min"
+            }
+        }
+    }
+
     suspend fun analyzePhotoDepth(
         clipId: String,
         sourceFile: File,
@@ -692,15 +774,17 @@ class DesktopRelightEngine(
             onProgress(0.28f, "Carregando ${variant.shortLabel} ONNX...")
             val ortEnv = OrtEnvironment.getEnvironment()
             val opts = DesktopOrtOptions.create(intraThreads = 2)
-            val (depthGrid, dw, dh) = ortEnv.createSession(models.relightDepthFile(variant).absolutePath, opts).use { session ->
+            val (rawDepth, dw, dh) = ortEnv.createSession(models.relightDepthFile(variant).absolutePath, opts).use { session ->
                 onProgress(0.55f, "Estimando profundidade 3D da cena...")
-                inferDepthMap(ortEnv, session, srgb, maxInferDim = 518)
+                inferRawDepth(ortEnv, session, srgb, maxInferDim = PHOTO_INFER_DIM)
             }
+            val depthGrid = Relight3DRenderer.normalizeAndSmoothDepth(rawDepth, dw, dh)
 
             onProgress(0.85f, "Salvando mapa de profundidade 3D...")
             val outDir = File(cacheRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
+            runCatching { DesktopRelightDepth.sweepAnalysisCache(cacheRoot, setOf(outDir.name)) }
             val depthFile = File(outDir, "depth_photo.png")
-            saveDepthPng(depthGrid, dw, dh, depthFile)
+            DesktopRelightDepth.writeDepthPng(depthGrid, dw, dh, depthFile)
 
             val base = existingConfig ?: RelightData(lights = RelightPreset.STUDIO_FACE.createLights())
             onProgress(1f, "Mapa 3D pronto! Arraste as luzes no vídeo.")
@@ -736,46 +820,71 @@ class DesktopRelightEngine(
         if (!models.isRelightDepthReady(variant)) {
             return@withContext Result.failure(IllegalStateException("Baixe o modelo ${variant.shortLabel} primeiro."))
         }
-        val safeFps = fps.coerceIn(12, 30)
         val safeStart = minOf(trimStartMs, trimEndMs).coerceAtLeast(0L)
+        val safeEnd = maxOf(trimStartMs, trimEndMs).coerceAtLeast(safeStart + 250L)
+        val durationMs = safeEnd - safeStart
+        val safeFps = analysisFps(fps, durationMs)
+        val frameBudget = analysisFrameBudget(safeFps, durationMs)
         val seqDir = File(cacheRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
-        val tmpDir = File(seqDir, "_tmp_src").apply { mkdirs() }
+        val tmpDir = File(seqDir, RelightCachePolicy.TEMP_FOLDER_NAME).apply { mkdirs() }
+        runCatching { DesktopRelightDepth.sweepAnalysisCache(cacheRoot, setOf(seqDir.name)) }
+        val inferDim = videoInferDim(frameBudget)
         try {
-            onProgress(0.05f, "Extraindo quadros do vídeo (${safeFps}fps)...")
-            val srcFiles = DesktopVisionHelpers.extractSequenceFrames(
-                sourceFile, safeStart, trimEndMs, safeFps, maxDim = 720, maxFrames = 360, outDir = tmpDir
+            onProgress(0.05f, "Extraindo quadros do vídeo (${safeFps} fps)...")
+            val extraction = DesktopVisionHelpers.extractSequenceFramesDetailed(
+                sourceFile, safeStart, safeEnd, safeFps,
+                maxDim = VIDEO_FRAME_MAX_DIM, maxFrames = frameBudget, outDir = tmpDir
             )
+            val srcFiles = extraction.frames
             if (srcFiles.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Não foi possível extrair quadros do vídeo."))
+                val message = if (extraction.failed) extraction.failureMessage() else "Não foi possível extrair quadros do vídeo."
+                return@withContext Result.failure(IllegalStateException(message))
             }
 
             onProgress(0.10f, "Carregando ${variant.shortLabel} ONNX...")
             val ortEnv = OrtEnvironment.getEnvironment()
-            val opts = DesktopOrtOptions.create(intraThreads = 2)
-            var written = 0
+            val opts = DesktopOrtOptions.create(intraThreads = 4)
+            val stabilizer = RelightDepthRangeStabilizer(radiusFrames = RelightAnalysisPlan.stabilizerRadius(safeFps))
+            var pendingLeadingFailures = 0
+            var goodFrames = 0
+
+            fun store(frames: List<RelightDepthRangeStabilizer.Frame>) {
+                for (f in frames) {
+                    val name = String.format(Locale.US, "depth_%05d.png", f.index)
+                    DesktopRelightDepth.writeDepthPng(f.depth01, f.width, f.height, File(seqDir, name))
+                }
+            }
 
             ortEnv.createSession(models.relightDepthFile(variant).absolutePath, opts).use { session ->
+                val loopStart = System.currentTimeMillis()
                 srcFiles.forEachIndexed { i, frameFile ->
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     val p = 0.12f + 0.86f * (i.toFloat() / srcFiles.size.toFloat())
-                    onProgress(p, "Mapeando profundidade 3D (${i + 1}/${srcFiles.size} a ${safeFps}fps)...")
-                    val img = runCatching { ImageIO.read(frameFile) }.getOrNull() ?: return@forEachIndexed
-                    val srgb = DesktopMediaEngine.toArgb(img)
-                    val idxName = String.format(Locale.US, "%05d", written)
-                    DesktopMediaEngine.saveJpeg(srgb, File(seqDir, "src_$idxName.jpg"))
-                    val (depthGrid, dw, dh) = inferDepthMap(ortEnv, session, srgb, maxInferDim = 322)
-                    saveDepthPng(depthGrid, dw, dh, File(seqDir, "depth_$idxName.png"))
-                    written++
+                    val eta = remainingLabel(i, srcFiles.size, System.currentTimeMillis() - loopStart)
+                    onProgress(p, "Mapeando profundidade 3D (${i + 1}/${srcFiles.size} a ${safeFps} fps)$eta")
+                    val img = runCatching { ImageIO.read(frameFile) }.getOrNull()
+                    if (img == null) {
+                        // Keep indices aligned with time: repeat the previous depth (or the first good one later).
+                        if (stabilizer.hasFrame) store(stabilizer.pushRepeat()) else pendingLeadingFailures++
+                        return@forEachIndexed
+                    }
+                    val (rawDepth, dw, dh) = inferRawDepth(ortEnv, session, DesktopMediaEngine.toArgb(img), maxInferDim = inferDim)
+                    repeat(pendingLeadingFailures + 1) { store(stabilizer.push(rawDepth, dw, dh)) }
+                    pendingLeadingFailures = 0
+                    goodFrames++
+                    frameFile.delete()
                 }
+                if (goodFrames > 0) store(stabilizer.finish())
             }
             tmpDir.deleteRecursively()
-            if (written == 0) {
+            if (goodFrames == 0) {
                 seqDir.deleteRecursively()
                 return@withContext Result.failure(IllegalStateException("Nenhum quadro 3D pôde ser processado."))
             }
+            val frameCount = stabilizer.pushedCount
 
             val base = existingConfig ?: RelightData(lights = RelightPreset.STUDIO_FACE.createLights())
-            onProgress(1f, "Profundidade 3D pronta ($written quadros a ${safeFps}fps)!")
+            onProgress(1f, "Profundidade 3D pronta ($frameCount quadros a ${safeFps} fps)!")
             Result.success(
                 base.copy(
                     enabled = true,
@@ -785,7 +894,7 @@ class DesktopRelightEngine(
                     depthImagePath = null,
                     frameDir = seqDir.absolutePath,
                     frameFps = safeFps,
-                    frameCount = written,
+                    frameCount = frameCount,
                     startFrameIndex = 0,
                     sourceTrimStartMs = safeStart
                 )
@@ -801,7 +910,8 @@ class DesktopRelightEngine(
         }
     }
 
-    private fun inferDepthMap(ortEnv: OrtEnvironment, session: OrtSession, img: BufferedImage, maxInferDim: Int): Triple<FloatArray, Int, Int> {
+    /** Runs the depth model on [img] (resized to a multiple of 14, long side [maxInferDim]); returns the raw output. */
+    private fun inferRawDepth(ortEnv: OrtEnvironment, session: OrtSession, img: BufferedImage, maxInferDim: Int): Triple<FloatArray, Int, Int> {
         val (inW, inH) = Relight3DRenderer.computeDepthInferenceSize(img.width, img.height, maxInferDim)
         val resized = DesktopVisionHelpers.resizeArgb(img, inW, inH)
         val pixels = DesktopVisionHelpers.getPixels(resized)
@@ -816,17 +926,10 @@ class DesktopRelightEngine(
                 val fb = outTensor.floatBuffer
                 val rawDepth = FloatArray(fb.remaining())
                 fb.get(rawDepth)
-                return Triple(Relight3DRenderer.normalizeAndSmoothDepth(rawDepth, outW, outH), outW, outH)
+                if (rawDepth.size < outW * outH) throw IllegalStateException("Saída inesperada do modelo de profundidade.")
+                return Triple(rawDepth, outW, outH)
             }
         }
-    }
-
-    private fun saveDepthPng(depth: FloatArray, w: Int, h: Int, target: File) {
-        val px = IntArray(w * h) { i ->
-            val v = (depth[i].coerceIn(0f, 1f) * 255f).roundToInt()
-            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-        }
-        DesktopMediaEngine.savePng(DesktopVisionHelpers.fromPixels(px, w, h), target)
     }
 }
 

@@ -1,0 +1,451 @@
+package com.edipro.desktop.media
+
+import com.edipro.videoeditor.ai.Relight3DRenderer
+import com.edipro.videoeditor.ai.RelightCachePolicy
+import com.edipro.videoeditor.ai.RelightDepthCodec
+import com.edipro.videoeditor.ai.RelightDepthField
+import com.edipro.videoeditor.ai.RelightDepthGrid
+import com.edipro.videoeditor.ai.RelightDepthOps
+import com.edipro.videoeditor.ai.RelightParallelFor
+import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.RelightDepthRequest
+import java.awt.image.BufferedImage
+import java.awt.image.IndexColorModel
+import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
+import javax.imageio.ImageIO
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Desktop side of the 3D relight depth: PNG reading / writing with [RelightDepthCodec], caches of decoded grids and
+ * prepared fields, and band-parallel rendering.
+ */
+object DesktopRelightDepth {
+
+    private const val GRID_CACHE_BYTES = 64L * 1024L * 1024L
+    private const val FIELD_CACHE_BYTES = 112L * 1024L * 1024L
+    private const val BLEND_STEPS = 64
+    private const val FALLBACK_LONG_SIDE = 192
+
+    // ------------------------------------------------------------------ PNG I/O
+
+    /**
+     * Writes a normalized depth grid as a 16-bit depth PNG: an ordinary 8-bit RGB PNG with `R = hi, G = lo, B = hi`
+     * ([RelightDepthCodec]).
+     */
+    fun writeDepthPng(depth01: FloatArray, width: Int, height: Int, target: File) {
+        require(width > 0 && height > 0 && depth01.size >= width * height) { "Invalid depth grid" }
+        val img = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        img.setRGB(0, 0, width, height, RelightDepthCodec.encodeToArgb(depth01), 0, width)
+        target.parentFile?.mkdirs()
+        if (!ImageIO.write(img, "png", target)) throw IllegalStateException("Sem codificador PNG para salvar a profundidade.")
+    }
+
+    /**
+     * Decodes a depth PNG (new 16-bit RGB layout or legacy 8-bit gray) straight from the raster samples, so no colour
+     * or gamma conversion can touch the values. Returns null when the file cannot be read.
+     */
+    fun readDepthPng(file: File): RelightDepthGrid? {
+        val img = runCatching { ImageIO.read(file) }.getOrNull() ?: return null
+        return decodeDepthImage(img)
+    }
+
+    /** See [readDepthPng]. */
+    fun decodeDepthImage(img: BufferedImage): RelightDepthGrid? {
+        val w = img.width
+        val h = img.height
+        if (w <= 0 || h <= 0) return null
+        val raster = img.raster
+        val bands = raster.numBands
+        val n = w * h
+        val values: FloatArray = when {
+            img.colorModel is IndexColorModel -> {
+                val px = IntArray(n)
+                img.getRGB(0, 0, w, h, px, 0, w)
+                RelightDepthCodec.decodeArgb(px)
+            }
+            bands == 1 -> {
+                val samples = IntArray(n)
+                raster.getSamples(0, 0, w, h, 0, samples)
+                val bits = raster.sampleModel.getSampleSize(0)
+                if (bits > 8) {
+                    FloatArray(n) { RelightDepthCodec.decodeGray16(samples[it]) }
+                } else {
+                    FloatArray(n) { RelightDepthCodec.decodeGray8(samples[it]) }
+                }
+            }
+            bands == 2 -> {
+                // Gray + alpha: the gray band carries the depth.
+                val samples = IntArray(n)
+                raster.getSamples(0, 0, w, h, 0, samples)
+                val bits = raster.sampleModel.getSampleSize(0)
+                if (bits > 8) {
+                    FloatArray(n) { RelightDepthCodec.decodeGray16(samples[it]) }
+                } else {
+                    FloatArray(n) { RelightDepthCodec.decodeGray8(samples[it]) }
+                }
+            }
+            else -> {
+                val bits = raster.sampleModel.getSampleSize(0)
+                val red = IntArray(n)
+                raster.getSamples(0, 0, w, h, 0, red)
+                if (bits > 8) {
+                    // A true 16-bit RGB PNG (not written by the app): the red band is the value.
+                    FloatArray(n) { RelightDepthCodec.decodeGray16(red[it]) }
+                } else {
+                    val green = IntArray(n)
+                    raster.getSamples(0, 0, w, h, 1, green)
+                    RelightDepthCodec.decodePlanes(red, green)
+                }
+            }
+        }
+        return RelightDepthGrid(w, h, values)
+    }
+
+    // ------------------------------------------------------------------ caches
+
+    private class ByteLru<K, V>(private val maxBytes: Long, private val sizeOf: (V) -> Long) {
+        private val map = LinkedHashMap<K, V>(32, 0.75f, true)
+        private var bytes = 0L
+
+        @Synchronized
+        fun get(key: K): V? = map[key]
+
+        @Synchronized
+        fun put(key: K, value: V) {
+            map.put(key, value)?.let { bytes -= sizeOf(it) }
+            bytes += sizeOf(value)
+            val it = map.entries.iterator()
+            while (bytes > maxBytes && map.size > 1 && it.hasNext()) {
+                val eldest = it.next()
+                if (eldest.key == key) continue
+                bytes -= sizeOf(eldest.value)
+                it.remove()
+            }
+        }
+
+        @Synchronized
+        fun clear() {
+            map.clear()
+            bytes = 0L
+        }
+    }
+
+    private data class GridKey(val path: String, val modified: Long, val length: Long)
+
+    private data class FieldKey(
+        val a: GridKey,
+        val b: GridKey?,
+        val blendStep: Int,
+        val cropL: Int,
+        val cropT: Int,
+        val cropR: Int,
+        val cropB: Int,
+        val flipH: Boolean,
+        val flipV: Boolean,
+        val turns: Int,
+        val sourceW: Int,
+        val sourceH: Int,
+        val width: Int,
+        val height: Int,
+        val relief: Int,
+        val maxWorking: Int,
+        val guideHash: Int
+    )
+
+    private data class FallbackKey(val width: Int, val height: Int, val relief: Int, val maxWorking: Int, val guideHash: Int)
+
+    private val gridCache = ByteLru<GridKey, RelightDepthGrid>(GRID_CACHE_BYTES) { it.byteSize }
+    private val fieldCache = ByteLru<Any, RelightDepthField>(FIELD_CACHE_BYTES) { it.byteSize }
+
+    /** Drops every cached grid and field (for example after a project is closed). */
+    fun clearCaches() {
+        gridCache.clear()
+        fieldCache.clear()
+    }
+
+    private fun gridKey(path: String): GridKey? {
+        val f = File(path)
+        if (!f.isFile) return null
+        return GridKey(f.absolutePath, f.lastModified(), f.length())
+    }
+
+    /** Decoded depth grid of [path] (cached by path, modification time and size), or null when unreadable. */
+    fun loadGrid(path: String): RelightDepthGrid? {
+        val key = gridKey(path) ?: return null
+        gridCache.get(key)?.let { return it }
+        val grid = readDepthPng(File(key.path)) ?: return null
+        gridCache.put(key, grid)
+        markFolderUsed(File(key.path).parentFile)
+        return grid
+    }
+
+    // ------------------------------------------------------------------ analysis cache housekeeping
+
+    private val usedFolders = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Refreshes the time of an analysis folder the first time it is read in this session (see [RelightCachePolicy]). */
+    private fun markFolderUsed(folder: File?) {
+        if (folder == null) return
+        if (usedFolders.add(folder.absolutePath)) runCatching { folder.setLastModified(System.currentTimeMillis()) }
+    }
+
+    /**
+     * Removes leftovers of interrupted analyses and, above [budgetBytes], the least recently used analysis folders under
+     * [root] (see [RelightCachePolicy]); [protectedNames] are never touched. Returns the number of folders removed.
+     */
+    fun sweepAnalysisCache(
+        root: File,
+        protectedNames: Set<String>,
+        budgetBytes: Long = RelightCachePolicy.DESKTOP_BUDGET_BYTES,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        val folders = root.listFiles { f -> f.isDirectory } ?: return 0
+        val entries = ArrayList<RelightCachePolicy.Entry>(folders.size)
+        for (folder in folders) {
+            var size = 0L
+            var hasDepth = false
+            folder.walkTopDown().forEach { f ->
+                if (f.isFile) {
+                    size += f.length()
+                    if (!hasDepth && f.parentFile == folder && RelightCachePolicy.isDepthFrameName(f.name)) hasDepth = true
+                }
+            }
+            entries.add(RelightCachePolicy.Entry(folder.name, size, folder.lastModified(), hasDepth))
+            // A scratch folder left inside a finished analysis (the process died before deleting it).
+            val tmp = File(folder, RelightCachePolicy.TEMP_FOLDER_NAME)
+            if (hasDepth && folder.name !in protectedNames && tmp.isDirectory &&
+                nowMs - tmp.lastModified() > RelightCachePolicy.STALE_INCOMPLETE_MS
+            ) {
+                runCatching { tmp.deleteRecursively() }
+            }
+        }
+        val doomed = RelightCachePolicy.selectForDeletion(entries, nowMs, budgetBytes, protectedNames)
+        var removed = 0
+        for (name in doomed) {
+            val f = File(root, name)
+            if (runCatching { f.deleteRecursively() }.getOrDefault(false)) {
+                removed++
+                usedFolders.remove(f.absolutePath)
+            }
+        }
+        return removed
+    }
+
+    /**
+     * Raw depth for [request]: both frames decoded, blended in time and oriented like the picture. Null when the
+     * first frame cannot be read (a missing second frame falls back to the first).
+     */
+    fun resolveGrid(request: RelightDepthRequest): RelightDepthGrid? {
+        val a = loadGrid(request.pathA) ?: return null
+        val blended = if (request.isBlended) {
+            val b = loadGrid(request.pathB)
+            if (b != null) RelightDepthOps.blend(a, b, quantizedBlend(request.blend)) else a
+        } else {
+            a
+        }
+        return RelightDepthOps.orient(
+            grid = blended,
+            crop = request.crop,
+            flipH = request.flipHorizontal,
+            flipV = request.flipVertical,
+            rotateQuarterTurns = request.rotateQuarterTurns,
+            sourceWidth = request.sourceWidth,
+            sourceHeight = request.sourceHeight
+        )
+    }
+
+    private fun quantizedBlend(t: Float): Float = (t.coerceIn(0f, 1f) * BLEND_STEPS).roundToInt() / BLEND_STEPS.toFloat()
+
+    /**
+     * Prepared field for relighting [guidePixels] (`width * height`, ARGB, already oriented) with the depth of
+     * [request]. Cached: repainting the same frame (paused preview, zoom, slider drags) reuses it. Falls back to a
+     * synthetic portrait depth when the request is null or its depth cannot be read.
+     */
+    fun preparedField(
+        request: RelightDepthRequest?,
+        guidePixels: IntArray,
+        width: Int,
+        height: Int,
+        reliefStrength: Float,
+        maxWorkingLongSide: Int = Relight3DRenderer.DEFAULT_MAX_WORKING_LONG_SIDE
+    ): RelightDepthField {
+        val reliefQ = (reliefStrength * 1000f).roundToInt()
+        val guideHash = sampleHash(guidePixels, width, height)
+        if (request != null) {
+            val ka = gridKey(request.pathA)
+            if (ka != null) {
+                val kb = if (request.isBlended) gridKey(request.pathB) else null
+                val crop = request.crop
+                val key = FieldKey(
+                    a = ka,
+                    b = kb,
+                    blendStep = if (kb != null) (request.blend.coerceIn(0f, 1f) * BLEND_STEPS).roundToInt() else 0,
+                    cropL = (crop.left * 10000f).roundToInt(),
+                    cropT = (crop.top * 10000f).roundToInt(),
+                    cropR = (crop.right * 10000f).roundToInt(),
+                    cropB = (crop.bottom * 10000f).roundToInt(),
+                    flipH = request.flipHorizontal,
+                    flipV = request.flipVertical,
+                    turns = request.rotateQuarterTurns,
+                    sourceW = request.sourceWidth,
+                    sourceH = request.sourceHeight,
+                    width = width,
+                    height = height,
+                    relief = reliefQ,
+                    maxWorking = maxWorkingLongSide,
+                    guideHash = guideHash
+                )
+                fieldCache.get(key)?.let { return it }
+                val grid = resolveGrid(request)
+                if (grid != null) {
+                    val field = Relight3DRenderer.prepareDepthField(
+                        grid.values, grid.width, grid.height, guidePixels, width, height, reliefStrength, maxWorkingLongSide,
+                        parallel = fieldParallel
+                    )
+                    fieldCache.put(key, field)
+                    return field
+                }
+            }
+        }
+        val fbKey = FallbackKey(width, height, reliefQ, maxWorkingLongSide, guideHash)
+        fieldCache.get(fbKey)?.let { return it }
+        val field = fallbackField(guidePixels, width, height, reliefStrength, maxWorkingLongSide)
+        fieldCache.put(fbKey, field)
+        return field
+    }
+
+    /** Synthetic portrait depth (used before the AI analysis exists) turned into a field. */
+    private fun fallbackField(
+        guidePixels: IntArray,
+        width: Int,
+        height: Int,
+        reliefStrength: Float,
+        maxWorkingLongSide: Int
+    ): RelightDepthField {
+        val long = max(width, height)
+        val s = min(1f, FALLBACK_LONG_SIDE.toFloat() / long)
+        val dw = max(8, (width * s).roundToInt())
+        val dh = max(8, (height * s).roundToInt())
+        val smallPx = RelightDepthOps.grayThumbnail(guidePixels, width, height, dw, dh)
+        val synth = Relight3DRenderer.synthesizeFallbackDepth(smallPx, dw, dh)
+        return Relight3DRenderer.prepareDepthField(
+            synth, dw, dh, null, width, height, reliefStrength, maxWorkingLongSide, parallel = fieldParallel
+        )
+    }
+
+    /** Cheap content hash of ~1k pixels on a stride coprime with the width (cache key of prepared fields). */
+    private fun sampleHash(px: IntArray, w: Int, h: Int): Int {
+        val n = min(px.size, w * h)
+        if (n <= 0) return 0
+        var step = max(1, n / 1024)
+        while (step > 1 && gcd(step, w) != 1) step++
+        var hash = 31 * w + h
+        var i = step / 2
+        while (i < n) {
+            hash = hash * 31 + px[i]
+            i += step
+        }
+        return hash
+    }
+
+    private fun gcd(a: Int, b: Int): Int {
+        var x = a
+        var y = b
+        while (y != 0) {
+            val t = x % y
+            x = y
+            y = t
+        }
+        return x
+    }
+
+    // ------------------------------------------------------------------ parallel rendering
+
+    private const val POOL_THREAD_PREFIX = "edipro-relight-"
+    private val threadIds = AtomicInteger()
+    private val workers: Int = max(1, Runtime.getRuntime().availableProcessors())
+    private val pool: ExecutorService = Executors.newFixedThreadPool(workers, ThreadFactory { r ->
+        Thread(r, "$POOL_THREAD_PREFIX${threadIds.incrementAndGet()}").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    })
+
+    /**
+     * Runs the passes of [Relight3DRenderer.prepareDepthField] on the relight pool: the calling thread takes the first
+     * chunk and waits for the others. From a pool thread everything runs inline (no task ever waits on its own pool).
+     * The field is identical to a single-threaded one.
+     */
+    internal val fieldParallel = RelightParallelFor { tasks, body ->
+        if (tasks <= 1 || workers <= 1 || Thread.currentThread().name.startsWith(POOL_THREAD_PREFIX)) {
+            for (t in 0 until tasks) body(t)
+        } else {
+            val futures = ArrayList<Future<*>>(tasks - 1)
+            for (t in 1 until tasks) futures.add(pool.submit(Callable { body(t) }))
+            var failure: Throwable? = null
+            try {
+                body(0)
+            } catch (t: Throwable) {
+                failure = t
+            }
+            for (f in futures) {
+                try {
+                    f.get()
+                } catch (t: Throwable) {
+                    if (failure == null) failure = t.cause ?: t
+                }
+            }
+            failure?.let { throw it }
+        }
+    }
+
+    /**
+     * Relights [srcPixels] with [field] using every core: the frame is split in row bands rendered concurrently
+     * (bit-identical to a single-threaded render).
+     */
+    fun relightParallel(
+        srcPixels: IntArray,
+        width: Int,
+        height: Int,
+        field: RelightDepthField,
+        config: RelightData,
+        localOutputTimeMs: Long,
+        lightsOnly: Boolean = false
+    ): IntArray {
+        val n = width * height
+        val dst = srcPixels.copyOf()
+        if (n <= 0 || !config.enabled) return dst
+        val bands = if (workers <= 1 || n < 64 * 1024) 1 else min(workers * 2, max(1, height / 16))
+        if (bands <= 1) {
+            Relight3DRenderer.relightRowsInto(dst, srcPixels, width, height, field, config, localOutputTimeMs, lightsOnly, 0, height)
+            return dst
+        }
+        val futures = ArrayList<Future<*>>(bands)
+        for (b in 0 until bands) {
+            val r0 = (height.toLong() * b / bands).toInt()
+            val r1 = (height.toLong() * (b + 1) / bands).toInt()
+            if (r1 <= r0) continue
+            futures.add(pool.submit(Callable {
+                Relight3DRenderer.relightRowsInto(dst, srcPixels, width, height, field, config, localOutputTimeMs, lightsOnly, r0, r1)
+            }))
+        }
+        var failure: Throwable? = null
+        for (f in futures) {
+            try {
+                f.get()
+            } catch (t: Throwable) {
+                if (failure == null) failure = t.cause ?: t
+            }
+        }
+        failure?.let { throw it }
+        return dst
+    }
+}

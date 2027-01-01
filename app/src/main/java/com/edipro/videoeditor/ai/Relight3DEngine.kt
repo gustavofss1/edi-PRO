@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.RelightDepthModelVariant
+import com.edipro.videoeditor.model.RelightDepthRequest
 import com.edipro.videoeditor.model.RelightLightType
 import com.edipro.videoeditor.model.RelightPreset
 import com.edipro.videoeditor.model.RelightTargetZone
@@ -24,6 +25,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.FloatBuffer
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -156,7 +158,7 @@ class Relight3DEngine(
     private val modelManager: RelightDepthModelManager
 ) {
     /**
-     * Runs Depth Anything V2 ONNX on a single photo and writes a lossless grayscale depth PNG.
+     * Runs Depth Anything V2 ONNX on a single photo and writes a lossless 16-bit depth PNG ([RelightDepthCodec]).
      */
     suspend fun analyzePhotoDepth(
         clipId: String,
@@ -179,13 +181,15 @@ class Relight3DEngine(
             val ortEnv = OrtEnvironment.getEnvironment()
             val opts = createSafeSessionOptions()
             val outDir = File(context.cacheDir, "ai_relight/${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
+            runCatching { AndroidRelightDepth.sweepAnalysisCache(outDir.parentFile ?: outDir, setOf(outDir.name)) }
             val depthFile = File(outDir, "depth_00000.png")
 
             ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
                 onProgress(0.55f, "Calculando mapa de profundidade 3D...")
-                val (depthGrid, dw, dh) = inferDepthMap(ortEnv, session, srgbBmp, maxInferDim = 448)
+                val (rawDepth, dw, dh) = inferRawDepth(ortEnv, session, srgbBmp, maxInferDim = PHOTO_INFER_DIM)
+                val depthGrid = Relight3DRenderer.normalizeAndSmoothDepth(rawDepth, dw, dh)
                 onProgress(0.85f, "Salvando mapa 3D...")
-                saveDepthPng(depthGrid, dw, dh, depthFile)
+                AndroidRelightDepth.writeDepthPng(depthGrid, dw, dh, depthFile)
             }
             srgbBmp.recycle()
 
@@ -230,13 +234,15 @@ class Relight3DEngine(
 
         val retriever = MediaMetadataRetriever()
         val seqDir = File(context.cacheDir, "ai_relight/${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
+        runCatching { AndroidRelightDepth.sweepAnalysisCache(seqDir.parentFile ?: seqDir, setOf(seqDir.name)) }
         try {
             retriever.setDataSource(context, sourceUri)
-            val safeFps = fps.coerceIn(12, 30)
             val safeStart = minOf(trimStartMs, trimEndMs).coerceAtLeast(0L)
             val safeEnd = maxOf(trimStartMs, trimEndMs).coerceAtLeast(safeStart + 250L)
             val durationMs = (safeEnd - safeStart).coerceAtLeast(250L)
-            val totalFrames = ((durationMs * safeFps) / 1000L).toInt().coerceIn(2, 360)
+            // Cover the whole trimmed clip: long clips get a lower analysis fps instead of losing their end.
+            val safeFps = RelightAnalysisPlan.fps(fps, durationMs)
+            val totalFrames = RelightAnalysisPlan.frameCount(safeFps, durationMs, VIDEO_HARD_MAX_FRAMES)
 
             val totalVideoDurMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.coerceAtLeast(safeEnd) ?: safeEnd
@@ -305,27 +311,35 @@ class Relight3DEngine(
                 }.getOrNull()
             }
 
-            var writtenFrames = 0
+            var goodFrames = 0
+            var pendingLeadingFailures = 0
             var lastGoodSrcFile: File? = null
-            var lastGoodDepthFile: File? = null
+            val stabilizer = RelightDepthRangeStabilizer(RelightAnalysisPlan.stabilizerRadius(safeFps))
+
+            fun frameName(prefix: String, index: Int, ext: String) = File(seqDir, "${prefix}_${String.format(Locale.US, "%05d", index)}.$ext")
+
+            fun storeDepth(frames: List<RelightDepthRangeStabilizer.Frame>) {
+                for (f in frames) AndroidRelightDepth.writeDepthPng(f.depth01, f.width, f.height, frameName("depth", f.index, "png"))
+            }
 
             try {
                 ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
                     for (i in 0 until totalFrames) {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
                         val p = 0.08f + 0.90f * (i.toFloat() / totalFrames.toFloat())
-                        onProgress(p, "Mapeando profundidade 3D (${i + 1}/$totalFrames a ${safeFps}fps)...")
+                        onProgress(p, "Mapeando profundidade 3D (${i + 1}/$totalFrames a ${safeFps} fps)...")
 
-                        val srcFile = File(seqDir, "src_${String.format("%05d", i)}.jpg")
-                        val depthFile = File(seqDir, "depth_${String.format("%05d", i)}.png")
-
+                        val srcFile = frameName("src", i, "jpg")
                         val rawFrame = decodeSequentialFrame(i)
                         if (rawFrame == null) {
-                            // Never leave missing frame gaps -> repeat last valid frame cleanly
-                            if (lastGoodSrcFile != null && lastGoodDepthFile != null) {
-                                lastGoodSrcFile.copyTo(srcFile, overwrite = true)
-                                lastGoodDepthFile.copyTo(depthFile, overwrite = true)
-                                writtenFrames++
+                            // Never leave gaps (indices are time): repeat the last good frame, or the first good one
+                            // once it arrives.
+                            val last = lastGoodSrcFile
+                            if (last != null) {
+                                last.copyTo(srcFile, overwrite = true)
+                                storeDepth(stabilizer.pushRepeat())
+                            } else {
+                                pendingLeadingFailures++
                             }
                             continue
                         }
@@ -339,26 +353,29 @@ class Relight3DEngine(
                             srgbFrame.compress(Bitmap.CompressFormat.JPEG, 92, fos)
                         }
 
-                        // Compact 322px (23*14) inference keeps video processing smooth & RAM low on S23
-                        val (depthGrid, dw, dh) = inferDepthMap(ortEnv, session, srgbFrame, maxInferDim = 322)
-                        saveDepthPng(depthGrid, dw, dh, depthFile)
+                        val (rawDepth, dw, dh) = inferRawDepth(ortEnv, session, srgbFrame, maxInferDim = VIDEO_INFER_DIM)
                         srgbFrame.recycle()
-
+                        for (k in i - pendingLeadingFailures until i) {
+                            srcFile.copyTo(frameName("src", k, "jpg"), overwrite = true)
+                        }
+                        repeat(pendingLeadingFailures + 1) { storeDepth(stabilizer.push(rawDepth, dw, dh)) }
+                        pendingLeadingFailures = 0
                         lastGoodSrcFile = srcFile
-                        lastGoodDepthFile = depthFile
-                        writtenFrames++
+                        goodFrames++
                     }
+                    if (goodFrames > 0) storeDepth(stabilizer.finish())
                 }
             } finally {
                 clearBatch()
             }
 
-            if (writtenFrames <= 0) {
+            if (goodFrames <= 0) {
                 return@withContext Result.failure(IllegalStateException("Não foi possível extrair quadros do vídeo."))
             }
+            val writtenFrames = stabilizer.pushedCount
 
             val base = existingConfig ?: RelightData(lights = RelightPreset.STUDIO_FACE.createLights())
-            onProgress(1.0f, "Profundidade 3D pronta ($writtenFrames quadros a ${safeFps}fps)!")
+            onProgress(1.0f, "Profundidade 3D pronta ($writtenFrames quadros a ${safeFps} fps)!")
             Result.success(
                 base.copy(
                     enabled = true,
@@ -384,7 +401,8 @@ class Relight3DEngine(
         }
     }
 
-    private fun inferDepthMap(
+    /** Runs the depth model on [srgbBitmap] (long side [maxInferDim], multiple of 14); returns the raw output. */
+    private fun inferRawDepth(
         ortEnv: OrtEnvironment,
         session: OrtSession,
         srgbBitmap: Bitmap,
@@ -416,24 +434,10 @@ class Relight3DEngine(
                 val fb = outTensor.floatBuffer
                 val rawDepth = FloatArray(fb.remaining())
                 fb.get(rawDepth)
-                val normDepth = Relight3DRenderer.normalizeAndSmoothDepth(rawDepth, outW, outH)
-                return Triple(normDepth, outW, outH)
+                if (rawDepth.size < outW * outH) throw IllegalStateException("Saída inesperada do modelo de profundidade.")
+                return Triple(rawDepth, outW, outH)
             }
         }
-    }
-
-    private fun saveDepthPng(depth01: FloatArray, w: Int, h: Int, file: File) {
-        val pixels = IntArray(w * h)
-        for (i in pixels.indices) {
-            val v = (depth01[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
-            pixels[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
-        }
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        bmp.setPixels(pixels, 0, w, 0, 0, w, h)
-        FileOutputStream(file).use { fos ->
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
-        }
-        bmp.recycle()
     }
 
     private fun decodeUriToBitmap(uri: Uri, maxDim: Int): Bitmap? {
@@ -485,58 +489,45 @@ class Relight3DEngine(
     }
 
     companion object {
+        /** Inference size (long side): photos get full detail, video frames a phone-friendly size. */
+        const val PHOTO_INFER_DIM = 518
+        const val VIDEO_INFER_DIM = 392
+
+        /** Safety cap of analysed video frames (2.5 min at 12 fps). */
+        const val VIDEO_HARD_MAX_FRAMES = 1800
+
         /**
          * Renders a single relit [Bitmap] given a source RGB [Bitmap] and optional saved depth PNG path.
          * Used identically by BOTH live PreviewViewport and full-res VideoExportEngine!
+         *
+         * [depthRequest] (frame pair + orientation of the picture) takes precedence over [depthPngPath]. Depth fields
+         * are cached, so repainting the same frame is cheap, and the lighting runs in parallel bands.
          */
         fun renderRelitBitmap(
             sourceBitmap: Bitmap,
             depthPngPath: String?,
             config: RelightData,
-            localOutputTimeMs: Long
+            localOutputTimeMs: Long,
+            depthRequest: RelightDepthRequest? = null
         ): Bitmap {
             val w = sourceBitmap.width.coerceAtLeast(1)
             val h = sourceBitmap.height.coerceAtLeast(1)
             val srcPixels = IntArray(w * h)
             sourceBitmap.getPixels(srcPixels, 0, w, 0, 0, w, h)
 
-            var depthW = 0
-            var depthH = 0
-            var depthGrid: FloatArray? = null
-
-            if (!depthPngPath.isNullOrBlank()) {
-                val depthBmp = runCatching { BitmapFactory.decodeFile(depthPngPath) }.getOrNull()
-                if (depthBmp != null) {
-                    depthW = depthBmp.width
-                    depthH = depthBmp.height
-                    val dPix = IntArray(depthW * depthH)
-                    depthBmp.getPixels(dPix, 0, depthW, 0, 0, depthW, depthH)
-                    depthBmp.recycle()
-                    val inv255 = 1f / 255f
-                    depthGrid = FloatArray(dPix.size) { idx -> (dPix[idx] and 0xFF) * inv255 }
-                }
-            }
-
-            if (depthGrid == null || depthW <= 0 || depthH <= 0) {
-                // Fast fallback pseudo-3D depth proxy at compact grid resolution
-                val proxyMax = 160
-                val scale = min(1f, proxyMax.toFloat() / max(w, h).toFloat())
-                depthW = (w * scale).roundToInt().coerceAtLeast(16)
-                depthH = (h * scale).roundToInt().coerceAtLeast(16)
-                val small = if (depthW == w && depthH == h) sourceBitmap else Bitmap.createScaledBitmap(sourceBitmap, depthW, depthH, true)
-                val smallPix = IntArray(depthW * depthH)
-                small.getPixels(smallPix, 0, depthW, 0, 0, depthW, depthH)
-                if (small !== sourceBitmap) small.recycle()
-                depthGrid = Relight3DRenderer.synthesizeFallbackDepth(smallPix, depthW, depthH)
-            }
-
-            val litPixels = Relight3DRenderer.relightPixels(
+            val request = depthRequest ?: depthPngPath?.takeIf { it.isNotBlank() }?.let { RelightDepthRequest(pathA = it) }
+            val field = AndroidRelightDepth.preparedField(
+                request = request,
+                guidePixels = srcPixels,
+                width = w,
+                height = h,
+                reliefStrength = config.reliefStrength
+            )
+            val litPixels = AndroidRelightDepth.relightParallel(
                 srcPixels = srcPixels,
                 width = w,
                 height = h,
-                depth01 = depthGrid,
-                depthW = depthW,
-                depthH = depthH,
+                field = field,
                 config = config,
                 localOutputTimeMs = localOutputTimeMs
             )

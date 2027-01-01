@@ -3,7 +3,6 @@ package com.edipro.desktop.media
 import com.edipro.desktop.fonts.DesktopFontCatalog
 import com.edipro.videoeditor.ai.AutoReframeMath
 import com.edipro.videoeditor.ai.EnhanceImageMath
-import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.ai.VisualFxProcessor
 import com.edipro.videoeditor.model.ColorManagementConfig
 import com.edipro.videoeditor.model.BlendModeType
@@ -26,6 +25,7 @@ import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.ReframeCameraPose
 import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.RelightDepthRequest
 import com.edipro.videoeditor.model.ReversePlaybackMath
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
@@ -70,11 +70,17 @@ import kotlin.math.sin
  */
 object DesktopFrameCompositor {
 
+    /**
+     * 3D relight of one (already oriented) frame. The depth comes from [depthRequest] (frame pair + orientation) or,
+     * for older callers, from [depthPngPath] as-is; without a readable depth a synthetic portrait depth is used so the
+     * lights still respond. Depth fields are cached and the lighting runs on every core.
+     */
     fun renderRelitBufferedImage(
         src: BufferedImage,
         depthPngPath: String?,
         config: RelightData,
-        localOutputTimeMs: Long
+        localOutputTimeMs: Long,
+        depthRequest: RelightDepthRequest? = null
     ): BufferedImage {
         val argbSrc = DesktopMediaEngine.toArgb(src)
         val w = argbSrc.width
@@ -82,40 +88,19 @@ object DesktopFrameCompositor {
         val srcPixels = IntArray(w * h)
         argbSrc.getRGB(0, 0, w, h, srcPixels, 0, w)
 
-        var depthMap: FloatArray? = null
-        var depthW = 0
-        var depthH = 0
-        if (!depthPngPath.isNullOrBlank()) {
-            val df = File(depthPngPath)
-            if (df.exists()) {
-                val depthImg = runCatching { ImageIO.read(df) }.getOrNull()
-                if (depthImg != null) {
-                    depthW = depthImg.width
-                    depthH = depthImg.height
-                    val dPx = IntArray(depthW * depthH)
-                    depthImg.getRGB(0, 0, depthW, depthH, dPx, 0, depthW)
-                    depthMap = FloatArray(dPx.size) { ((dPx[it] ushr 16) and 0xFF) / 255f }
-                }
-            }
-        }
-        if (depthMap == null) {
-            depthW = min(w, 192).coerceAtLeast(16)
-            depthH = min(h, 192).coerceAtLeast(16)
-            val small = DesktopMediaEngine.downscaleToArgb(argbSrc, max(depthW, depthH))
-            depthW = small.width
-            depthH = small.height
-            val sPx = IntArray(depthW * depthH)
-            small.getRGB(0, 0, depthW, depthH, sPx, 0, depthW)
-            depthMap = Relight3DRenderer.synthesizeFallbackDepth(sPx, depthW, depthH)
-        }
-
-        val outPixels = Relight3DRenderer.relightPixels(
+        val request = depthRequest ?: depthPngPath?.takeIf { it.isNotBlank() }?.let { RelightDepthRequest(pathA = it) }
+        val field = DesktopRelightDepth.preparedField(
+            request = request,
+            guidePixels = srcPixels,
+            width = w,
+            height = h,
+            reliefStrength = config.reliefStrength
+        )
+        val outPixels = DesktopRelightDepth.relightParallel(
             srcPixels = srcPixels,
             width = w,
             height = h,
-            depth01 = depthMap,
-            depthW = depthW,
-            depthH = depthH,
+            field = field,
             config = config,
             localOutputTimeMs = localOutputTimeMs
         )
@@ -159,7 +144,8 @@ object DesktopFrameCompositor {
         videoEffect: VideoEffectConfig = VideoEffectConfig(),
         mask: MaskConfig = MaskConfig(),
         localTimeMs: Long = 0L,
-        colorManagement: ColorManagementConfig = ColorManagementConfig()
+        colorManagement: ColorManagementConfig = ColorManagementConfig(),
+        relightDepthRequest: RelightDepthRequest? = null
     ): BufferedImage {
         var working = DesktopMediaEngine.toArgb(src)
         // LOG/HDR → Rec.709 + LUT first, so keying, relight and grading all see display-ready color.
@@ -183,7 +169,7 @@ object DesktopFrameCompositor {
             working = next
         }
         if (relight != null && relight.enabled) {
-            working = renderRelitBufferedImage(working, relightDepthPath, relight, localTimeMs)
+            working = renderRelitBufferedImage(working, relightDepthPath, relight, localTimeMs, relightDepthRequest)
         }
         if (enhance != null && enhance.hasColorAdjustments()) {
             working = renderEnhancedBufferedImage(working, enhance)
@@ -956,11 +942,11 @@ class DesktopVideoExportEngine {
                 ReversePlaybackMath.reframeLookupMs(state, clip, clipStartMs, localMs)
             )
 
-            val depthPath = relight?.let { rl ->
+            val depthRequest = relight?.let { rl ->
                 val lookup = if (clip.kind == MediaKind.VIDEO && rl.isVideoSequence) {
                     (clip.trimStartMs + srcOffsetMs - rl.sourceTrimStartMs).coerceAtLeast(0L)
                 } else 0L
-                rl.resolveDepthFramePath(lookup)
+                rl.resolveDepthRequest(lookup)
             }
             val upscalePath = enhance?.takeIf { it.hasUpscaledMedia() }?.let { en ->
                 val lookup = if (clip.kind == MediaKind.VIDEO && en.isVideoSequence) {
@@ -1031,12 +1017,20 @@ class DesktopVideoExportEngine {
                     src = oriented,
                     chromaKey = clip.chromaKey,
                     relight = relight,
-                    relightDepthPath = depthPath,
                     enhance = enhance,
                     videoEffect = clip.videoEffect,
                     mask = MaskConfig(),
                     localTimeMs = localMs,
-                    colorManagement = clip.colorManagement
+                    colorManagement = clip.colorManagement,
+                    // Same crop / flip / quarter turns as the picture, so the relief stays on the person.
+                    relightDepthRequest = depthRequest?.oriented(
+                        crop = pose.crop,
+                        flipHorizontal = pose.flipHorizontal,
+                        flipVertical = pose.flipVertical,
+                        rotateQuarterTurns = pose.rotateQuarterTurns,
+                        sourceWidth = rawImg.width,
+                        sourceHeight = rawImg.height
+                    )
                 )
                 val savedTx = AffineTransform(contentG.transform)
                 val savedComp = contentG.composite
@@ -1191,12 +1185,19 @@ class DesktopVideoExportEngine {
                     src = oriented,
                     chromaKey = item.chromaKey,
                     relight = relight,
-                    relightDepthPath = relight?.resolveDepthFramePath(dLookup),
                     enhance = enhance,
                     videoEffect = item.videoEffect,
                     mask = item.mask,
                     localTimeMs = localMs,
-                    colorManagement = item.colorManagement
+                    colorManagement = item.colorManagement,
+                    relightDepthRequest = relight?.resolveDepthRequest(dLookup)?.oriented(
+                        crop = pose.crop,
+                        flipHorizontal = pose.flipHorizontal,
+                        flipVertical = pose.flipVertical,
+                        rotateQuarterTurns = pose.rotateQuarterTurns,
+                        sourceWidth = rawImg.width,
+                        sourceHeight = rawImg.height
+                    )
                 )
             } else null
         }

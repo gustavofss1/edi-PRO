@@ -15,6 +15,7 @@ import com.edipro.videoeditor.model.ChromaKeyConfig
 import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.MaskConfig
 import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.RelightDepthRequest
 import com.edipro.videoeditor.model.VideoEffectConfig
 import com.edipro.videoeditor.model.VideoEnhanceData
 
@@ -153,7 +154,8 @@ object AndroidVisualFxHelper {
         videoEffect: VideoEffectConfig = VideoEffectConfig(),
         mask: MaskConfig = MaskConfig(),
         localTimeMs: Long = 0L,
-        recycleInput: Boolean = false
+        recycleInput: Boolean = false,
+        relightDepthRequest: RelightDepthRequest? = null
     ): Bitmap {
         var working = src
         var ownWorking = recycleInput
@@ -182,7 +184,8 @@ object AndroidVisualFxHelper {
                 sourceBitmap = working,
                 depthPngPath = relightDepthPath,
                 config = relight,
-                localOutputTimeMs = localTimeMs
+                localOutputTimeMs = localTimeMs,
+                depthRequest = relightDepthRequest
             )
             if (ownWorking) working.recycle()
             working = lit

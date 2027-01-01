@@ -438,27 +438,59 @@ data class RelightData(
     val portraitBlur: Float = 0.0f,
     val lights: List<VirtualLight3D> = RelightPreset.STUDIO_FACE.createLights()
 ) {
+    /**
+     * Depth frame closest to [sourceOffsetFromClipStartMs] (analysed frame `k` was sampled at `k / frameFps` s, so
+     * the nearest one is rounded, not floored: flooring made the relief lag the picture by half a frame).
+     */
     fun resolveDepthFramePath(sourceOffsetFromClipStartMs: Long): String? {
         if (!hasAiDepthMap) return null
         if (!isVideoSequence) return depthImagePath
         val dir = frameDir ?: return null
-        if (frameCount <= 0) return null
-        val relIdx = ((sourceOffsetFromClipStartMs.coerceAtLeast(0L) * frameFps) / 1000L)
-            .toInt()
-            .coerceIn(0, frameCount - 1)
+        val relIdx = nearestRelativeFrame(sourceOffsetFromClipStartMs) ?: return null
         val absIdx = (startFrameIndex + relIdx).coerceAtLeast(0)
         return "$dir/depth_${pad5(absIdx)}.png"
     }
 
+    /** Source frame saved next to [resolveDepthFramePath] (same index, so picture and relief stay in step). */
     fun resolveSourceFramePath(sourceOffsetFromClipStartMs: Long): String? {
         if (!isVideoSequence) return null
         val dir = frameDir ?: return null
-        if (frameCount <= 0) return null
-        val relIdx = ((sourceOffsetFromClipStartMs.coerceAtLeast(0L) * frameFps) / 1000L)
-            .toInt()
-            .coerceIn(0, frameCount - 1)
+        val relIdx = nearestRelativeFrame(sourceOffsetFromClipStartMs) ?: return null
         val absIdx = (startFrameIndex + relIdx).coerceAtLeast(0)
         return "$dir/src_${pad5(absIdx)}.jpg"
+    }
+
+    /**
+     * The two analysed depth frames around [sourceOffsetFromClipStartMs] and the weight of the second one, for a
+     * smooth relief between analysed frames. Photos return the single depth map with weight 0. Orientation fields
+     * are left at identity: fill them with [RelightDepthRequest.oriented].
+     */
+    fun resolveDepthRequest(sourceOffsetFromClipStartMs: Long): RelightDepthRequest? {
+        if (!hasAiDepthMap) return null
+        if (!isVideoSequence) {
+            val path = depthImagePath ?: return null
+            return RelightDepthRequest(pathA = path)
+        }
+        val dir = frameDir ?: return null
+        if (frameCount <= 0) return null
+        val fps = frameFps.coerceAtLeast(1)
+        val maxRel = frameCount - 1
+        val position = (sourceOffsetFromClipStartMs.coerceAtLeast(0L).toDouble() * fps / 1000.0)
+            .coerceIn(0.0, maxRel.toDouble())
+        val relA = position.toInt().coerceIn(0, maxRel)
+        val relB = (relA + 1).coerceAtMost(maxRel)
+        val blend = if (relB == relA) 0f else (position - relA).toFloat().coerceIn(0f, 1f)
+        val pathA = "$dir/depth_${pad5((startFrameIndex + relA).coerceAtLeast(0))}.png"
+        val pathB = "$dir/depth_${pad5((startFrameIndex + relB).coerceAtLeast(0))}.png"
+        return RelightDepthRequest(pathA = pathA, pathB = pathB, blend = blend)
+    }
+
+    private fun nearestRelativeFrame(sourceOffsetFromClipStartMs: Long): Int? {
+        if (frameCount <= 0) return null
+        val fps = frameFps.coerceAtLeast(1).toLong()
+        return ((sourceOffsetFromClipStartMs.coerceAtLeast(0L) * fps + 500L) / 1000L)
+            .coerceIn(0L, (frameCount - 1).toLong())
+            .toInt()
     }
 
     /**
@@ -501,6 +533,46 @@ data class RelightData(
     companion object {
         const val MAX_LIGHTS = 4
     }
+}
+
+/**
+ * What a compositor needs to fetch the relief of one relit frame: the two analysed depth frames around the frame time
+ * (the second weighted by [blend]) and the crop / flip / quarter turns that were applied to the picture, so the depth
+ * is oriented exactly like the pixels it lights.
+ *
+ * [sourceWidth] / [sourceHeight] are the size of the frame the crop applies to (0 = unknown: the crop is then rounded
+ * on the depth grid itself).
+ */
+data class RelightDepthRequest(
+    val pathA: String,
+    val pathB: String = pathA,
+    val blend: Float = 0f,
+    val crop: CropRectConfig = CropRectConfig(),
+    val flipHorizontal: Boolean = false,
+    val flipVertical: Boolean = false,
+    val rotateQuarterTurns: Int = 0,
+    val sourceWidth: Int = 0,
+    val sourceHeight: Int = 0
+) {
+    /** Whether the second frame contributes at all. */
+    val isBlended: Boolean get() = pathB != pathA && blend > 0.001f
+
+    /** Same frames with the picture's orientation. */
+    fun oriented(
+        crop: CropRectConfig,
+        flipHorizontal: Boolean,
+        flipVertical: Boolean,
+        rotateQuarterTurns: Int,
+        sourceWidth: Int,
+        sourceHeight: Int
+    ): RelightDepthRequest = copy(
+        crop = crop,
+        flipHorizontal = flipHorizontal,
+        flipVertical = flipVertical,
+        rotateQuarterTurns = ((rotateQuarterTurns % 4) + 4) % 4,
+        sourceWidth = sourceWidth,
+        sourceHeight = sourceHeight
+    )
 }
 
 data class RelightUiState(

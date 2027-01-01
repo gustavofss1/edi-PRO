@@ -55,6 +55,7 @@ import com.edipro.videoeditor.model.MotionMath
 import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.RelightDepthRequest
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
 import com.edipro.videoeditor.model.VideoEffectConfig
@@ -659,12 +660,11 @@ private class TimelineCompositeBitmapOverlay(
             state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs)
         } else 0L
 
-        val relightDepthPath = if (mainRelight != null) {
-            val lookup = if (clip.kind == MediaKind.VIDEO && mainRelight.isVideoSequence) {
-                (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
-            } else 0L
-            mainRelight.resolveDepthFramePath(lookup)
-        } else null
+        val relightLookupMs = if (mainRelight != null && clip.kind == MediaKind.VIDEO && mainRelight.isVideoSequence) {
+            (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
+        } else 0L
+        // Set when the picture itself is an analysed source frame: its depth is then that exact frame (no blend).
+        var relightPictureIsSourceFrame = false
 
         val upscalePath = if (mainEnhance?.hasUpscaledMedia() == true) {
             val lookup = if (clip.kind == MediaKind.VIDEO && mainEnhance.isVideoSequence) {
@@ -691,8 +691,8 @@ private class TimelineCompositeBitmapOverlay(
                     loadImageBitmap(clip.uriString)
                 }
                 mainRelight != null && mainRelight.isVideoSequence && mainRelight.frameCount > 0 -> {
-                    val l = (clip.trimStartMs + srcOffsetMs - mainRelight.sourceTrimStartMs).coerceAtLeast(0L)
-                    mainRelight.resolveSourceFramePath(l)?.let { BitmapFactory.decodeFile(it) }
+                    mainRelight.resolveSourceFramePath(relightLookupMs)?.let { BitmapFactory.decodeFile(it) }
+                        ?.also { relightPictureIsSourceFrame = true }
                 }
                 else -> {
                     val safeMin = minOf(clip.trimStartMs, clip.trimEndMs).coerceAtLeast(0L)
@@ -736,6 +736,8 @@ private class TimelineCompositeBitmapOverlay(
         }
 
         fun drawTransformedMedia(sourceBmp: Bitmap, recycleSource: Boolean) {
+            val sourceW = sourceBmp.width
+            val sourceH = sourceBmp.height
             val orientedBmp = AndroidVisualFxHelper.applyCropFlipRotateBitmap(
                 src = sourceBmp,
                 crop = pose.crop,
@@ -750,16 +752,32 @@ private class TimelineCompositeBitmapOverlay(
                 mainEnhance?.hasColorAdjustments() == true ||
                 clip.videoEffect.isActive()
             val finalBmp = if (hasFx) {
+                // Depth of the frame on screen (pair-blended for real video frames), oriented like the picture.
+                val depthRequest = mainRelight?.let { rl ->
+                    val base = if (relightPictureIsSourceFrame) {
+                        rl.resolveDepthFramePath(relightLookupMs)?.let { RelightDepthRequest(pathA = it) }
+                    } else {
+                        rl.resolveDepthRequest(relightLookupMs)
+                    }
+                    base?.oriented(
+                        crop = pose.crop,
+                        flipHorizontal = pose.flipHorizontal,
+                        flipVertical = pose.flipVertical,
+                        rotateQuarterTurns = pose.rotateQuarterTurns,
+                        sourceWidth = sourceW,
+                        sourceHeight = sourceH
+                    )
+                }
                 AndroidVisualFxHelper.applyClipVisualFx(
                     src = orientedBmp,
                     chromaKey = clip.chromaKey,
                     relight = mainRelight,
-                    relightDepthPath = relightDepthPath,
                     enhance = mainEnhance,
                     videoEffect = clip.videoEffect,
                     mask = MaskConfig(),
                     localTimeMs = localMs,
-                    recycleInput = ownsOriented
+                    recycleInput = ownsOriented,
+                    relightDepthRequest = depthRequest
                 )
             } else orientedBmp
             val ownsFinal = finalBmp !== orientedBmp || ownsOriented
@@ -1126,7 +1144,8 @@ private class TimelineCompositeBitmapOverlay(
             val itemRelightLookupMs = if (item.type == OverlayType.VIDEO && itemRelight?.isVideoSequence == true) {
                 (item.trimStartMs + srcOffsetMs - itemRelight.sourceTrimStartMs).coerceAtLeast(0L)
             } else 0L
-            val itemRelightDepthPath = itemRelight?.resolveDepthFramePath(itemRelightLookupMs)
+            // Set when the picture is an analysed source frame: its depth is then that exact frame (no blend).
+            var itemPictureIsRelightSourceFrame = false
             val itemEnhance = item.enhance?.takeIf { !it.isIdentity() }
             val itemUpscalePath = if (itemEnhance?.hasUpscaledMedia() == true) {
                 val upLookupMs = if (item.type == OverlayType.VIDEO && itemEnhance.isVideoSequence) {
@@ -1158,6 +1177,7 @@ private class TimelineCompositeBitmapOverlay(
                         !itemUpscalePath.isNullOrBlank() -> BitmapFactory.decodeFile(itemUpscalePath)
                         !rifePath.isNullOrBlank() -> BitmapFactory.decodeFile(rifePath)
                         !relightSrcPath.isNullOrBlank() -> BitmapFactory.decodeFile(relightSrcPath)
+                            ?.also { itemPictureIsRelightSourceFrame = true }
                         else -> item.uriString?.let { uriStr ->
                             val safeMin = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
                             val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
@@ -1170,6 +1190,8 @@ private class TimelineCompositeBitmapOverlay(
             }
 
             if (rawBmp != null) {
+                val rawW = rawBmp.width
+                val rawH = rawBmp.height
                 val oriented = AndroidVisualFxHelper.applyCropFlipRotateBitmap(
                     src = rawBmp,
                     crop = pose.crop,
@@ -1185,16 +1207,31 @@ private class TimelineCompositeBitmapOverlay(
                     item.videoEffect.isActive() ||
                     item.mask.isActive()
                 if (needsFx) {
+                    val itemDepthRequest = itemRelight?.let { rl ->
+                        val base = if (itemPictureIsRelightSourceFrame) {
+                            rl.resolveDepthFramePath(itemRelightLookupMs)?.let { RelightDepthRequest(pathA = it) }
+                        } else {
+                            rl.resolveDepthRequest(itemRelightLookupMs)
+                        }
+                        base?.oriented(
+                            crop = pose.crop,
+                            flipHorizontal = pose.flipHorizontal,
+                            flipVertical = pose.flipVertical,
+                            rotateQuarterTurns = pose.rotateQuarterTurns,
+                            sourceWidth = rawW,
+                            sourceHeight = rawH
+                        )
+                    }
                     processedMedia = AndroidVisualFxHelper.applyClipVisualFx(
                         src = oriented,
                         chromaKey = item.chromaKey,
                         relight = itemRelight,
-                        relightDepthPath = itemRelightDepthPath,
                         enhance = itemEnhance,
                         videoEffect = item.videoEffect,
                         mask = item.mask,
                         localTimeMs = itemLocalTimelineMs,
-                        recycleInput = ownsOriented
+                        recycleInput = ownsOriented,
+                        relightDepthRequest = itemDepthRequest
                     )
                     ownsProcessedMedia = true
                 } else {

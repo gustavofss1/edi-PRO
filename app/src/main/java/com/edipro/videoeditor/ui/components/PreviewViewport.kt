@@ -115,6 +115,7 @@ import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.RelightDepthRequest
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
@@ -438,6 +439,17 @@ private fun VisualFxPreviewImage(
                     }
                 } ?: return@runCatching null
 
+                // The depth gets the same crop as the picture so the relief stays on the person.
+                val relightDepthRequest = depthPath?.let {
+                    RelightDepthRequest(pathA = it).oriented(
+                        crop = safeCrop,
+                        flipHorizontal = false,
+                        flipVertical = false,
+                        rotateQuarterTurns = 0,
+                        sourceWidth = srcBmp.width,
+                        sourceHeight = srcBmp.height
+                    )
+                }
                 // Crop ONLY here; Compose graphicsLayer applies flip & 90° rotate so orientation is never double-applied
                 val croppedBmp = AndroidVisualFxHelper.applyCropFlipRotateBitmap(
                     src = srcBmp,
@@ -458,7 +470,8 @@ private fun VisualFxPreviewImage(
                     videoEffect = videoEffect,
                     mask = mask,
                     localTimeMs = localOutputTimeMs,
-                    recycleInput = ownsCropped
+                    recycleInput = ownsCropped,
+                    relightDepthRequest = relightDepthRequest
                 )
                 outBmp.asImageBitmap()
             }.getOrNull()

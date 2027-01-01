@@ -69,7 +69,7 @@ fun DesktopPreviewViewport(
     val activeRelight = controller.resolveActiveRelightData(state)
     val activeVisualLocalMs = controller.resolveActiveVisualLocalMs(state)
 
-    val zoomHiResTier = if (!state.isPlaying && previewZoom >= 1.45f) 820 else if (state.isPlaying) 420 else 560
+    val zoomHiResTier = if (state.isPlaying) 420 else ((560f * previewZoom.coerceAtLeast(1f) / 160f + 0.5f).toInt() * 160).coerceIn(560, 1920)
 
     // Render WYSIWYG preview frame asynchronously whenever visual state, playhead, or zoom detail tier changes
     val previewKey = remember(

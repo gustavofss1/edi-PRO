@@ -3,15 +3,11 @@ package com.edipro.videoeditor.ai
 import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.RelightLightType
 import com.edipro.videoeditor.model.RelightTargetZone
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sin
 import kotlin.math.sqrt
 object Relight3DRenderer {
 
@@ -54,17 +50,36 @@ object Relight3DRenderer {
         return out
     }
 
-    /**
-     * Robustly normalizes raw Depth Anything V2 output [0..N) to [0f..1f] using 2nd..98th percentile clamping
-     * (prevents single outlier pixels from compressing dynamic range) and applies gentle smoothing so 3D
-     * surface normals look silky smooth on human skin and faces.
-     */
-    fun normalizeAndSmoothDepth(rawDepth: FloatArray, width: Int, height: Int): FloatArray {
-        val n = width * height
-        if (n <= 0 || rawDepth.isEmpty()) return FloatArray(n)
+    /** Robust depth range used to normalize one raw model output (see [robustDepthRange]). */
+    data class DepthRange(val lo: Float, val hi: Float) {
+        val span: Float get() = (hi - lo).takeIf { it > 1e-5f } ?: 1f
+    }
 
-        // Subsample up to ~4096 points to compute fast 2%..98% robust percentiles
-        val step = max(1, n / 4096)
+    /** Fraction of raw samples clamped to 0 (far) by the robust normalization. */
+    const val DEPTH_LOW_PERCENTILE = 0.02f
+
+    /** Fraction of raw samples below the "closest" end: a soft 99.5% clamp keeps noses and hands from going flat. */
+    const val DEPTH_HIGH_PERCENTILE = 0.995f
+
+    /**
+     * Robust low/high percentiles of a raw Depth Anything V2 output (non-finite values count as 0).
+     *
+     * Samples ~16k values with a stride coprime with [width], so the samples spread over every column instead of
+     * lining up in a few vertical stripes (the old stride could alias with the row length).
+     */
+    fun robustDepthRange(
+        rawDepth: FloatArray,
+        width: Int,
+        height: Int,
+        lowPercentile: Float = DEPTH_LOW_PERCENTILE,
+        highPercentile: Float = DEPTH_HIGH_PERCENTILE
+    ): DepthRange {
+        val n = min(rawDepth.size, max(0, width) * max(0, height))
+        if (n <= 0) return DepthRange(0f, 1f)
+        var step = max(1, n / 16384)
+        if (width > 1) {
+            while (step > 1 && gcd(step, width) != 1) step++
+        }
         val sampleCount = (n + step - 1) / step
         val samples = FloatArray(sampleCount)
         var si = 0
@@ -75,18 +90,78 @@ object Relight3DRenderer {
             idx += step
         }
         samples.sort(0, si)
-        val lo = samples[(si * 0.02f).toInt().coerceIn(0, max(0, si - 1))]
-        val hi = samples[(si * 0.98f).toInt().coerceIn(0, max(0, si - 1))]
-        val span = (hi - lo).takeIf { it > 1e-5f } ?: 1f
+        val last = max(0, si - 1)
+        val lo = samples[((last) * lowPercentile.coerceIn(0f, 1f)).roundToInt().coerceIn(0, last)]
+        val hi = samples[((last) * highPercentile.coerceIn(0f, 1f)).roundToInt().coerceIn(0, last)]
+        return DepthRange(lo, max(lo, hi))
+    }
 
-        val norm = FloatArray(n)
-        for (i in 0 until n) {
+    /** Maps a raw model output to 0..1 (higher = closer) with a fixed [range]; non-finite values become 0. */
+    fun normalizeDepth(rawDepth: FloatArray, width: Int, height: Int, range: DepthRange): FloatArray {
+        val n = max(0, width) * max(0, height)
+        val out = FloatArray(n)
+        val lo = range.lo
+        val inv = 1f / range.span
+        val limit = min(n, rawDepth.size)
+        for (i in 0 until limit) {
             val v = rawDepth[i]
-            norm[i] = if (v.isFinite()) ((v - lo) / span).coerceIn(0f, 1f) else 0f
+            out[i] = if (v.isFinite()) ((v - lo) * inv).coerceIn(0f, 1f) else 0f
         }
+        return out
+    }
 
-        // Gentle separable 2-pass smoothing (radius 2) eliminates ViT patch seams on faces
-        return smoothFloatGrid(norm, width, height, radius = 2)
+    /**
+     * Normalizes a raw Depth Anything V2 output to 0..1 with robust percentiles ([robustDepthRange]) and a very light
+     * 3x3 denoise. The heavy smoothing that used to happen here (a 5x5 box that rounded silhouettes into wide ramps)
+     * now happens at render time in [prepareDepthField], edge-aware and at full image resolution.
+     *
+     * For video prefer [RelightDepthRangeStabilizer], which also keeps the range steady from frame to frame.
+     */
+    fun normalizeAndSmoothDepth(rawDepth: FloatArray, width: Int, height: Int): FloatArray {
+        val n = width * height
+        if (n <= 0 || rawDepth.isEmpty()) return FloatArray(max(0, n))
+        val range = robustDepthRange(rawDepth, width, height)
+        return denoiseDepth(normalizeDepth(rawDepth, width, height, range), width, height)
+    }
+
+    /**
+     * Light denoise applied to every analysed depth grid before it is stored: a separable [1, 2, 1] / 4 filter that
+     * removes the single-texel crinkle of quantized models without widening silhouettes by more than a texel.
+     */
+    fun denoiseDepth(depth01: FloatArray, width: Int, height: Int): FloatArray {
+        val w = width
+        val h = height
+        val n = w * h
+        if (n <= 0) return FloatArray(0)
+        if (w < 3 || h < 3) return depth01.copyOf(n)
+        val tmp = FloatArray(n)
+        for (y in 0 until h) {
+            val row = y * w
+            tmp[row] = (3f * depth01[row] + depth01[row + 1]) * 0.25f
+            for (x in 1 until w - 1) {
+                tmp[row + x] = (depth01[row + x - 1] + 2f * depth01[row + x] + depth01[row + x + 1]) * 0.25f
+            }
+            tmp[row + w - 1] = (depth01[row + w - 2] + 3f * depth01[row + w - 1]) * 0.25f
+        }
+        val out = FloatArray(n)
+        for (y in 0 until h) {
+            val up = if (y > 0) (y - 1) * w else y * w
+            val dn = if (y < h - 1) (y + 1) * w else y * w
+            val row = y * w
+            for (x in 0 until w) out[row + x] = (tmp[up + x] + 2f * tmp[row + x] + tmp[dn + x]) * 0.25f
+        }
+        return out
+    }
+
+    private fun gcd(a: Int, b: Int): Int {
+        var x = abs(a)
+        var y = abs(b)
+        while (y != 0) {
+            val t = x % y
+            x = y
+            y = t
+        }
+        return x
     }
 
     /**
@@ -155,6 +230,9 @@ object Relight3DRenderer {
     /**
      * Computes 3D surface normals (nx, ny, nz) per pixel from a depth map where higher z = closer to camera.
      * Returned as interleaved FloatArray of length 3 * w * h: [nx, ny, nz, ...].
+     *
+     * Plain Sobel normals on the raw grid. The renderer itself now uses [prepareDepthField], which builds smooth,
+     * edge-aware normals at image resolution; this stays for callers that need normals of an arbitrary grid.
      */
     fun computeSurfaceNormals(
         depth01: FloatArray,
@@ -198,9 +276,61 @@ object Relight3DRenderer {
         return normals
     }
 
+    /** Default cap of the working depth-field resolution (long side, in pixels). */
+    const val DEFAULT_MAX_WORKING_LONG_SIDE = 1280
+
     /**
-     * Renders physically-based 3D relighting (and optional 3D depth portrait blur) on ARGB pixel array.
-     * Preserves original pixel alpha so transparent cutout layers stay cleanly masked!
+     * Builds the depth field used to relight an image of [width] x [height] from a (usually much smaller) AI depth
+     * grid: edge-aware upsampling guided by [guidePixels] (the image itself, ARGB, `width * height`) so silhouettes
+     * follow the real picture, edge-aware smoothing of the relief, and smooth normals whose strength does not depend
+     * on any resolution. The field is computed at the image size capped to [maxWorkingLongSide] on its long side and
+     * resampled bilinearly (centre-aligned) at render time. Pass `null` as guide when the image is not available
+     * (silhouettes then follow the upsampled grid).
+     *
+     * The result is immutable: cache it per (depth frame, orientation, size, relief) and share it across threads.
+     */
+    fun prepareDepthField(
+        depth01: FloatArray,
+        depthW: Int,
+        depthH: Int,
+        guidePixels: IntArray?,
+        width: Int,
+        height: Int,
+        reliefStrength: Float,
+        maxWorkingLongSide: Int = DEFAULT_MAX_WORKING_LONG_SIDE
+    ): RelightDepthField = RelightDepthFieldBuilder.build(
+        depth01 = depth01,
+        depthW = depthW,
+        depthH = depthH,
+        guidePixels = guidePixels,
+        width = width,
+        height = height,
+        reliefStrength = reliefStrength,
+        maxWorkingLongSide = maxWorkingLongSide
+    )
+
+    /**
+     * A field without relief, for lights that have no depth map to work with (for example particle lights): depth
+     * 0.5 everywhere and every normal facing the camera `(0, 0, 1)`. Zone masks are evaluated at depth 0.5.
+     *
+     * The field is stored at a tiny resolution (at most 16 px on its long side) because it is constant; the renderer
+     * resamples any field to the image size, so it works for every [width] x [height].
+     */
+    fun flatDepthField(width: Int, height: Int): RelightDepthField = RelightDepthFieldBuilder.flat(width, height)
+
+    /**
+     * Renders physically-based 3D relighting (and optional 3D depth portrait blur) on an ARGB pixel array.
+     * Preserves the original pixel alpha so transparent cutout layers stay cleanly masked.
+     *
+     * - [depth01] / [depthW] / [depthH]: raw AI depth grid (0..1, higher = closer). Ignored when [preparedField] is
+     *   given. Otherwise a field is prepared on the fly from it, with the image itself as guide; callers that render
+     *   many frames or bands should prepare (and cache) the field once with [prepareDepthField].
+     * - [lightsOnly]: only ADDS light: no ambient change, no darkening, no tone-map dimming and no portrait blur.
+     *   Every output channel is `>=` the source channel.
+     * - [rowStart] / [rowEnd]: only rows in `[rowStart, rowEnd)` are relit (parallel bands); other rows are a copy of
+     *   the source. Rendering the bands of a frame separately gives exactly the same pixels as rendering it whole.
+     *
+     * Any number of lights is supported.
      */
     fun relightPixels(
         srcPixels: IntArray,
@@ -210,33 +340,70 @@ object Relight3DRenderer {
         depthW: Int,
         depthH: Int,
         config: RelightData,
-        localOutputTimeMs: Long
+        localOutputTimeMs: Long,
+        preparedField: RelightDepthField? = null,
+        lightsOnly: Boolean = false,
+        rowStart: Int = 0,
+        rowEnd: Int = height
     ): IntArray {
         val n = width * height
-        if (!config.enabled || n <= 0) return srcPixels.copyOf()
-
-        // Optional 3D depth portrait blur on background pixels before applying lights
-        val basePixels = if (config.portraitBlur > 0.02f && depth01.isNotEmpty()) {
-            applyDepthPortraitBlur(
-                srcPixels = srcPixels,
-                w = width,
-                h = height,
-                depth01 = depth01,
-                depthW = depthW,
-                depthH = depthH,
-                depthSplit = config.depthSplit,
-                blurAmount = config.portraitBlur
-            )
+        if (!config.enabled || width <= 0 || height <= 0 || srcPixels.size < n) return srcPixels.copyOf()
+        val out = srcPixels.copyOf()
+        val rs = rowStart.coerceIn(0, height)
+        val re = rowEnd.coerceIn(rs, height)
+        if (re <= rs) return out
+        val field = preparedField ?: if (depthW > 0 && depthH > 0 && depth01.size >= depthW * depthH) {
+            prepareDepthField(depth01, depthW, depthH, srcPixels, width, height, config.reliefStrength)
         } else {
-            srcPixels
+            flatDepthField(width, height)
+        }
+        relightRowsInto(out, srcPixels, width, height, field, config, localOutputTimeMs, lightsOnly, rs, re)
+        return out
+    }
+
+    /**
+     * Band renderer behind [relightPixels]: writes the relit rows `[rowStart, rowEnd)` of [srcPixels] into the same
+     * rows of [dst] and leaves every other row of [dst] untouched. Bands of one frame can run on different threads
+     * with the same [dst], as long as [dst] is not [srcPixels] (the portrait blur reads rows around its band).
+     */
+    fun relightRowsInto(
+        dst: IntArray,
+        srcPixels: IntArray,
+        width: Int,
+        height: Int,
+        field: RelightDepthField,
+        config: RelightData,
+        localOutputTimeMs: Long,
+        lightsOnly: Boolean = false,
+        rowStart: Int = 0,
+        rowEnd: Int = height
+    ) {
+        val n = width * height
+        if (width <= 0 || height <= 0 || srcPixels.size < n || dst.size < n) return
+        val rs = rowStart.coerceIn(0, height)
+        val re = rowEnd.coerceIn(rs, height)
+        if (re <= rs) return
+        if (!config.enabled) {
+            srcPixels.copyInto(dst, rs * width, rs * width, re * width)
+            return
         }
 
-        // Precompute 3D normals once on the compact depth grid
-        val normals = computeSurfaceNormals(depth01, depthW, depthH, config.reliefStrength)
+        val fw = max(1, field.width)
+        val fh = max(1, field.height)
+        val fDepth = field.depth
+        val fNormals = field.normals
+        if (fDepth.size < fw * fh || fNormals.size < fw * fh * 3) {
+            relightRowsInto(dst, srcPixels, width, height, flatDepthField(width, height), config, localOutputTimeMs, lightsOnly, rs, re)
+            return
+        }
 
-        // Pre-unpack enabled virtual lights into flat primitive arrays for zero allocations in pixel loop
+        // Pre-unpack enabled virtual lights into flat primitive arrays (no allocation in the pixel loop).
         val activeLights = config.lights.filter { it.enabled && it.intensity > 0.005f }
         val lightCount = activeLights.size
+        if (lightsOnly && lightCount == 0) {
+            srcPixels.copyInto(dst, rs * width, rs * width, re * width)
+            return
+        }
         val lType = IntArray(lightCount)
         val lZone = IntArray(lightCount)
         val lX = FloatArray(lightCount)
@@ -248,7 +415,6 @@ object Relight3DRenderer {
         val lR = FloatArray(lightCount)
         val lG = FloatArray(lightCount)
         val lB = FloatArray(lightCount)
-
         for (i in 0 until lightCount) {
             val l = activeLights[i]
             val pose = l.evaluateAt(localOutputTimeMs)
@@ -266,55 +432,83 @@ object Relight3DRenderer {
             lB[i] = (argb and 0xFF) / 255f
         }
 
-        val out = IntArray(n)
-        val ambient = config.ambientLevel.coerceIn(0.15f, 1.45f)
+        // Centre-aligned bilinear mapping image pixel -> field texel, per column and per row.
+        val colX0 = IntArray(width)
+        val colX1 = IntArray(width)
+        val colWx = FloatArray(width)
+        fillCentreAlignedTaps(width, fw, colX0, colX1, colWx)
+        val rowCount = re - rs
+        val rowY0 = IntArray(rowCount)
+        val rowY1 = IntArray(rowCount)
+        val rowWy = FloatArray(rowCount)
+        fillCentreAlignedTaps(height, fh, rowY0, rowY1, rowWy, firstIndex = rs)
+
         val depthSplit = config.depthSplit.coerceIn(0.10f, 0.90f)
+        val blurAmount = if (lightsOnly) 0f else config.portraitBlur.coerceIn(0f, 1f)
+        val blurredRows: IntArray? = if (blurAmount > 0.02f) {
+            val radius = (blurAmount * max(width, height) * 0.018f).roundToInt().coerceIn(2, 18)
+            boxBlurArgbRows(srcPixels, width, height, radius, rs, re)
+        } else {
+            null
+        }
+
+        val ambient = if (lightsOnly) 1f else config.ambientLevel.coerceIn(0.15f, 1.45f)
         val aspect = width.toFloat() / max(1, height).toFloat()
         val invW = 1f / max(1, width - 1).toFloat()
         val invH = 1f / max(1, height - 1).toFloat()
-        val dMaxX = (depthW - 1).coerceAtLeast(0)
-        val dMaxY = (depthH - 1).coerceAtLeast(0)
         val inv255 = 1f / 255f
 
-        val typePoint = RelightLightType.POINT_3D.ordinal
         val typeSpot = RelightLightType.SPOTLIGHT.ordinal
         val typeDir = RelightLightType.DIRECTIONAL.ordinal
         val typeRim = RelightLightType.RIM.ordinal
-
         val zoneFg = RelightTargetZone.FOREGROUND.ordinal
         val zoneBg = RelightTargetZone.BACKGROUND.ordinal
 
-        for (y in 0 until height) {
+        for (y in rs until re) {
+            val ri = y - rs
             val v = y * invH
-            val dyF = v * dMaxY
-            val dy0 = dyF.toInt().coerceIn(0, dMaxY)
-            val dy1 = min(dMaxY, dy0 + 1)
-            val wy = dyF - dy0
-            val dRow0 = dy0 * depthW
-            val dRow1 = dy1 * depthW
+            val fRow0 = rowY0[ri] * fw
+            val fRow1 = rowY1[ri] * fw
+            val wy = rowWy[ri]
             val rowOff = y * width
+            val blurRowOff = ri * width
 
             for (x in 0 until width) {
                 val u = x * invW
-                val dxF = u * dMaxX
-                val dx0 = dxF.toInt().coerceIn(0, dMaxX)
-                val dx1 = min(dMaxX, dx0 + 1)
-                val wx = dxF - dx0
+                val fx0 = colX0[x]
+                val fx1 = colX1[x]
+                val wx = colWx[x]
+                val i00 = fRow0 + fx0
+                val i10 = fRow0 + fx1
+                val i01 = fRow1 + fx0
+                val i11 = fRow1 + fx1
+                val w00 = (1f - wx) * (1f - wy)
+                val w10 = wx * (1f - wy)
+                val w01 = (1f - wx) * wy
+                val w11 = wx * wy
 
-                // Bilinear depth interpolation
-                val z00 = depth01[dRow0 + dx0]
-                val z10 = depth01[dRow0 + dx1]
-                val z01 = depth01[dRow1 + dx0]
-                val z11 = depth01[dRow1 + dx1]
-                val zTop = z00 + (z10 - z00) * wx
-                val zBot = z01 + (z11 - z01) * wx
-                val pz = zTop + (zBot - zTop) * wy
+                // Crisp (edge-aware) depth: light distances, zone masks and the portrait-blur mask.
+                val pz = fDepth[i00] * w00 + fDepth[i10] * w10 + fDepth[i01] * w01 + fDepth[i11] * w11
 
-                // Nearest-bilinear normal sample (normals are already smoothed on depth grid)
-                val nBase = (dRow0 + dx0) * 3
-                val nx = normals[nBase]
-                val ny = normals[nBase + 1]
-                val nz = normals[nBase + 2]
+                // Smooth normals, interpolated and renormalized (no texel-sized facets when zoomed in).
+                val b00 = i00 * 3
+                val b10 = i10 * 3
+                val b01 = i01 * 3
+                val b11 = i11 * 3
+                var nx = fNormals[b00] * w00 + fNormals[b10] * w10 + fNormals[b01] * w01 + fNormals[b11] * w11
+                var ny = fNormals[b00 + 1] * w00 + fNormals[b10 + 1] * w10 + fNormals[b01 + 1] * w01 + fNormals[b11 + 1] * w11
+                var nz = fNormals[b00 + 2] * w00 + fNormals[b10 + 2] * w10 + fNormals[b01 + 2] * w01 + fNormals[b11 + 2] * w11
+                val nLen2 = nx * nx + ny * ny + nz * nz
+                if (nLen2 > 1e-12f) {
+                    val invN = 1f / sqrt(nLen2)
+                    nx *= invN
+                    ny *= invN
+                    nz *= invN
+                } else {
+                    nx = 0f
+                    ny = 0f
+                    nz = 1f
+                }
 
                 // Smoothstep foreground mask (1 = subject/closer, 0 = background/farther)
                 val fgMask = smoothstep(depthSplit - 0.11f, depthSplit + 0.11f, pz)
@@ -376,7 +570,7 @@ object Relight3DRenderer {
                         }
 
                         typeRim -> {
-                            // Grazing-angle 3D rim/contour neon light hugging cheeks, hair & shoulders
+                            // Grazing-angle 3D rim/contour light hugging cheeks, hair & shoulders
                             val vx = (lx - u) * aspect
                             val vy = (ly - v)
                             val vz = (lz - pz) * 0.50f
@@ -467,24 +661,86 @@ object Relight3DRenderer {
                     addB += cb * specRimFactor
                 }
 
-                val c = basePixels[rowOff + x]
+                val idx = rowOff + x
+                val srcC = srcPixels[idx]
+                val c = if (blurredRows != null) {
+                    // 3D depth portrait blur: blend the blurred frame into the background only.
+                    val bgMix = (1f - smoothstep(depthSplit - 0.10f, depthSplit + 0.08f, pz)) * blurAmount
+                    if (bgMix < 0.01f) srcC else mixArgb(srcC, blurredRows[blurRowOff + x], bgMix)
+                } else {
+                    srcC
+                }
                 val a = c and (0xFF shl 24)
-                val sr = ((c ushr 16) and 0xFF) * inv255
-                val sg = ((c ushr 8) and 0xFF) * inv255
-                val sb = (c and 0xFF) * inv255
+                val cR = (c ushr 16) and 0xFF
+                val cG = (c ushr 8) and 0xFF
+                val cB = c and 0xFF
+                val sr = cR * inv255
+                val sg = cG * inv255
+                val sb = cB * inv255
 
-                // Linear-inspired multiplicative lighting + subtle specular/rim bloom + soft-shoulder filmic rolloff
-                val outR = softShoulderToneMap(sr * diffR + addR * 0.32f)
-                val outG = softShoulderToneMap(sg * diffG + addG * 0.32f)
-                val outB = softShoulderToneMap(sb * diffB + addB * 0.32f)
-
-                val ir = (outR * 255f + 0.5f).toInt().coerceIn(0, 255)
-                val ig = (outG * 255f + 0.5f).toInt().coerceIn(0, 255)
-                val ib = (outB * 255f + 0.5f).toInt().coerceIn(0, 255)
-                out[rowOff + x] = a or (ir shl 16) or (ig shl 8) or ib
+                if (lightsOnly) {
+                    // Additive only: never below the source, no dimming roll-off of colours that were already bright.
+                    val ir = max(cR, (lightsOnlyToneMap(sr, sr * diffR + addR * 0.32f) * 255f + 0.5f).toInt().coerceIn(0, 255))
+                    val ig = max(cG, (lightsOnlyToneMap(sg, sg * diffG + addG * 0.32f) * 255f + 0.5f).toInt().coerceIn(0, 255))
+                    val ib = max(cB, (lightsOnlyToneMap(sb, sb * diffB + addB * 0.32f) * 255f + 0.5f).toInt().coerceIn(0, 255))
+                    dst[idx] = a or (ir shl 16) or (ig shl 8) or ib
+                } else {
+                    // Linear-inspired multiplicative lighting + subtle specular/rim bloom + soft-shoulder filmic rolloff
+                    val outR = softShoulderToneMap(sr * diffR + addR * 0.32f)
+                    val outG = softShoulderToneMap(sg * diffG + addG * 0.32f)
+                    val outB = softShoulderToneMap(sb * diffB + addB * 0.32f)
+                    val ir = (outR * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val ig = (outG * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    val ib = (outB * 255f + 0.5f).toInt().coerceIn(0, 255)
+                    dst[idx] = a or (ir shl 16) or (ig shl 8) or ib
+                }
             }
         }
-        return out
+    }
+
+    /**
+     * Tone map of the lights-only mode: identity up to a knee that is never below the source value, then a smooth
+     * shoulder towards 1. The result is always `>= src` and `<= 1`, and continuous (C1) at the knee.
+     */
+    internal fun lightsOnlyToneMap(src: Float, x: Float): Float {
+        val s = src.coerceIn(0f, 1f)
+        if (x <= s) return s
+        val knee = max(0.78f, s)
+        if (x <= knee) return x
+        val room = 1f - knee
+        if (room <= 0f) return 1f
+        val excess = x - knee
+        return (knee + room * (excess / (excess + room))).coerceAtMost(1f)
+    }
+
+    /** Centre-aligned bilinear taps from [dstLen] image samples onto [srcLen] field samples. */
+    private fun fillCentreAlignedTaps(
+        dstLen: Int,
+        srcLen: Int,
+        i0: IntArray,
+        i1: IntArray,
+        wt: FloatArray,
+        firstIndex: Int = 0
+    ) {
+        val maxI = srcLen - 1
+        val scale = srcLen.toFloat() / dstLen.toFloat()
+        for (k in i0.indices) {
+            val p = firstIndex + k
+            val f = ((p + 0.5f) * scale - 0.5f).coerceIn(0f, maxI.toFloat())
+            val a = f.toInt().coerceIn(0, maxI)
+            i0[k] = a
+            i1[k] = if (a < maxI) a + 1 else a
+            wt[k] = (f - a).coerceIn(0f, 1f)
+        }
+    }
+
+    private fun mixArgb(s: Int, b: Int, mix: Float): Int {
+        val a = s and (0xFF shl 24)
+        val inv = 1f - mix
+        val r = (((s ushr 16) and 0xFF) * inv + ((b ushr 16) and 0xFF) * mix).roundToInt().coerceIn(0, 255)
+        val g = (((s ushr 8) and 0xFF) * inv + ((b ushr 8) and 0xFF) * mix).roundToInt().coerceIn(0, 255)
+        val bl = ((s and 0xFF) * inv + (b and 0xFF) * mix).roundToInt().coerceIn(0, 255)
+        return a or (r shl 16) or (g shl 8) or bl
     }
 
     /**
@@ -512,62 +768,23 @@ object Relight3DRenderer {
     }
 
     /**
-     * Fast separable 3D depth-aware background bokeh (portrait blur).
-     * Blends blurred pixels smoothly onto background (z < depthSplit) while keeping the foreground crisp!
+     * Separable box blur (edge pixels replicated) of the rows `[rowStart, rowEnd)` only, returned as a compact
+     * `(rowEnd - rowStart) * w` array. Integer sums make a band bit-identical to the same rows of a full-frame blur.
      */
-    private fun applyDepthPortraitBlur(
-        srcPixels: IntArray,
-        w: Int,
-        h: Int,
-        depth01: FloatArray,
-        depthW: Int,
-        depthH: Int,
-        depthSplit: Float,
-        blurAmount: Float
-    ): IntArray {
-        val radius = (blurAmount.coerceIn(0f, 1f) * max(w, h) * 0.018f).roundToInt().coerceIn(2, 18)
-        val blurred = fastSeparableBoxBlurArgb(srcPixels, w, h, radius)
-        val out = IntArray(w * h)
-        val dMaxX = (depthW - 1).coerceAtLeast(0)
-        val dMaxY = (depthH - 1).coerceAtLeast(0)
-        val invW = 1f / max(1, w - 1).toFloat()
-        val invH = 1f / max(1, h - 1).toFloat()
-
-        for (y in 0 until h) {
-            val dy = (y * invH * dMaxY).roundToInt().coerceIn(0, dMaxY)
-            val dRow = dy * depthW
-            val row = y * w
-            for (x in 0 until w) {
-                val dx = (x * invW * dMaxX).roundToInt().coerceIn(0, dMaxX)
-                val z = depth01[dRow + dx]
-                val bgMix = (1f - smoothstep(depthSplit - 0.10f, depthSplit + 0.08f, z)) * blurAmount.coerceIn(0f, 1f)
-                val idx = row + x
-                if (bgMix < 0.01f) {
-                    out[idx] = srcPixels[idx]
-                } else {
-                    val s = srcPixels[idx]
-                    val b = blurred[idx]
-                    val a = s and (0xFF shl 24)
-                    val inv = 1f - bgMix
-                    val r = (((s ushr 16) and 0xFF) * inv + ((b ushr 16) and 0xFF) * bgMix).roundToInt().coerceIn(0, 255)
-                    val g = (((s ushr 8) and 0xFF) * inv + ((b ushr 8) and 0xFF) * bgMix).roundToInt().coerceIn(0, 255)
-                    val bl = ((s and 0xFF) * inv + (b and 0xFF) * bgMix).roundToInt().coerceIn(0, 255)
-                    out[idx] = a or (r shl 16) or (g shl 8) or bl
-                }
-            }
-        }
-        return out
-    }
-
-    private fun fastSeparableBoxBlurArgb(src: IntArray, w: Int, h: Int, radius: Int): IntArray {
-        val temp = IntArray(w * h)
-        val dst = IntArray(w * h)
+    private fun boxBlurArgbRows(src: IntArray, w: Int, h: Int, radius: Int, rowStart: Int, rowEnd: Int): IntArray {
         val win = 2 * radius + 1
+        val hStart = max(0, rowStart - radius)
+        val hEnd = min(h, rowEnd + radius)
+        val tempRows = hEnd - hStart
+        val temp = IntArray(tempRows * w)
 
-        // Horizontal pass
-        for (y in 0 until h) {
+        // Horizontal pass over every row the vertical window can touch.
+        for (y in hStart until hEnd) {
             val row = y * w
-            var sr = 0; var sg = 0; var sb = 0
+            val tRow = (y - hStart) * w
+            var sr = 0
+            var sg = 0
+            var sb = 0
             for (k in -radius..radius) {
                 val p = src[row + k.coerceIn(0, w - 1)]
                 sr += (p ushr 16) and 0xFF
@@ -575,8 +792,7 @@ object Relight3DRenderer {
                 sb += p and 0xFF
             }
             for (x in 0 until w) {
-                val a = src[row + x] and (0xFF shl 24)
-                temp[row + x] = a or ((sr / win) shl 16) or ((sg / win) shl 8) or (sb / win)
+                temp[tRow + x] = ((sr / win) shl 16) or ((sg / win) shl 8) or (sb / win)
                 val pRem = src[row + (x - radius).coerceIn(0, w - 1)]
                 val pAdd = src[row + (x + radius + 1).coerceIn(0, w - 1)]
                 sr += ((pAdd ushr 16) and 0xFF) - ((pRem ushr 16) and 0xFF)
@@ -585,26 +801,40 @@ object Relight3DRenderer {
             }
         }
 
-        // Vertical pass
-        for (x in 0 until w) {
-            var sr = 0; var sg = 0; var sb = 0
-            for (k in -radius..radius) {
-                val p = temp[k.coerceIn(0, h - 1) * w + x]
-                sr += (p ushr 16) and 0xFF
-                sg += (p ushr 8) and 0xFF
-                sb += p and 0xFF
-            }
-            for (y in 0 until h) {
-                val idx = y * w + x
-                val a = temp[idx] and (0xFF shl 24)
-                dst[idx] = a or ((sr / win) shl 16) or ((sg / win) shl 8) or (sb / win)
-                val pRem = temp[(y - radius).coerceIn(0, h - 1) * w + x]
-                val pAdd = temp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
-                sr += ((pAdd ushr 16) and 0xFF) - ((pRem ushr 16) and 0xFF)
-                sg += ((pAdd ushr 8) and 0xFF) - ((pRem ushr 8) and 0xFF)
-                sb += (pAdd and 0xFF) - (pRem and 0xFF)
+        // Vertical pass, row by row with per-column running sums.
+        val outRows = rowEnd - rowStart
+        val out = IntArray(outRows * w)
+        val cr = IntArray(w)
+        val cg = IntArray(w)
+        val cb = IntArray(w)
+        for (k in -radius..radius) {
+            val tRow = ((rowStart + k).coerceIn(0, h - 1) - hStart) * w
+            for (x in 0 until w) {
+                val p = temp[tRow + x]
+                cr[x] += (p ushr 16) and 0xFF
+                cg[x] += (p ushr 8) and 0xFF
+                cb[x] += p and 0xFF
             }
         }
-        return dst
+        for (y in rowStart until rowEnd) {
+            val oRow = (y - rowStart) * w
+            val srcRow = y * w
+            for (x in 0 until w) {
+                val a = src[srcRow + x] and (0xFF shl 24)
+                out[oRow + x] = a or ((cr[x] / win) shl 16) or ((cg[x] / win) shl 8) or (cb[x] / win)
+            }
+            if (y + 1 < rowEnd) {
+                val remRow = ((y - radius).coerceIn(0, h - 1) - hStart) * w
+                val addRow = ((y + radius + 1).coerceIn(0, h - 1) - hStart) * w
+                for (x in 0 until w) {
+                    val pRem = temp[remRow + x]
+                    val pAdd = temp[addRow + x]
+                    cr[x] += ((pAdd ushr 16) and 0xFF) - ((pRem ushr 16) and 0xFF)
+                    cg[x] += ((pAdd ushr 8) and 0xFF) - ((pRem ushr 8) and 0xFF)
+                    cb[x] += (pAdd and 0xFF) - (pRem and 0xFF)
+                }
+            }
+        }
+        return out
     }
 }

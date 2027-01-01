@@ -16,6 +16,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edipro.desktop.state.DesktopEditorController
@@ -23,11 +25,14 @@ import com.edipro.videoeditor.model.*
 import java.util.Locale
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VideoEffectsInspector(controller: DesktopEditorController) {
     val state by controller.projectState.collectAsState()
     val target = controller.resolveVisualFxTarget(state)
-    var selectedCategory by remember { mutableStateOf(VideoEffectCategory.RETRO_GLITCH) }
+    var selectedCategory by remember(state.selection) {
+        mutableStateOf(target?.videoEffect?.type?.takeIf { it != VideoEffectType.NONE }?.category ?: VideoEffectCategory.RETRO_GLITCH)
+    }
 
     if (target == null) {
         StudioSectionCard("Efeitos de Vídeo") {
@@ -43,24 +48,29 @@ fun VideoEffectsInspector(controller: DesktopEditorController) {
     val fx = target.videoEffect
 
     StudioSectionCard("Alvo: ${target.label}") {
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
             VideoEffectCategory.entries.forEach { cat ->
-                StudioChip(cat.label, selectedCategory == cat, ZorinColors.AccentCyan, { selectedCategory = cat }, Modifier.weight(1f))
+                StudioChip(cat.label, selectedCategory == cat, ZorinColors.AccentCyan, { selectedCategory = cat })
             }
         }
 
         val presets = VideoEffectType.entries.filter { it.category == selectedCategory && it != VideoEffectType.NONE }
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             presets.chunked(2).forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                     pair.forEach { preset ->
                         val isSel = fx.type == preset
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(if (isSel) ZorinColors.AccentCyan.copy(alpha = 0.22f) else ZorinColors.BgElevated)
-                                .border(1.dp, if (isSel) ZorinColors.AccentCyan else ZorinColors.Border, RoundedCornerShape(7.dp))
+                                .fillMaxHeight()
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSel) ZorinColors.Signal else ZorinColors.BgElevated)
                                 .clickable {
                                     val updated = if (fx.type == preset) {
                                         VideoEffectConfig()
@@ -74,10 +84,13 @@ fun VideoEffectsInspector(controller: DesktopEditorController) {
                         ) {
                             Text(
                                 preset.label,
-                                color = if (isSel) ZorinColors.AccentCyan else ZorinColors.TextPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1
+                                color = if (isSel) ZorinColors.OnSignal else ZorinColors.TextPrimary,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

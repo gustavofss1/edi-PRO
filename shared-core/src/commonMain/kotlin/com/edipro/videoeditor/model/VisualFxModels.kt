@@ -5,7 +5,11 @@ import kotlin.math.roundToInt
 enum class VideoEffectCategory(val label: String) {
     RETRO_GLITCH("Glitch & Retrô"),
     LENS_BLUR("Lente & Foco"),
-    MOTION_STYLE("Movimento & Estilo")
+    MOTION_STYLE("Movimento & Estilo"),
+    COLOR_STYLE("Cor & Estilo"),
+    DISTORTION("Distorção"),
+    ARTISTIC("Artístico"),
+    LIGHT_PARTICLES("Luz & Partículas")
 }
 
 enum class VideoEffectType(
@@ -25,7 +29,30 @@ enum class VideoEffectType(
     CAMERA_SHAKE("Tremor Câmera", VideoEffectCategory.MOTION_STYLE, true),
     NEON_EDGE("Borda Neon", VideoEffectCategory.MOTION_STYLE, false),
     FLASH_STROBE("Flash / Batida", VideoEffectCategory.MOTION_STYLE, true),
-    SPLIT_MIRROR("Espelho / 2×2", VideoEffectCategory.MOTION_STYLE, false)
+    SPLIT_MIRROR("Espelho / 2×2", VideoEffectCategory.MOTION_STYLE, false),
+    NOIR_BW("Noir P&B", VideoEffectCategory.COLOR_STYLE, false),
+    SEPIA_VINTAGE("Sépia Antigo", VideoEffectCategory.COLOR_STYLE, false),
+    DUOTONE("Duotone", VideoEffectCategory.COLOR_STYLE, false),
+    POP_ART("Pop Art", VideoEffectCategory.COLOR_STYLE, false),
+    NEGATIVE("Negativo", VideoEffectCategory.COLOR_STYLE, false),
+    THERMAL_VISION("Visão Térmica", VideoEffectCategory.COLOR_STYLE, false),
+    NIGHT_VISION("Visão Noturna", VideoEffectCategory.COLOR_STYLE, true),
+    FISHEYE("Olho de Peixe", VideoEffectCategory.DISTORTION, false),
+    SWIRL("Redemoinho", VideoEffectCategory.DISTORTION, true),
+    WAVE_RIPPLE("Onda", VideoEffectCategory.DISTORTION, true),
+    KALEIDOSCOPE("Caleidoscópio", VideoEffectCategory.DISTORTION, true),
+    ZOOM_BLUR("Desfoque de Zoom", VideoEffectCategory.DISTORTION, false),
+    MOTION_BLUR("Desfoque de Movimento", VideoEffectCategory.DISTORTION, false),
+    PENCIL_SKETCH("Desenho a Lápis", VideoEffectCategory.ARTISTIC, false),
+    COMIC_HALFTONE("Quadrinhos", VideoEffectCategory.ARTISTIC, false),
+    EMBOSS_RELIEF("Relevo", VideoEffectCategory.ARTISTIC, false),
+    PIXEL_ART("Pixel Art 8-bit", VideoEffectCategory.ARTISTIC, false),
+    LIGHT_LEAK("Vazamento de Luz", VideoEffectCategory.LIGHT_PARTICLES, true),
+    RAIN("Chuva", VideoEffectCategory.LIGHT_PARTICLES, true),
+    SNOW("Neve", VideoEffectCategory.LIGHT_PARTICLES, true),
+    BOKEH_LIGHTS("Bokeh de Luzes", VideoEffectCategory.LIGHT_PARTICLES, true),
+    CRT_SCREEN("Tela CRT", VideoEffectCategory.RETRO_GLITCH, true),
+    TILT_SHIFT("Miniatura Tilt-Shift", VideoEffectCategory.LENS_BLUR, false)
 }
 
 data class VideoEffectConfig(

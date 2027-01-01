@@ -14,6 +14,8 @@ import com.edipro.videoeditor.model.ClipFadeMath
 import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.CutoutBackgroundMode
+import com.edipro.videoeditor.model.ExportOptionsMath
+import com.edipro.videoeditor.model.ExportTimeRange
 import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MainClipFitMode
 import com.edipro.videoeditor.model.MaskConfig
@@ -648,6 +650,7 @@ class DesktopVideoExportEngine {
     suspend fun exportProjectToMp4(
         state: ProjectState,
         outputMp4: File,
+        range: ExportTimeRange? = null,
         onProgress: (Float, String) -> Unit
     ): Result<File> = withContext(Dispatchers.Default) {
         if (!DesktopMediaEngine.isFfmpegAvailable) {
@@ -658,9 +661,14 @@ class DesktopVideoExportEngine {
             return@withContext Result.failure(IllegalStateException("Adicione pelo menos um vídeo, foto ou texto antes de exportar."))
         }
 
+        val span = ExportOptionsMath.clampRange(range, totalDurationMs)
+        if (span.durationMs < ExportOptionsMath.MIN_RANGE_MS) {
+            return@withContext Result.failure(IllegalStateException("O trecho escolhido é curto demais para exportar."))
+        }
+
         val (outW, outH) = computeExportDimensions(state)
         val fps = resolveExportFps(state)
-        val totalFrames = ceil((totalDurationMs / 1000.0) * fps).toInt().coerceAtLeast(1)
+        val totalFrames = ceil((span.durationMs / 1000.0) * fps).toInt().coerceAtLeast(1)
         val tempWav = File(outputMp4.parentFile ?: File("/tmp"), ".edipro_mix_${UUID.randomUUID()}.wav")
         val imageCache = LinkedHashMap<String, BufferedImage>(24, 0.75f, true)
 
@@ -679,7 +687,7 @@ class DesktopVideoExportEngine {
 
             // 1. Mix full 48 kHz stereo audio into temporary WAV
             onProgress(0.04f, "Mixando áudio multi-faixa (48 kHz)...")
-            val stereoPcm = DesktopMediaEngine.mixProjectAudio48kStereo(state, 0L, totalDurationMs) { p ->
+            val stereoPcm = DesktopMediaEngine.mixProjectAudio48kStereo(state, span.startMs, span.endMs) { p ->
                 onProgress(0.04f + p * 0.14f, "Mixando áudio (${(p * 100).roundToInt()}%)...")
             }
             DesktopMediaEngine.writeStereoWav48k(stereoPcm, tempWav)
@@ -739,7 +747,7 @@ class DesktopVideoExportEngine {
                 BufferedOutputStream(proc.outputStream, 256 * 1024).use { pipe ->
                     for (frameIdx in 0 until totalFrames) {
                         kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                        val timeMs = (frameIdx * 1000L) / fps
+                        val timeMs = span.startMs + (frameIdx * 1000L) / fps
                         renderCompositeFrame(
                             canvas = frameCanvas,
                             state = state,
@@ -816,7 +824,7 @@ class DesktopVideoExportEngine {
         return canvas
     }
 
-    private fun renderCompositeFrame(
+    internal fun renderCompositeFrame(
         canvas: BufferedImage,
         state: ProjectState,
         timeMs: Long,
@@ -1240,7 +1248,7 @@ class DesktopVideoExportEngine {
         }
     }
 
-    private fun computeExportDimensions(state: ProjectState): Pair<Int, Int> {
+    internal fun computeExportDimensions(state: ProjectState): Pair<Int, Int> {
         val shortEdge = state.exportResolution.shortEdgePx
         val arW = state.aspectRatio.widthRatio
         val arH = state.aspectRatio.heightRatio
@@ -1252,8 +1260,5 @@ class DesktopVideoExportEngine {
         return (w and 1.inv()).coerceAtLeast(16) to (h and 1.inv()).coerceAtLeast(16)
     }
 
-    private fun resolveExportFps(state: ProjectState): Int {
-        val rifeMax = state.mainClips.mapNotNull { it.rifeFrames?.outputFps }.maxOrNull() ?: 30
-        return rifeMax.coerceIn(24, 60)
-    }
+    internal fun resolveExportFps(state: ProjectState): Int = ExportOptionsMath.resolveExportFps(state)
 }

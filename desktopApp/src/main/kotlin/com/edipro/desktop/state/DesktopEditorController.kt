@@ -6,6 +6,7 @@ import com.edipro.desktop.ai.DesktopAiWorkerMain
 import com.edipro.desktop.ai.DesktopModelManager
 import com.edipro.desktop.media.DesktopAudioPreviewPlayer
 import com.edipro.desktop.media.DesktopClipPlaybackFx
+import com.edipro.desktop.media.DesktopExtraExportEngine
 import com.edipro.desktop.media.DesktopLutEntry
 import com.edipro.desktop.media.DesktopLutLibrary
 import com.edipro.desktop.media.MediaProbeResult
@@ -3290,6 +3291,10 @@ class DesktopEditorController(
     // MP4 Export (Intel VA-API / libx264 via FFmpeg)
     // -------------------------------------------------------------------------
 
+    private val _exportOptions = MutableStateFlow(ExportOptionsUiState())
+    val exportOptions: StateFlow<ExportOptionsUiState> = _exportOptions.asStateFlow()
+
+    /** Opens the export options dialog (format, frame rate, range); the file chooser comes after it. */
     fun startExportDialog() {
         stopPlayback()
         val st = _projectState.value
@@ -3297,11 +3302,199 @@ class DesktopEditorController(
             notifyUser("Adicione pelo menos um vídeo ou foto antes de exportar.")
             return
         }
+        if (_exportState.value.isExporting) return
+        _exportOptions.update { it.copy(isDialogOpen = true) }
+    }
+
+    fun closeExportOptions() {
+        _exportOptions.update { it.copy(isDialogOpen = false) }
+    }
+
+    fun setExportFormat(format: ExportFormat) {
+        _exportOptions.update { it.copy(format = format) }
+    }
+
+    fun setAudioExportFormat(format: AudioExportFormat) {
+        _exportOptions.update { it.copy(audioFormat = format) }
+    }
+
+    fun setGifExportWidth(widthPx: Int) {
+        _exportOptions.update { it.copy(gifWidthPx = widthPx.coerceIn(ExportOptionsMath.GIF_MIN_WIDTH, ExportOptionsMath.GIF_MAX_WIDTH)) }
+    }
+
+    fun setGifExportFps(fps: Int) {
+        _exportOptions.update { it.copy(gifFps = fps.coerceIn(ExportOptionsMath.GIF_MIN_FPS, ExportOptionsMath.GIF_MAX_FPS)) }
+    }
+
+    fun setExportRangeMode(mode: ExportRangeMode) {
+        _exportOptions.update { it.copy(rangeMode = mode) }
+    }
+
+    /** 0 = automatic; any other value must be one of [ExportOptionsMath.FPS_CHOICES]. */
+    fun setExportFps(fps: Int) {
+        val safe = ExportOptionsMath.sanitizeExportFps(fps)
+        if (safe == _projectState.value.exportFps) return
+        commitMutation { it.copy(exportFps = safe) }
+    }
+
+    fun markExportIn() {
+        val t = _projectState.value.playheadMs
+        _exportOptions.update { it.copy(markInMs = t, rangeMode = ExportRangeMode.MARKS) }
+        notifyUser("Entrada marcada em ${formatExportTimecode(t)}")
+    }
+
+    fun markExportOut() {
+        val t = _projectState.value.playheadMs
+        _exportOptions.update { it.copy(markOutMs = t, rangeMode = ExportRangeMode.MARKS) }
+        notifyUser("Saída marcada em ${formatExportTimecode(t)}")
+    }
+
+    fun clearExportMarks() {
+        _exportOptions.update {
+            it.copy(
+                markInMs = null,
+                markOutMs = null,
+                rangeMode = if (it.rangeMode == ExportRangeMode.MARKS) ExportRangeMode.FULL else it.rangeMode
+            )
+        }
+    }
+
+    /** Range the dialog would export right now, or null when the chosen mode has nothing usable. */
+    fun resolveExportRange(
+        st: ProjectState = _projectState.value,
+        opts: ExportOptionsUiState = _exportOptions.value
+    ): ExportTimeRange? = ExportOptionsMath.resolveRange(opts.rangeMode, st, opts.markInMs, opts.markOutMs)
+
+    fun confirmExportOptions() {
+        val st = _projectState.value
+        val opts = _exportOptions.value
+        val range = resolveExportRange(st, opts) ?: run {
+            notifyUser(
+                if (opts.rangeMode == ExportRangeMode.SELECTION) "Selecione um clipe na linha do tempo para exportar só ele."
+                else "Marque a entrada e a saída (teclas I e O) antes de exportar o trecho."
+            )
+            return
+        }
+        _exportOptions.update { it.copy(isDialogOpen = false, runningFormat = opts.format) }
+        val exportRange = range.takeUnless { opts.rangeMode == ExportRangeMode.FULL }
+        when (opts.format) {
+            ExportFormat.MP4 -> startMp4Export(st, exportRange)
+            ExportFormat.GIF -> startGifExport(st, exportRange, opts)
+            ExportFormat.AUDIO -> startAudioExport(st, exportRange, opts.audioFormat)
+        }
+    }
+
+    /** PNG of the frame under the playhead at full export resolution, straight into the videos folder. */
+    fun saveCurrentFrameAsPng() {
+        stopPlayback()
+        val st = _projectState.value
+        if (st.totalDurationMs() <= 0L) {
+            notifyUser("Adicione um vídeo, foto ou texto antes de salvar um quadro.")
+            return
+        }
+        _exportOptions.update { it.copy(isDialogOpen = false) }
+        val timeMs = st.playheadMs
+        scope.launch(Dispatchers.IO) {
+            val dir = DesktopPaths.videosExportDir.apply { mkdirs() }
+            val name = ExportOptionsMath.uniqueFileName(ExportOptionsMath.frameFileName(st.projectName, timeMs)) { File(dir, it).exists() }
+            val target = File(dir, name)
+            val (w, h) = DesktopVideoExportEngine().computeExportDimensions(st)
+            DesktopExtraExportEngine().saveFramePng(st, timeMs, target).fold(
+                onSuccess = { notifyUser("Quadro salvo (${w}×${h}): ${it.absolutePath}") },
+                onFailure = { e -> notifyUser("Erro ao salvar o quadro: ${e.message}") }
+            )
+        }
+    }
+
+    private fun formatExportTimecode(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        return "%02d:%02d.%02d".format(safe / 60_000L, (safe / 1000L) % 60L, (safe % 1000L) / 10L)
+    }
+
+    private fun suggestedExportName(st: ProjectState, range: ExportTimeRange?, ext: String): String =
+        ExportOptionsMath.safeFileBase(st.projectName) + (if (range != null) "_trecho" else "") + ".$ext"
+
+    private fun withExtension(chosen: File, ext: String): File =
+        if (chosen.name.endsWith(".$ext", ignoreCase = true)) chosen else File(chosen.parentFile, "${chosen.name}.$ext")
+
+    private fun startGifExport(st: ProjectState, range: ExportTimeRange?, opts: ExportOptionsUiState) {
+        scope.launch(Dispatchers.IO) {
+            val chosen = ZorinFileDialogs.saveFile(
+                title = "Exportar GIF animado",
+                suggestedFileName = suggestedExportName(st, range, "gif"),
+                initialDir = DesktopPaths.videosExportDir,
+                filterLabel = "GIF animado (*.gif)",
+                extensions = listOf("gif")
+            ) ?: return@launch
+            val finalFile = withExtension(chosen, "gif")
+            exportJob?.cancel()
+            exportJob = scope.launch {
+                _exportState.value = ExportUiState(isExporting = true, progress = 0.01f, statusText = "Preparando GIF...")
+                val res = DesktopExtraExportEngine().exportGif(st, finalFile, range, opts.gifWidthPx, opts.gifFps) { p, stage ->
+                    _exportState.update { it.copy(progress = p, statusText = stage) }
+                }
+                res.fold(
+                    onSuccess = { plan ->
+                        _exportState.value = ExportUiState(
+                            isExporting = false,
+                            progress = 1f,
+                            statusText = "${plan.width} × ${plan.height} · ${plan.fps} fps · ${plan.frameCount} quadros" +
+                                if (plan.wasTruncated) " · só os primeiros 15 s do trecho" else "",
+                            exportedFilePath = finalFile.absolutePath
+                        )
+                    },
+                    onFailure = { e ->
+                        if (e !is CancellationException) {
+                            _exportState.value = ExportUiState(isExporting = false, errorMessage = e.message ?: "Erro ao exportar GIF.")
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun startAudioExport(st: ProjectState, range: ExportTimeRange?, format: AudioExportFormat) {
+        scope.launch(Dispatchers.IO) {
+            val ext = format.fileExtension
+            val chosen = ZorinFileDialogs.saveFile(
+                title = "Exportar áudio ${format.label}",
+                suggestedFileName = suggestedExportName(st, range, ext),
+                initialDir = DesktopPaths.videosExportDir,
+                filterLabel = "Áudio ${format.label} (*.$ext)",
+                extensions = listOf(ext)
+            ) ?: return@launch
+            val finalFile = withExtension(chosen, ext)
+            exportJob?.cancel()
+            exportJob = scope.launch {
+                _exportState.value = ExportUiState(isExporting = true, progress = 0.01f, statusText = "Preparando áudio...")
+                val res = DesktopExtraExportEngine().exportAudio(st, finalFile, range, format) { p, stage ->
+                    _exportState.update { it.copy(progress = p, statusText = stage) }
+                }
+                res.fold(
+                    onSuccess = { out ->
+                        _exportState.value = ExportUiState(
+                            isExporting = false,
+                            progress = 1f,
+                            statusText = "",
+                            exportedFilePath = out.absolutePath
+                        )
+                    },
+                    onFailure = { e ->
+                        if (e !is CancellationException) {
+                            _exportState.value = ExportUiState(isExporting = false, errorMessage = e.message ?: "Erro ao exportar o áudio.")
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun startMp4Export(st: ProjectState, range: ExportTimeRange?) {
         scope.launch(Dispatchers.IO) {
             val safeName = st.projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "EdiPRO_Video" }
             val chosen = ZorinFileDialogs.saveFile(
                 title = "Exportar Vídeo MP4",
-                suggestedFileName = "$safeName.mp4",
+                suggestedFileName = if (range != null) "${safeName}_trecho.mp4" else "$safeName.mp4",
                 initialDir = DesktopPaths.videosExportDir,
                 filterLabel = "Vídeo MP4 (*.mp4)",
                 extensions = listOf("mp4")
@@ -3311,7 +3504,7 @@ class DesktopEditorController(
             exportJob?.cancel()
             exportJob = scope.launch {
                 _exportState.value = ExportUiState(isExporting = true, progress = 0.01f, statusText = "Iniciando renderização...")
-                val res = DesktopVideoExportEngine().exportProjectToMp4(st, finalFile) { p, stage ->
+                val res = DesktopVideoExportEngine().exportProjectToMp4(st, finalFile, range) { p, stage ->
                     _exportState.update { it.copy(progress = p, statusText = stage) }
                 }
                 res.fold(

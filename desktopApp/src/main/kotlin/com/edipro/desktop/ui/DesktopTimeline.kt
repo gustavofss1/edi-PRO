@@ -542,6 +542,8 @@ fun DesktopTimeline(
                         }
                     }
 
+                    ExportRangeTimelineBand(controller) { msToDp(it) }
+
                     // Global Playhead Needle (spanning ruler + all tracks)
                     Box(
                         modifier = Modifier

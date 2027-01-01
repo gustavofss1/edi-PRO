@@ -91,6 +91,12 @@ fun main(args: Array<String>) {
                         event.key == Key.S && !event.isCtrlPressed -> {
                             controller.splitAtPlayhead(); true
                         }
+                        event.key == Key.I && !event.isCtrlPressed -> {
+                            controller.markExportIn(); true
+                        }
+                        event.key == Key.O && !event.isCtrlPressed -> {
+                            controller.markExportOut(); true
+                        }
                         event.key == Key.Z && event.isCtrlPressed && event.isShiftPressed -> {
                             controller.redo(); true
                         }

@@ -21,6 +21,7 @@ import com.edipro.videoeditor.model.CropAspectPreset
 import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.CutoutBackgroundMode
 import com.edipro.videoeditor.model.ExportResolution
+import com.edipro.videoeditor.model.ExportOptionsMath
 import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MainClipFitMode
 import com.edipro.videoeditor.model.MaskConfig
@@ -99,6 +100,7 @@ object ProjectSerializer {
             put("updatedAtMs", state.updatedAtMs)
             put("aspectRatio", state.aspectRatio.name)
             put("exportResolution", state.exportResolution.name)
+            if (state.exportFps != 0) put("exportFps", state.exportFps)
             put("playheadMs", state.playheadMs)
             put("zoomPxPerSec", state.zoomPxPerSec.toDouble())
 
@@ -149,6 +151,7 @@ object ProjectSerializer {
             updatedAtMs = updatedAtMs,
             aspectRatio = aspectRatio,
             exportResolution = exportResolution,
+            exportFps = ExportOptionsMath.sanitizeExportFps(root.int("exportFps", 0).coerceIn(0, 240)),
             mainClips = mainClips,
             audioClips = audioClips,
             overlayTracks = overlayTracks,

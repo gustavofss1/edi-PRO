@@ -703,6 +703,8 @@ data class ProjectState(
     val updatedAtMs: Long = currentEpochMs(),
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.PORTRAIT_9_16,
     val exportResolution: ExportResolution = ExportResolution.FHD_1080,
+    /** Export frame rate (24/25/30/50/60); 0 = automatic, see [ExportOptionsMath.resolveExportFps]. */
+    val exportFps: Int = 0,
     val mainClips: List<MainClip> = emptyList(),
     val audioClips: List<AudioClip> = emptyList(),
     val overlayTracks: List<OverlayTrack> = listOf(

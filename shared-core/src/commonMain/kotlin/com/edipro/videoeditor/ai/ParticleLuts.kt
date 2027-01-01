@@ -4,8 +4,9 @@ import kotlin.math.exp
 import kotlin.math.sqrt
 
 /**
- * Lookup tables used by the particle rasteriser. They are built once (thread-safe lazy) and never
- * change afterwards, so concurrent renders can share them.
+ * Lookup tables used by the particle rasteriser. They are built once, when the object is first used
+ * (thread-safe class initialisation), and never change afterwards, so concurrent renders can share them.
+ * They are plain fields rather than lazy properties because inner loops read them for every pixel.
  */
 internal object ParticleLuts {
 
@@ -25,7 +26,7 @@ internal object ParticleLuts {
      * Windowed gaussian indexed by t = d² / (KERNEL·w)² in [0, 1]:
      * exp(-KERNEL² t) · (1 - t²)², i.e. exp(-d²/w²) that reaches exactly 0 (with zero slope) at the cut.
      */
-    private val gauss: FloatArray by lazy {
+    private val gauss: FloatArray = run {
         val k2 = KERNEL * KERNEL
         FloatArray(G_SIZE + 2) { i ->
             val t = (i.toFloat() / G_SIZE).coerceAtMost(1f)
@@ -34,14 +35,14 @@ internal object ParticleLuts {
         }
     }
 
-    private val erfTable: FloatArray by lazy {
+    private val erfTable: FloatArray = run {
         FloatArray(ERF_SIZE + 2) { i ->
             val x = -ERF_RANGE + 2f * ERF_RANGE * (i.toFloat() / ERF_SIZE)
             erfApprox(x.coerceIn(-ERF_RANGE, ERF_RANGE))
         }
     }
 
-    private val shoulderTable: FloatArray by lazy {
+    private val shoulderTable: FloatArray = run {
         FloatArray(SHOULDER_SIZE + 2) { i ->
             val e = SHOULDER_RANGE * (i.toFloat() / SHOULDER_SIZE)
             shoulderExact(e.coerceAtMost(SHOULDER_RANGE))

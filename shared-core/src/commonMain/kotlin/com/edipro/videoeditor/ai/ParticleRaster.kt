@@ -38,6 +38,8 @@ internal class ParticleTarget(
     val colMin = IntArray(rows) { Int.MAX_VALUE }
     val colMax = IntArray(rows) { -1 }
     var dirty = false
+    /** Texels visited by the rasteriser since this target was created (a deterministic cost measure). */
+    var work = 0L
 
     fun clear() {
         if (!dirty) return
@@ -98,7 +100,7 @@ internal object ParticleRaster {
     private const val MIN_W = 0.62f
 
     private const val COS_LUT = 1024
-    private val cosTable: FloatArray by lazy { FloatArray(COS_LUT + 1) { cos(it * 2.0 * kotlin.math.PI / COS_LUT).toFloat() } }
+    private val cosTable: FloatArray = FloatArray(COS_LUT + 1) { cos(it * 2.0 * kotlin.math.PI / COS_LUT).toFloat() }
 
     private fun cos01(turns: Float): Float {
         val f = turns - floor(turns)
@@ -110,7 +112,7 @@ internal object ParticleRaster {
         val f = list.f
         when (list.kind(i)) {
             DOT -> if (t.channels == 3) dotAdd(f, o, t) else dotNormal(f, o, t)
-            STREAK -> if (t.channels == 3) streak(f, o, t)
+            STREAK -> if (t.channels == 3) streak(f, o, t) else if (t.channels == 1) streakDensity(f, o, t)
             PUFF -> if (t.channels == 4) puff(f, o, t, list.variant(i))
             RECT -> if (t.channels == 4) rect(f, o, t)
             RING -> if (t.channels == 4) ring(f, o, t)
@@ -149,6 +151,7 @@ internal object ParticleRaster {
         if (x0 > x1 || y0 > y1) return
         val data = t.data
         val tw = t.w
+        t.work += (x1 - x0 + 1).toLong() * (y1 - y0 + 1)
         for (py in y0..y1) {
             val dy = py + 0.5f - y
             val dy2 = dy * dy * invR2
@@ -196,6 +199,7 @@ internal object ParticleRaster {
         val data = t.data
         val tw = t.w
         val ext2 = ext * ext
+        t.work += (x1 - x0 + 1).toLong() * (y1 - y0 + 1)
         for (py in y0..y1) {
             val dy = py + 0.5f - y
             val dy2 = dy * dy
@@ -267,13 +271,16 @@ internal object ParticleRaster {
         if (bx0 > bx1 || by0 > by1) return
         val data = t.data
         val tw = t.w
-        val constW = abs(w1 - w0) < 1e-4f
-        val invWc = 1f / w0
-        val invRc2 = 1f / (KERNEL * KERNEL * w0 * w0)
+        // The width tapers along the streak; its reciprocal is interpolated so the inner loop has no division.
+        val iw0 = 1f / w0
+        val iw1 = 1f / w1
+        val diw = iw1 - iw0
+        val invK2 = 1f / (KERNEL * KERNEL)
         var touchedA = Int.MAX_VALUE
         var touchedB = Int.MIN_VALUE
         var touchedL = Int.MAX_VALUE
         var touchedR = Int.MIN_VALUE
+        var visited = 0L
         for (py in by0..by1) {
             val cy = py + 0.5f
             // Row interval where the pixel can be inside the capsule: |d| <= rad and -rad <= s <= len + rad.
@@ -294,6 +301,7 @@ internal object ParticleRaster {
             val pxA = max(bx0, ceil(lo - 0.5f).toInt())
             val pxB = min(bx1, floor(hi - 0.5f).toInt())
             if (pxA > pxB) continue
+            visited += pxB - pxA + 1
             var idx = ((py - t.row0) * tw + pxA) * 3
             var wrote = false
             for (px in pxA..pxB) {
@@ -302,20 +310,14 @@ internal object ParticleRaster {
                 val d = cx * nx + dConst
                 var fr = s * invLen
                 if (fr < 0f) fr = 0f else if (fr > 1f) fr = 1f
-                val tt: Float
-                val invW: Float
-                if (constW) {
-                    tt = d * d * invRc2
-                    invW = invWc
-                } else {
-                    val w = w0 + (w1 - w0) * fr
-                    val rr = KERNEL * w
-                    tt = d * d / (rr * rr)
-                    invW = 1f / w
-                }
+                val invW = iw0 + diw * fr
+                val tt = d * d * invW * invW * invK2
                 if (tt < 1f) {
                     val across = ParticleLuts.g(tt)
-                    val along = 0.5f * (ParticleLuts.erf(s * invW) - ParticleLuts.erf((s - len) * invW)) * norm
+                    val ea = s * invW
+                    val eb = (s - len) * invW
+                    // Away from both ends of a long streak the along profile is exactly 1.
+                    val along = if (ea >= ERF_FLAT && eb <= -ERF_FLAT) norm else 0.5f * (ParticleLuts.erf(ea) - ParticleLuts.erf(eb)) * norm
                     val v = (i0 + (i1 - i0) * fr) * across * along
                     if (v > 0f) {
                         data[idx] += (r0 + (r1 - r0) * fr) * v
@@ -333,8 +335,117 @@ internal object ParticleRaster {
                 if (pxB > touchedR) touchedR = pxB
             }
         }
+        t.work += visited
         if (touchedA <= touchedB) t.markSpan(touchedA, touchedB, touchedL, touchedR)
     }
+
+    /**
+     * A streak into a density target (1 channel: the flame): the same profile as [streak] without colour,
+     * cut at [DENSITY_CUT] widths, where it has fallen to ~5 % of its peak, well below what the flame's
+     * density threshold can show, which saves about half the pixels.
+     */
+    private fun streakDensity(f: FloatArray, o: Int, t: ParticleTarget) {
+        val sc = t.scale
+        val x0 = (f[o + 4] - t.ox) * sc
+        val y0 = (f[o + 5] - t.oy) * sc
+        val x1 = (f[o + 6] - t.ox) * sc
+        val y1 = (f[o + 7] - t.oy) * sc
+        var w0 = f[o + 8] * sc
+        var w1 = f[o + 9] * sc
+        var i0 = f[o + 16]
+        var i1 = f[o + 17]
+        val normalized = f[o + 18] > 0.5f
+        val wMax = max(w0, w1)
+        if (wMax < MIN_W) {
+            val k = MIN_W / wMax
+            w0 *= k; w1 *= k
+            i0 /= k; i1 /= k
+        }
+        val dxs = x1 - x0
+        val dys = y1 - y0
+        val len = sqrt(dxs * dxs + dys * dys)
+        val wAvg = 0.5f * (w0 + w1)
+        if (len < 0.02f * wAvg) {
+            if (!normalized) return
+            val iv = 0.5f * (i0 + i1)
+            streakAsDot(t, 0.5f * (x0 + x1), 0.5f * (y0 + y1), wAvg, iv, 0f, 0f)
+            return
+        }
+        val ux = dxs / len
+        val uy = dys / len
+        val nx = -uy
+        val ny = ux
+        val rad = DENSITY_CUT * max(w0, w1)
+        val norm = if (normalized) 1f / max(1e-4f, ParticleLuts.erf(len / (2f * wAvg))) else 1f
+        val invLen = 1f / len
+        val bx0 = max(0, floor(min(x0, x1) - rad).toInt())
+        val bx1 = min(t.w - 1, ceil(max(x0, x1) + rad).toInt())
+        val by0 = max(t.row0, floor(min(y0, y1) - rad).toInt())
+        val by1 = min(t.row0 + t.rows - 1, ceil(max(y0, y1) + rad).toInt())
+        if (bx0 > bx1 || by0 > by1) return
+        val data = t.data
+        val tw = t.w
+        val iw0 = 1f / w0
+        val diw = 1f / w1 - iw0
+        val di = i1 - i0
+        val invK2 = 1f / (KERNEL * KERNEL)
+        val cut = (DENSITY_CUT / KERNEL) * (DENSITY_CUT / KERNEL)
+        var touchedA = Int.MAX_VALUE
+        var touchedB = Int.MIN_VALUE
+        var touchedL = Int.MAX_VALUE
+        var touchedR = Int.MIN_VALUE
+        var visited = 0L
+        for (py in by0..by1) {
+            val cy = py + 0.5f
+            var lo = bx0 + 0.5f
+            var hi = bx1 + 0.5f
+            val dConst = (cy - y0) * ny - x0 * nx
+            if (abs(nx) > 1e-6f) {
+                val a = (-rad - dConst) / nx
+                val b = (rad - dConst) / nx
+                lo = max(lo, min(a, b)); hi = min(hi, max(a, b))
+            } else if (abs(dConst) > rad) continue
+            val sConst = (cy - y0) * uy - x0 * ux
+            if (abs(ux) > 1e-6f) {
+                val a = (-rad - sConst) / ux
+                val b = (len + rad - sConst) / ux
+                lo = max(lo, min(a, b)); hi = min(hi, max(a, b))
+            } else if (sConst < -rad || sConst > len + rad) continue
+            val pxA = max(bx0, ceil(lo - 0.5f).toInt())
+            val pxB = min(bx1, floor(hi - 0.5f).toInt())
+            if (pxA > pxB) continue
+            visited += pxB - pxA + 1
+            var idx = (py - t.row0) * tw + pxA
+            for (px in pxA..pxB) {
+                val cx = px + 0.5f
+                val s = cx * ux + sConst
+                val d = cx * nx + dConst
+                var fr = s * invLen
+                if (fr < 0f) fr = 0f else if (fr > 1f) fr = 1f
+                val invW = iw0 + diw * fr
+                val tt = d * d * invW * invW * invK2
+                if (tt < cut) {
+                    val ea = s * invW
+                    val eb = (s - len) * invW
+                    val along = if (ea >= ERF_FLAT && eb <= -ERF_FLAT) 2f else ParticleLuts.erf(ea) - ParticleLuts.erf(eb)
+                    data[idx] += (i0 + di * fr) * ParticleLuts.g(tt) * 0.5f * along * norm
+                }
+                idx++
+            }
+            if (py < touchedA) touchedA = py
+            if (py > touchedB) touchedB = py
+            if (pxA < touchedL) touchedL = pxA
+            if (pxB > touchedR) touchedR = pxB
+        }
+        t.work += visited
+        if (touchedA <= touchedB) t.markSpan(touchedA, touchedB, touchedL, touchedR)
+    }
+
+    /** erf(x) is 1 (to float precision of the lookup) from here on. */
+    private const val ERF_FLAT = 3.2f
+
+    /** Where density streaks are cut, in widths (the gaussian is at exp(-3.1) ~ 5 % of its peak there). */
+    private const val DENSITY_CUT = 1.75f
 
     private fun streakAsDot(t: ParticleTarget, x: Float, y: Float, w: Float, r: Float, g: Float, b: Float) {
         val rad = KERNEL * w
@@ -345,26 +456,35 @@ internal object ParticleRaster {
         val y1 = min(t.row0 + t.rows - 1, ceil(y + rad).toInt())
         if (x0 > x1 || y0 > y1) return
         val data = t.data
+        val ch = t.channels
+        t.work += (x1 - x0 + 1).toLong() * (y1 - y0 + 1)
         for (py in y0..y1) {
             val dy = py + 0.5f - y
             val dy2 = dy * dy * invR2
             if (dy2 >= 1f) continue
-            var idx = ((py - t.row0) * t.w + x0) * 3
+            var idx = ((py - t.row0) * t.w + x0) * ch
             for (px in x0..x1) {
                 val dx = px + 0.5f - x
                 val tt = dx * dx * invR2 + dy2
                 if (tt < 1f) {
                     val v = ParticleLuts.g(tt)
                     data[idx] += r * v
-                    data[idx + 1] += g * v
-                    data[idx + 2] += b * v
+                    if (ch == 3) {
+                        data[idx + 1] += g * v
+                        data[idx + 2] += b * v
+                    }
                 }
-                idx += 3
+                idx += ch
             }
         }
         t.markSpan(y0, y1, x0, x1)
     }
 
+    /**
+     * Textured smoke puff: a billow sprite, rotated, optionally mirrored and stretched along its rotated x
+     * axis (wisps). Lit from world-up whatever its rotation: the light direction is turned into sprite space
+     * and the two baked shade maps facing it are blended, so a whole plume is lit from the same side.
+     */
     private fun puff(f: FloatArray, o: Int, t: ParticleTarget, variant: Int) {
         val sc = t.scale
         val x = (f[o + 4] - t.ox) * sc
@@ -374,31 +494,55 @@ internal object ParticleRaster {
         val cr = f[o + 7]; val cg = f[o + 8]; val cb = f[o + 9]
         val alpha = f[o + 10]
         val ca = f[o + 11]; val sa = f[o + 12]; val mirror = f[o + 13]
+        val stretch = max(1f, f[o + 14])
         val sprites = ParticleSmokeSprites.sprites
         val v = variant % ParticleSmokeSprites.VARIANTS
         val dens = sprites.density[v]
-        val shade = sprites.shade[v]
+        // Direction towards the light (world up) in sprite space, and the two shade maps that face it.
+        val lx = -sa * mirror
+        val ly = -ca
+        val lsum = max(1e-4f, abs(lx) + abs(ly))
+        val wy = abs(ly) / lsum
+        val wx = abs(lx) / lsum
+        val shadeY = sprites.shade[v][if (ly < 0f) ParticleSmokeSprites.FROM_TOP else ParticleSmokeSprites.FROM_BOTTOM]
+        val shadeX = sprites.shade[v][if (lx < 0f) ParticleSmokeSprites.FROM_LEFT else ParticleSmokeSprites.FROM_RIGHT]
         val size = ParticleSmokeSprites.SIZE
         val maxI = size - 2
         val half = size * 0.5f
-        val x0 = max(0, floor(x - rad).toInt())
-        val x1 = min(t.w - 1, ceil(x + rad).toInt())
-        val y0 = max(t.row0, floor(y - rad).toInt())
-        val y1 = min(t.row0 + t.rows - 1, ceil(y + rad).toInt())
+        val ra = rad * stretch
+        val ex = sqrt(ra * ra * ca * ca + rad * rad * sa * sa)
+        val ey = sqrt(ra * ra * sa * sa + rad * rad * ca * ca)
+        val x0 = max(0, floor(x - ex).toInt())
+        val x1 = min(t.w - 1, ceil(x + ex).toInt())
+        val y0 = max(t.row0, floor(y - ey).toInt())
+        val y1 = min(t.row0 + t.rows - 1, ceil(y + ey).toInt())
         if (x0 > x1 || y0 > y1) return
         val invR = 1f / rad
+        val invRa = 1f / ra
         val data = t.data
         val tw = t.w
-        // Sprite-space increments per buffer pixel (rotation + mirror), so the inner loop only adds.
-        val dqxDx = ca * invR * mirror
+        // Sprite-space increments per buffer pixel (rotation, mirror, stretch), so the inner loop only adds.
+        val dqxDx = ca * invRa * mirror
         val dqyDx = -sa * invR
+        // Row extent of the ellipse: q(dx)² = A dx² + B dx + C < 1 (q is the sprite-space radius).
+        val qa = ca * ca * invRa * invRa + sa * sa * invR * invR
+        var visited = 0L
         for (py in y0..y1) {
             val dy = py + 0.5f - y
-            val dx0 = x0 + 0.5f - x
-            var qx = (dx0 * ca + dy * sa) * invR * mirror
+            val qb = 2f * dy * ca * sa * (invRa * invRa - invR * invR)
+            val qc = dy * dy * (sa * sa * invRa * invRa + ca * ca * invR * invR) - 1f
+            val disc = qb * qb - 4f * qa * qc
+            if (disc <= 0f) continue
+            val sq = sqrt(disc)
+            val rx0 = max(x0, floor(x - 0.5f + (-qb - sq) / (2f * qa)).toInt())
+            val rx1 = min(x1, ceil(x - 0.5f + (-qb + sq) / (2f * qa)).toInt())
+            if (rx0 > rx1) continue
+            visited += rx1 - rx0 + 1
+            val dx0 = rx0 + 0.5f - x
+            var qx = (dx0 * ca + dy * sa) * invRa * mirror
             var qy = (-dx0 * sa + dy * ca) * invR
-            var idx = ((py - t.row0) * tw + x0) * 4
-            for (px in x0..x1) {
+            var idx = ((py - t.row0) * tw + rx0) * 4
+            for (px in rx0..rx1) {
                 val q2 = qx * qx + qy * qy
                 if (q2 < 1f) {
                     val tx = (qx + 1f) * half - 0.5f
@@ -418,10 +562,9 @@ internal object ParticleRaster {
                     val d = dTop + (dBot - dTop) * fy
                     val a = alpha * d
                     if (a > 1e-4f) {
-                        val s00 = shade[k]; val s10 = shade[k + 1]; val s01 = shade[k + size]; val s11 = shade[k + size + 1]
-                        val sTop = s00 + (s10 - s00) * fx
-                        val sBot = s01 + (s11 - s01) * fx
-                        val sh = sTop + (sBot - sTop) * fy
+                        // The shade maps are smooth: the nearest texel is enough.
+                        val ks = k + (if (fy >= 0.5f) size else 0) + (if (fx >= 0.5f) 1 else 0)
+                        val sh = shadeY[ks] * wy + shadeX[ks] * wx
                         val ia = 1f - a
                         data[idx] = min(1f, cr * sh) * a + data[idx] * ia
                         data[idx + 1] = min(1f, cg * sh) * a + data[idx + 1] * ia
@@ -434,6 +577,7 @@ internal object ParticleRaster {
                 idx += 4
             }
         }
+        t.work += visited
         t.markSpan(y0, y1, x0, x1)
     }
 
@@ -461,6 +605,7 @@ internal object ParticleRaster {
         val tw = t.w
         val hx5 = hx + 0.5f
         val hy5 = hy + 0.5f
+        t.work += (x1 - x0 + 1).toLong() * (y1 - y0 + 1)
         for (py in y0..y1) {
             val dy = py + 0.5f - y
             var idx = ((py - t.row0) * tw + x0) * 4
@@ -514,6 +659,7 @@ internal object ParticleRaster {
         val h2x = 0.34f * rad; val h2y = 0.36f * rad
         val h2r = KERNEL * max(0.6f, 0.06f * rad)
         val invH2 = 1f / (h2r * h2r)
+        t.work += (x1 - x0 + 1).toLong() * (y1 - y0 + 1)
         for (py in y0..y1) {
             val dy = py + 0.5f - y
             var idx = ((py - t.row0) * tw + x0) * 4
@@ -568,6 +714,7 @@ internal object ParticleRaster {
         t.markSpan(y0, y1, x0, x1)
     }
 
+    /** Four-point star: two thin arms (only their own strips are visited) plus a soft round core. */
     private fun glint(f: FloatArray, o: Int, t: ParticleTarget) {
         val sc = t.scale
         val x = (f[o + 4] - t.ox) * sc
@@ -581,46 +728,78 @@ internal object ParticleRaster {
         if (coreW < MIN_W) { inten *= (coreW / MIN_W) * (coreW / MIN_W); coreW = MIN_W }
         val cr = f[o + 9]; val cg = f[o + 10]; val cb = f[o + 11]
         val c = f[o + 13]; val s = f[o + 14]
-        val ext = max(arm + KERNEL * armW, KERNEL * coreW) + 1f
-        val x0 = max(0, floor(x - ext).toInt())
-        val x1 = min(t.w - 1, ceil(x + ext).toInt())
-        val y0 = max(t.row0, floor(y - ext).toInt())
-        val y1 = min(t.row0 + t.rows - 1, ceil(y + ext).toInt())
-        if (x0 > x1 || y0 > y1) return
+        val armI = 0.85f * armK * f[o + 12]
+        glintArm(t, x, y, c, s, arm, armW, armI, cr, cg, cb)
+        glintArm(t, x, y, -s, c, arm, armW, armI, cr, cg, cb)
+        streakAsDot(t, x, y, coreW, cr * inten, cg * inten, cb * inten)
+    }
+
+    /**
+     * One glint arm: a thin gaussian line through (x, y) along the unit direction (ax, ay), half length [arm],
+     * fading quadratically towards its tips. Only the pixels of its own rotated strip are visited.
+     */
+    private fun glintArm(t: ParticleTarget, x: Float, y: Float, ax: Float, ay: Float, arm: Float, armW: Float,
+                         inten: Float, cr: Float, cg: Float, cb: Float) {
+        if (inten <= 0f) return
+        val hw = KERNEL * armW
+        val ex = abs(ax) * arm + abs(ay) * hw
+        val ey = abs(ay) * arm + abs(ax) * hw
+        val bx0 = max(0, floor(x - ex).toInt())
+        val bx1 = min(t.w - 1, ceil(x + ex).toInt())
+        val by0 = max(t.row0, floor(y - ey).toInt())
+        val by1 = min(t.row0 + t.rows - 1, ceil(y + ey).toInt())
+        if (bx0 > bx1 || by0 > by1) return
+        val invArm = 1f / arm
+        val invR2 = 1f / (hw * hw)
         val data = t.data
         val tw = t.w
-        val invArmR2 = 1f / (KERNEL * KERNEL * armW * armW)
-        val invCoreR2 = 1f / (KERNEL * KERNEL * coreW * coreW)
-        val invArm = 1f / arm
-        val armI = 0.85f * armK * f[o + 12]
-        for (py in y0..y1) {
-            val dy = py + 0.5f - y
-            var idx = ((py - t.row0) * tw + x0) * 3
-            for (px in x0..x1) {
-                val dx = px + 0.5f - x
-                val uu = dx * c + dy * s
-                val vv = -dx * s + dy * c
-                val au = abs(uu)
-                val av = abs(vv)
-                var v = 0f
-                if (au < arm) {
-                    val q = 1f - au * invArm
-                    v += ParticleLuts.g(vv * vv * invArmR2) * q * q
-                }
-                if (av < arm) {
-                    val q = 1f - av * invArm
-                    v += ParticleLuts.g(uu * uu * invArmR2) * q * q
-                }
-                v = v * armI + inten * ParticleLuts.g((uu * uu + vv * vv) * invCoreR2)
-                if (v > 0f) {
-                    data[idx] += cr * v
-                    data[idx + 1] += cg * v
-                    data[idx + 2] += cb * v
+        var visited = 0L
+        var touchedA = Int.MAX_VALUE
+        var touchedB = Int.MIN_VALUE
+        var touchedL = Int.MAX_VALUE
+        var touchedR = Int.MIN_VALUE
+        for (py in by0..by1) {
+            val cy = py + 0.5f - y
+            // Pixel centre cx (relative to x): along = cx*ax + cy*ay in [-arm, arm], across = -cx*ay + cy*ax in [-hw, hw].
+            var lo = bx0 + 0.5f - x
+            var hi = bx1 + 0.5f - x
+            if (abs(ax) > 1e-6f) {
+                val a = (-arm - cy * ay) / ax
+                val b = (arm - cy * ay) / ax
+                lo = max(lo, min(a, b)); hi = min(hi, max(a, b))
+            } else if (abs(cy * ay) > arm) continue
+            if (abs(ay) > 1e-6f) {
+                val a = (cy * ax - hw) / ay
+                val b = (cy * ax + hw) / ay
+                lo = max(lo, min(a, b)); hi = min(hi, max(a, b))
+            } else if (abs(cy * ax) > hw) continue
+            val pxA = max(bx0, ceil(lo + x - 0.5f).toInt())
+            val pxB = min(bx1, floor(hi + x - 0.5f).toInt())
+            if (pxA > pxB) continue
+            visited += pxB - pxA + 1
+            var idx = ((py - t.row0) * tw + pxA) * 3
+            for (px in pxA..pxB) {
+                val cx = px + 0.5f - x
+                val along = abs(cx * ax + cy * ay)
+                val across = -cx * ay + cy * ax
+                val q = 1f - along * invArm
+                if (q > 0f) {
+                    val v = ParticleLuts.g(across * across * invR2) * q * q * inten
+                    if (v > 0f) {
+                        data[idx] += cr * v
+                        data[idx + 1] += cg * v
+                        data[idx + 2] += cb * v
+                    }
                 }
                 idx += 3
             }
+            if (py < touchedA) touchedA = py
+            if (py > touchedB) touchedB = py
+            if (pxA < touchedL) touchedL = pxA
+            if (pxB > touchedR) touchedR = pxB
         }
-        t.markSpan(y0, y1, x0, x1)
+        t.work += visited
+        if (touchedA <= touchedB) t.markSpan(touchedA, touchedB, touchedL, touchedR)
     }
 
     // ---------------------------------------------------------------------------------------------

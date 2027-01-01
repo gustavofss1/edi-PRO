@@ -40,9 +40,8 @@ internal object ParticleGlowFx {
         val tf = ctx.tf
         val pr = red(cfg.colorArgb); val pg = green(cfg.colorArgb); val pb = blue(cfg.colorArgb)
         val sr = red(cfg.secondaryColorArgb); val sg = green(cfg.secondaryColorArgb); val sb = blue(cfg.secondaryColorArgb)
-        // Deep and dark ends of the ramp: powers raise saturation (orange -> red, blue -> deep blue).
+        // Deep end of the ember colours: a power raises saturation (orange -> red, blue -> deep blue).
         val dr = pr.pow(1.6f) * 0.85f; val dg = pg.pow(1.6f) * 0.85f; val db = pb.pow(1.6f) * 0.85f
-        val kr = pr.pow(2.4f) * 0.38f; val kg = pg.pow(2.4f) * 0.38f; val kb = pb.pow(2.4f) * 0.38f
         val flickNow = ParticleEffects.fireFlicker(ctx.seed, t)
         val speedK = cfg.speed.coerceIn(0.3f, 2.5f)
         val ch = (ctx.seed and 1023).toFloat()
@@ -77,13 +76,16 @@ internal object ParticleGlowFx {
                 x += ctx.vec2[0] * turb
                 y += ctx.vec2[1] * turb
             }
-            val radius = 0.045f * u * cfg.size * s * (1f + 2.6f * (1f - (1f - lu) * (1f - lu))) * (0.8f + 0.4f * u01(h, 5))
-            val alpha = 0.04f * cfg.intensity * ParticleLuts.smoothstep(0f, 0.15f, lu) * (1f - ParticleLuts.smoothstep(0.2f, 1f, lu))
+            val radius = 0.04f * u * ctx.sizeK(s) * (1f + 2.2f * (1f - (1f - lu) * (1f - lu))) * (0.8f + 0.4f * u01(h, 5))
+            val alpha = 0.075f * min(1.4f, cfg.intensity) * ParticleLuts.smoothstep(0f, 0.15f, lu) * (1f - ParticleLuts.smoothstep(0.25f, 1f, lu))
             val cr = 0.2f + 0.04f * pr
             val cg = 0.185f + 0.03f * pg
             val cb = 0.175f + 0.02f * pb
-            val rot = s11(h, 6) * 0.6f + s11(h, 7) * 0.3f * age
-            out.puff(SOFT_NORMAL, x, y, radius, cr, cg, cb, alpha, rot, u01(h, 8) < 0.5f, (h ushr 3) % ParticleSmokeSprites.VARIANTS)
+            // Thin wisps: older puffs line up with the rise and stretch along it.
+            val align = ParticleLuts.smoothstep(0.1f, 0.5f, lu)
+            val rot = dir + (s11(h, 6) * 0.6f + s11(h, 7) * 0.3f * age) * (1f - align)
+            val stretch = 1.3f + (0.8f + 0.8f * u01(h, 9)) * ParticleLuts.smoothstep(0.1f, 0.9f, lu)
+            out.puff(SOFT_NORMAL, x, y, radius, cr, cg, cb, alpha, rot, u01(h, 8) < 0.5f, (h ushr 3) % ParticleSmokeSprites.VARIANTS, stretch)
             ctx.particleCount++
         }
 
@@ -129,7 +131,7 @@ internal object ParticleGlowFx {
             flamePoint(p.x, p.y, cd, sd, hMax, half, along0, latN, laneC, inLane, phase, max(0f, lu - 0.1f), tf, ch, speedK, turb, fl, ctx.vec2)
             var bx = ctx.vec2[0]
             var by = ctx.vec2[1]
-            val w = FIRE_BLOB * u * cfg.size * s * (0.75f + 0.5f * u01(h, 7)) * (1f - 0.62f * lu) *
+            val w = FIRE_BLOB * u * ctx.sizeK(s) * (0.75f + 0.5f * u01(h, 7)) * (1f - 0.62f * lu) *
                 (0.65f + 0.35f * ParticleLuts.smoothstep(0f, 0.1f, lu))
             // Stretch along the local flow, more as the gas speeds up: smooth, upright tongues.
             val dx = x - bx
@@ -149,19 +151,11 @@ internal object ParticleGlowFx {
             val streaks = 0.78f + 0.44f * ParticleLuts.clamp01(0.5f + ParticleNoise.noise3(sideN / (0.55f * half), hn * 4.2f - tf * 3.8f * speedK, tf * 0.5f + ch))
             val inten = FIRE_HEAT * capBoost * cfg.intensity * flickNow * pinch * streaks *
                 ParticleLuts.smoothstep(0f, 0.06f, lu) * (1f - lu).pow(0.6f)
-            // Blob colours only tint the glow around the flame (the flame itself is coloured by its heat):
-            // warm at the base, deeper red higher up. Normalised, so the heat is carried by [inten] alone.
-            val heat = (0.35f + 0.6f * lu + 0.15f * abs(latN)).coerceIn(0f, 1f)
-            val ramp0 = ctx.colorA
-            val ramp1 = ctx.colorB
-            fireRamp((heat - 0.03f).coerceIn(0f, 1f), sr, sg, sb, pr, pg, pb, dr, dg, db, kr, kg, kb, ramp0)
-            fireRamp((heat + 0.03f).coerceIn(0f, 1f), sr, sg, sb, pr, pg, pb, dr, dg, db, kr, kg, kb, ramp1)
-            normalizeMax(ramp0)
-            normalizeMax(ramp1)
-            // Narrower at the leading end, so tongues end in points rather than round blobs.
+            // The blobs only add density (heat): the renderer colours the flame, and its glow, by the
+            // density through the flame ramp. Narrower at the leading end, so tongues end in points.
             out.streak(
                 SOFT_ADD, bx, by, x, y, w, w * (0.9f - 0.35f * lu),
-                ramp0[0], ramp0[1], ramp0[2], ramp1[0], ramp1[1], ramp1[2],
+                1f, 1f, 1f, 1f, 1f, 1f,
                 inten, inten * (0.92f - 0.2f * lu), true
             )
             ctx.particleCount++
@@ -212,7 +206,7 @@ internal object ParticleGlowFx {
             val bright = 0.55f + 0.9f * u01(h, 10) * u01(h, 10)
             val inten = 1.35f * bright * cfg.intensity * tw * ParticleLuts.smoothstep(0f, 0.06f, lu) *
                 (1f - ParticleLuts.smoothstep(0.5f, 1f, lu))
-            val w = (0.0024f + 0.0018f * u01(h, 8)) * u * cfg.size * s
+            val w = (0.0024f + 0.0018f * u01(h, 8)) * u * ctx.sizeK(s)
             val cool = ParticleLuts.smoothstep(0f, 0.85f, lu)
             val cr = lerp(lerp(sr, pr, 0.35f), dr, cool)
             val cg = lerp(lerp(sg, pg, 0.35f), dg, cool)
@@ -257,58 +251,6 @@ internal object ParticleGlowFx {
         out[1] = py + sd * (hgt + along0) + cd * side
     }
 
-    private fun normalizeMax(c: FloatArray) {
-        val m = max(c[0], max(c[1], c[2]))
-        if (m > 1e-4f) {
-            c[0] /= m; c[1] /= m; c[2] /= m
-        } else {
-            c[0] = 1f; c[1] = 1f; c[2] = 1f
-        }
-    }
-
-    /** Fire colour at normalised life [x]: hot (secondary) -> primary -> deep -> dark, written to out[0..2]. */
-    private fun fireRamp(
-        x: Float,
-        sr: Float, sg: Float, sb: Float,
-        pr: Float, pg: Float, pb: Float,
-        dr: Float, dg: Float, db: Float,
-        kr: Float, kg: Float, kb: Float,
-        out: FloatArray
-    ) {
-        val r: Float
-        val g: Float
-        val b: Float
-        when {
-            x < 0.12f -> {
-                val f = x / 0.12f
-                r = lerp(sr, lerp(sr, pr, 0.5f), f)
-                g = lerp(sg, lerp(sg, pg, 0.5f), f)
-                b = lerp(sb, lerp(sb, pb, 0.5f), f)
-            }
-            x < 0.34f -> {
-                val f = (x - 0.12f) / 0.22f
-                r = lerp(lerp(sr, pr, 0.5f), pr, f)
-                g = lerp(lerp(sg, pg, 0.5f), pg, f)
-                b = lerp(lerp(sb, pb, 0.5f), pb, f)
-            }
-            x < 0.64f -> {
-                val f = (x - 0.34f) / 0.30f
-                r = lerp(pr, dr, f)
-                g = lerp(pg, dg, f)
-                b = lerp(pb, db, f)
-            }
-            else -> {
-                val f = ((x - 0.64f) / 0.36f).coerceIn(0f, 1f)
-                r = lerp(dr, kr, f)
-                g = lerp(dg, kg, f)
-                b = lerp(db, kb, f)
-            }
-        }
-        out[0] = r
-        out[1] = g
-        out[2] = b
-    }
-
     // ---------------------------------------------------------------------------------------------
     // LIGHTNING: procedural bolts (midpoint displacement + forks) re-striking in bursts, drawn as a
     // crisp white core, a coloured halo and (in the renderer) a wide bloom; crackling sparks at the source.
@@ -332,8 +274,8 @@ internal object ParticleGlowFx {
         val dir = (cfg.directionDeg + p.rotationDeg) * DEG
         val spread = cfg.spreadDeg * DEG
         val reach = 0.34f * u * s
-        val coreW = 0.0016f * u * cfg.size * s
-        val haloW = 0.0072f * u * cfg.size * s
+        val coreW = 0.0016f * u * ctx.sizeK(s)
+        val haloW = 0.0072f * u * ctx.sizeK(s)
         val jag = 0.30f * (0.55f + 0.45f * cfg.turbulence)
         val srcR = cfg.emitterRadius * u * s
         val bx = FloatArray(BOLT_POINTS)
@@ -400,7 +342,7 @@ internal object ParticleGlowFx {
                 val yb = p.y + kinPos(vy0, g, 3f, ab)
                 val lu = age / life
                 val si = 1.7f * cfg.intensity * (1f - lu)
-                val w = 0.0013f * u * cfg.size * s
+                val w = 0.0013f * u * ctx.sizeK(s)
                 out.streak(FINE_ADD, xb, yb, xa, ya, w, w, pr, pg, pb, sr, sg, sb, si * 0.5f, si, true)
                 ctx.particleCount++
             }
@@ -410,13 +352,13 @@ internal object ParticleGlowFx {
         // cold start, fades in with the first strikes like the light does).
         val e = min(1.6f, envSum)
         if (e > 0f) {
-            out.dot(FINE_ADD, p.x, p.y, 0.0085f * u * s * cfg.size, sr, sg, sb, 1.25f * e * cfg.intensity)
-            out.dot(SOFT_ADD, p.x, p.y, 0.03f * u * s * cfg.size, pr, pg, pb, 0.32f * e * cfg.intensity)
+            out.dot(FINE_ADD, p.x, p.y, 0.0085f * u * ctx.sizeK(s), sr, sg, sb, 1.25f * e * cfg.intensity)
+            out.dot(SOFT_ADD, p.x, p.y, 0.03f * u * ctx.sizeK(s), pr, pg, pb, 0.32f * e * cfg.intensity)
         }
         val startup = if (ctx.prewarm) 1f else if (t <= 0.0) 0f else ParticleLuts.smoothstep(0f, 0.45f, ctx.tf)
         val corona = startup * (0.16f + 0.1f * ParticleNoise.noise1(ctx.tf * 11f, ctx.seed and 511)) * cfg.intensity
         if (corona > 0f) {
-            out.dot(FINE_ADD, p.x, p.y, 0.0055f * u * s * cfg.size, lerp(pr, sr, 0.6f), lerp(pg, sg, 0.6f), lerp(pb, sb, 0.6f), corona)
+            out.dot(FINE_ADD, p.x, p.y, 0.0055f * u * ctx.sizeK(s), lerp(pr, sr, 0.6f), lerp(pg, sg, 0.6f), lerp(pb, sb, 0.6f), corona)
             ctx.particleCount++
         }
     }
@@ -487,7 +429,7 @@ internal object ParticleGlowFx {
         if (fadeIn <= 0f) return
         val ch = ctx.seed and 1023
         val pulse = 1f + 0.10f * sin(TWO_PI * 1.3f * cfg.speed * tf) + 0.05f * ParticleNoise.noise1(tf * 3f, ch)
-        val rc = 0.032f * u * cfg.size * s * pulse * (0.6f + 0.4f * fadeIn)
+        val rc = 0.032f * u * ctx.sizeK(s) * pulse * (0.6f + 0.4f * fadeIn)
         val inten = cfg.intensity * fadeIn
 
         // Core orb: wide halo, coloured body, swirling plasma texture, hot white centre.
@@ -534,7 +476,7 @@ internal object ParticleGlowFx {
             val omega = (2.2f + 1.3f * u01(h, 4)) * cfg.speed * sign
             val theta = u01(h, 5) * TWO_PI + omega * tf
             val trail = 1.15f * sign
-            val w0 = 0.0034f * u * cfg.size * s
+            val w0 = 0.0034f * u * ctx.sizeK(s)
             var prevX = 0f
             var prevY = 0f
             var prevI = 0f
@@ -580,7 +522,7 @@ internal object ParticleGlowFx {
             val flat = 0.55f + 0.3f * u01(h, 6)
             val env = ParticleLuts.smoothstep(0f, 0.3f, lu) * (1f - ParticleLuts.smoothstep(0.86f, 1f, lu)) * fadeIn
             if (env <= 0.003f) return@forEachBirth
-            val w = 0.0022f * u * cfg.size * s
+            val w = 0.0022f * u * ctx.sizeK(s)
             var px0 = 0f
             var py0 = 0f
             var pi0 = 0f
@@ -631,7 +573,7 @@ internal object ParticleGlowFx {
                     ax[q] = cx + cos(ang) * (rad * bulge + jit)
                     ay[q] = cy + sin(ang) * (rad * bulge + jit)
                 }
-                drawBolt(out, ax, ay, arcPts, 0.0012f * u * s * cfg.size, 0.0042f * u * s * cfg.size, env * 0.8f, 0.6f,
+                drawBolt(out, ax, ay, arcPts, 0.0012f * u * ctx.sizeK(s), 0.0042f * u * ctx.sizeK(s), env * 0.8f, 0.6f,
                     sr, sg, sb, pr, pg, pb)
                 ctx.particleCount++
             }
@@ -681,8 +623,8 @@ internal object ParticleGlowFx {
             val flare = min(1.5f, ParticleEffects.sparksBurstLevel(cfg, t))
             val fl = 0.75f + 0.25f * ParticleNoise.noise1(ctx.tf * 17f, ctx.seed and 511)
             val s = p.scale
-            ctx.out.dot(FINE_ADD, p.x, p.y, 0.0055f * u * s * cfg.size, sr, sg, sb, (0.9f + 0.6f * flare) * fl * fade * cfg.intensity)
-            ctx.out.dot(SOFT_ADD, p.x, p.y, 0.022f * u * s * cfg.size, pr, pg, pb, (0.18f + 0.22f * flare) * fl * fade * cfg.intensity)
+            ctx.out.dot(FINE_ADD, p.x, p.y, 0.0055f * u * ctx.sizeK(s), sr, sg, sb, (0.9f + 0.6f * flare) * fl * fade * cfg.intensity)
+            ctx.out.dot(SOFT_ADD, p.x, p.y, 0.022f * u * ctx.sizeK(s), pr, pg, pb, (0.18f + 0.22f * flare) * fl * fade * cfg.intensity)
             ctx.particleCount++
         }
     }
@@ -732,7 +674,7 @@ internal object ParticleGlowFx {
         val frame = floor(ctx.tSec / 0.033).toLong()
         val twinkle = 0.8f + 0.2f * u01(ParticleNoise.hash(h, 3, frame), 0)
         val inten = 1.6f * cfg.intensity * (1f - lu).pow(1.1f) * twinkle
-        val w = 0.0021f * u * cfg.size * s * (0.8f + 0.4f * u01(h, 6))
+        val w = 0.0021f * u * ctx.sizeK(s) * (0.8f + 0.4f * u01(h, 6))
         val out = ctx.out
         out.streak(FINE_ADD, xb, yb, xm, ym, w * 0.6f, w * 0.8f, hr, hg, hb, hr, hg, hb, inten * 0.08f, inten * 0.4f, false)
         out.streak(FINE_ADD, xm, ym, xa, ya, w * 0.8f, w, hr, hg, hb, lerp(hr, sr, 0.35f), lerp(hg, sg, 0.35f), lerp(hb, sb, 0.35f),
@@ -796,9 +738,9 @@ internal object ParticleGlowFx {
             val cg = lerp(pg, sg, mixC)
             val cb = lerp(pb, sb, mixC)
             if (u01(h, 10) < 0.28f) {
-                val arm = (0.016f + 0.024f * u01(h, 11)) * u * cfg.size * s * (0.25f + 0.75f * tw)
-                val armW = 0.0013f * u * cfg.size * s
-                val coreW = 0.0032f * u * cfg.size * s
+                val arm = (0.016f + 0.024f * u01(h, 11)) * u * ctx.sizeK(s) * (0.25f + 0.75f * tw)
+                val armW = 0.0013f * u * ctx.sizeK(s)
+                val coreW = 0.0032f * u * ctx.sizeK(s)
                 val inten = 1.7f * env * (0.2f + 0.8f * tw)
                 // Soft magical haze around each star.
                 ctx.out.dot(SOFT_ADD, x, y, arm * 0.55f, cr, cg, cb, 0.12f * inten)
@@ -807,7 +749,7 @@ internal object ParticleGlowFx {
                     inten, s11(h, 12) * 0.26f + p.rotationDeg * DEG)
             } else {
                 // Fine glowing dust, slightly motion-blurred along its drift.
-                val w = (0.0018f + 0.0027f * u01(h, 11)) * u * cfg.size * s
+                val w = (0.0018f + 0.0027f * u01(h, 11)) * u * ctx.sizeK(s)
                 val bl = 0.05f
                 ctx.out.streak(FINE_ADD, x - vx * bl, y - vy * bl, x, y, w * 0.7f, w, cr, cg, cb, cr, cg, cb,
                     0.4f * env * (0.4f + 0.6f * tw), 1.2f * env * (0.4f + 0.6f * tw), true)
@@ -883,7 +825,7 @@ internal object ParticleGlowFx {
             cr = lerp(cr, sr, hot); cg = lerp(cg, sg, hot); cb = lerp(cb, sb, hot)
             // A few big, lazy embers among many small ones.
             val big = u01(h, 12) < 0.14f
-            val w = (if (big) 0.005f + 0.0028f * u01(h, 11) else 0.0021f + 0.0025f * u01(h, 11)) * u * cfg.size * s
+            val w = (if (big) 0.005f + 0.0028f * u01(h, 11) else 0.0021f + 0.0025f * u01(h, 11)) * u * ctx.sizeK(s)
             val ib = if (big) inten * 0.8f else inten
             ctx.out.streak(FINE_ADD, xb, yb, xa, ya, w * 0.85f, w, cr, cg, cb, cr, cg, cb, ib * 0.7f, ib, true)
             ctx.particleCount++

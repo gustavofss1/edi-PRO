@@ -5,10 +5,13 @@ import com.edipro.videoeditor.model.ParticleEmitterConfig
 import com.edipro.videoeditor.model.ParticleEmitterPose
 import com.edipro.videoeditor.model.ParticleType
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -76,13 +79,47 @@ internal class ParticleRenderStyle(
      * its colour over bright backgrounds.
      */
     val flameRamp: FloatArray = FloatArray(0),
-    /** Resolution scale of the SOFT_NORMAL layer, when it can be coarser than the additive one. */
-    val softNormalScale: Float = softScale
+    /** Resolution scale of the SOFT_NORMAL layer (smoke), picked separately from the flame's. */
+    val softNormalScale: Float = softScale,
+    /** Full-resolution detail (noise warp and carving) applied to the flame density; null = none. */
+    val flameDetail: ParticleDetailStyle? = null,
+    /** Full-resolution detail (flow-aligned density noise) applied to the smoke layer; null = none. */
+    val smokeDetail: ParticleDetailStyle? = null
 ) {
     companion object {
         val NONE = ParticleRenderStyle(1f, 0, IntArray(0), IntArray(0), 0f, 0f, 0)
     }
 }
+
+/**
+ * Frame of reference and strength of the full-resolution detail the renderer adds to a low-resolution
+ * layer with [ParticleDetailNoise]. The noise lives in a flow frame: "along" follows [upX], [upY] (the
+ * direction the gas rises), "across" is perpendicular, both measured from ([ax], [ay]) in units of
+ * L = 1 / [invL] canvas px. Frequencies are noise tiles per L; scrolls are tile offsets along the flow
+ * (fractional, so they stay precise at any sim time).
+ */
+internal class ParticleDetailStyle(
+    val ax: Float,
+    val ay: Float,
+    val upX: Float,
+    val upY: Float,
+    val invL: Float,
+    val fAcross1: Float,
+    val fAlong1: Float,
+    val seed1: Float,
+    val scroll1: Float,
+    val fAcross2: Float = 0f,
+    val fAlong2: Float = 0f,
+    val seed2: Float = 0f,
+    val scroll2: Float = 0f,
+    /** Warp amplitude (units of L) at the base and at [heightL] above it. */
+    val warp0: Float = 0f,
+    val warp1: Float = 0f,
+    val heightL: Float = 1f,
+    /** Density carved away by the noise at the base and at [heightL] (smoke: modulation depth in [carve1]). */
+    val carve0: Float = 0f,
+    val carve1: Float = 0f
+)
 
 /**
  * Deterministic particle emitters (smoke, fire, lightning, energy, sparks, magic dust, embers, snow,
@@ -105,8 +142,8 @@ object ParticleSystem {
     /**
      * Pure and deterministic (thread-safe, random access in time). [poseAtLocalMs] is the emitter pose at
      * an item-local time (may be negative for prewarm or split history). It is called for birth times
-     * (world-space trails, cached on a grid of at most 10 ms, interpolated) and once for [localMs]
-     * (local-space effects such as the energy orbit or lightning, and the layer opacity/visibility).
+     * (world-space trails, cached on a time grid and interpolated, see [ParticlePoseCache]) and once for
+     * [localMs] (local-space effects such as the energy orbit or lightning, and the layer opacity/visibility).
      */
     fun simulate(
         config: ParticleEmitterConfig,
@@ -128,8 +165,8 @@ object ParticleSystem {
         val simMs = ParticleTuning.simClockMs(origin, localMs)
         val maxLifeSec = ParticleTuning.maxLifeSec(cfg)
         val poses = ParticlePoseCache(
-            stepMs = ParticleTuning.poseStepMs(maxLifeSec),
             simOriginMs = origin,
+            simMs = simMs,
             fromSimMs = simMs - ceil(maxLifeSec * 1000.0).toLong() - 50L,
             toSimMs = simMs + 50L,
             poseAtLocalMs = poseAtLocalMs
@@ -148,7 +185,7 @@ object ParticleSystem {
         ParticleEffects.emit(ctx)
         if (ctx.particleCount == 0 || list.isEmpty()) return ParticleFrame.empty(canvasW, canvasH)
 
-        val style = ParticleTuning.renderStyle(cfg, unit)
+        val style = ParticleTuning.renderStyle(cfg, unit, list, canvasW, canvasH, ctx.current, simMs)
         val margin = style.bloomMarginPx.toFloat()
         val l = floor(list.minX - margin).coerceIn(0f, canvasW.toFloat()).toInt()
         val t = floor(list.minY - margin).coerceIn(0f, canvasH.toFloat()).toInt()
@@ -162,7 +199,8 @@ object ParticleSystem {
      * Light the emitter casts at [localMs] (null when its light is disabled). Position = emitter (fire:
      * the flame body; lightning: pulled towards the active bolts), colour = light colour or particle
      * colour, radius in canvas px, intensity with the type's modulation (fire flicker, lightning strikes
-     * in sync with the bolts, energy pulse, shimmer for magic dust and embers).
+     * in sync with the bolts, energy pulse, shimmer for magic dust and embers), scaled down with the
+     * emitter intensity below 1 (so it goes dark with the particles).
      */
     fun lightAt(
         config: ParticleEmitterConfig,
@@ -185,6 +223,8 @@ object ParticleSystem {
         val flicker = cfg.light.flicker
         var intensity = cfg.light.intensity * (1f - flicker + flicker * lit.modulation) * lit.startup
         intensity *= if (p.visible) p.opacity.coerceIn(0f, 1f) else 0f
+        // The light fades out with the particles: an emitter at intensity 0 draws nothing and casts nothing.
+        intensity *= cfg.intensity.coerceIn(0f, 1f)
         if (!intensity.isFinite()) intensity = 0f
         return ParticleLightSample(
             x = p.x + lit.dx,
@@ -207,64 +247,120 @@ internal class ParticlePoseSample {
 }
 
 /**
- * Emitter poses on a fixed grid of sim times (absolute sim clock, so both halves of a split clip sample
- * the same instants), fetched lazily and linearly interpolated. The callback runs at most once per grid
- * point; with the grid step chosen by [ParticleTuning.poseStepMs] that is at most ~300 calls per frame.
+ * Emitter poses of the birth times, sampled on grids of absolute sim times (so both halves of a split clip
+ * sample the same instants), fetched lazily and linearly interpolated; the callback runs at most once per
+ * grid point.
+ *
+ * Recent births (the last [FINE_WINDOW_MS] of sim time and the current time) use a 10 ms grid. When an
+ * emitter's particles live longer than about [SINGLE_GRID_MS], older births use a coarser grid (a multiple
+ * of 10 ms, at most [COARSE_POINTS] points), blended into the fine one over [BLEND_MS] so a particle never
+ * jumps when it changes grids. That keeps the callback at about 300 calls per frame even for 25 s snow
+ * trails, and the old part of a trail only follows the emitter path more smoothly.
  */
 internal class ParticlePoseCache(
-    private val stepMs: Long,
     private val simOriginMs: Long,
+    simMs: Long,
     fromSimMs: Long,
     toSimMs: Long,
     private val poseAtLocalMs: (Long) -> ParticleEmitterPose
 ) {
-    private val kMin = floorDiv(fromSimMs, stepMs)
-    private val kMax = floorDiv(toSimMs, stepMs) + 1
-    private val n = (kMax - kMin + 1).coerceIn(1L, MAX_POINTS).toInt()
-    private val xs = FloatArray(n)
-    private val ys = FloatArray(n)
-    private val ss = FloatArray(n)
-    private val rs = FloatArray(n)
-    private val os = FloatArray(n)
-    private val vis = BooleanArray(n)
-    private val filled = BooleanArray(n)
     var calls = 0
         private set
 
-    private fun fetch(k: Long): Int {
-        val idx = (k - kMin).coerceIn(0L, (n - 1).toLong()).toInt()
-        if (!filled[idx]) {
-            val kk = kMin + idx
-            val p = ParticleTuning.safePose(poseAtLocalMs(kk * stepMs - simOriginMs))
-            calls++
-            xs[idx] = p.x
-            ys[idx] = p.y
-            ss[idx] = p.scale
-            rs[idx] = p.rotationDeg
-            os[idx] = p.opacity
-            vis[idx] = p.visible
-            filled[idx] = true
-        }
-        return idx
-    }
+    private val split = toSimMs - fromSimMs > SINGLE_GRID_MS
+    /** Births at or after [blendEnd] use the fine grid only, before [blendStart] the coarse grid only. */
+    private val blendEnd = if (split) simMs - FINE_WINDOW_MS else fromSimMs
+    private val blendStart = blendEnd - BLEND_MS
+    private val fine = Grid(FINE_STEP_MS, if (split) blendStart else fromSimMs, toSimMs, null)
+    private val coarse = if (split) {
+        val step = max(FINE_STEP_MS, ceil((blendEnd - fromSimMs).toDouble() / COARSE_POINTS / FINE_STEP_MS).toLong() * FINE_STEP_MS)
+        Grid(step, fromSimMs, blendEnd, fine)
+    } else null
+    private val tmp = ParticlePoseSample()
 
     /** Pose at an absolute sim time (seconds), interpolated between grid points, written into [out]. */
     fun at(simSec: Double, out: ParticlePoseSample) {
         val ms = simSec * 1000.0
-        val kf = floor(ms / stepMs)
-        val frac = ((ms - kf * stepMs) / stepMs).toFloat().coerceIn(0f, 1f)
-        val k = kf.toLong()
-        val a = fetch(k)
-        val b = fetch(k + 1)
-        out.x = xs[a] + (xs[b] - xs[a]) * frac
-        out.y = ys[a] + (ys[b] - ys[a]) * frac
-        out.scale = ss[a] + (ss[b] - ss[a]) * frac
-        var dr = rs[b] - rs[a]
-        while (dr > 180f) dr -= 360f
-        while (dr < -180f) dr += 360f
-        out.rotationDeg = rs[a] + dr * frac
-        out.opacity = os[a] + (os[b] - os[a]) * frac
-        out.visible = if (frac < 0.5f) vis[a] else vis[b]
+        val c = coarse
+        if (c == null || ms >= blendEnd) {
+            fine.at(ms, out)
+            return
+        }
+        if (ms <= blendStart) {
+            c.at(ms, out)
+            return
+        }
+        fine.at(ms, out)
+        c.at(ms, tmp)
+        val w = ((ms - blendStart) / BLEND_MS).toFloat().coerceIn(0f, 1f)
+        out.x = tmp.x + (out.x - tmp.x) * w
+        out.y = tmp.y + (out.y - tmp.y) * w
+        out.scale = tmp.scale + (out.scale - tmp.scale) * w
+        out.rotationDeg = tmp.rotationDeg + shortestDeg(out.rotationDeg - tmp.rotationDeg) * w
+        out.opacity = tmp.opacity + (out.opacity - tmp.opacity) * w
+        out.visible = if (w >= 0.5f) out.visible else tmp.visible
+    }
+
+    private inner class Grid(val stepMs: Long, fromMs: Long, toMs: Long, private val finer: Grid?) {
+        private val kMin = floorDiv(fromMs, stepMs)
+        private val kMax = floorDiv(toMs, stepMs) + 1
+        private val n = (kMax - kMin + 1).coerceIn(1L, MAX_POINTS).toInt()
+        val xs = FloatArray(n)
+        val ys = FloatArray(n)
+        val ss = FloatArray(n)
+        val rs = FloatArray(n)
+        val os = FloatArray(n)
+        val vis = BooleanArray(n)
+        private val filled = BooleanArray(n)
+
+        /** True when instant [ms] (a multiple of this grid's step) lies inside the grid. */
+        fun owns(ms: Long): Boolean = ms >= kMin * stepMs && ms <= (kMin + n - 1) * stepMs
+
+        fun fetch(k: Long): Int {
+            val idx = (k - kMin).coerceIn(0L, (n - 1).toLong()).toInt()
+            if (!filled[idx]) {
+                val ms = (kMin + idx) * stepMs
+                val f = finer
+                if (f != null && f.owns(ms)) {
+                    // Shared instant: reuse the finer grid's sample instead of asking again.
+                    val j = f.fetch(ms / f.stepMs)
+                    xs[idx] = f.xs[j]; ys[idx] = f.ys[j]; ss[idx] = f.ss[j]
+                    rs[idx] = f.rs[j]; os[idx] = f.os[j]; vis[idx] = f.vis[j]
+                } else {
+                    val p = ParticleTuning.safePose(poseAtLocalMs(ms - simOriginMs))
+                    calls++
+                    xs[idx] = p.x
+                    ys[idx] = p.y
+                    ss[idx] = p.scale
+                    rs[idx] = p.rotationDeg
+                    os[idx] = p.opacity
+                    vis[idx] = p.visible
+                }
+                filled[idx] = true
+            }
+            return idx
+        }
+
+        fun at(ms: Double, out: ParticlePoseSample) {
+            val kf = floor(ms / stepMs)
+            val frac = ((ms - kf * stepMs) / stepMs).toFloat().coerceIn(0f, 1f)
+            val k = kf.toLong()
+            val a = fetch(k)
+            val b = fetch(k + 1)
+            out.x = xs[a] + (xs[b] - xs[a]) * frac
+            out.y = ys[a] + (ys[b] - ys[a]) * frac
+            out.scale = ss[a] + (ss[b] - ss[a]) * frac
+            out.rotationDeg = rs[a] + shortestDeg(rs[b] - rs[a]) * frac
+            out.opacity = os[a] + (os[b] - os[a]) * frac
+            out.visible = if (frac < 0.5f) vis[a] else vis[b]
+        }
+    }
+
+    private fun shortestDeg(d: Float): Float {
+        var r = d
+        while (r > 180f) r -= 360f
+        while (r < -180f) r += 360f
+        return r
     }
 
     private fun floorDiv(a: Long, b: Long): Long {
@@ -272,9 +368,16 @@ internal class ParticlePoseCache(
         return if ((a % b != 0L) && ((a < 0L) != (b < 0L))) q - 1 else q
     }
 
-    private companion object {
-        /** The grid never needs more than ~310 points; this only bounds memory for corrupt inputs. */
-        const val MAX_POINTS = 4096L
+    companion object {
+        const val FINE_STEP_MS = 10L
+        /** Trails up to this long (ms of sim time) use the fine grid only (~300 points). */
+        const val SINGLE_GRID_MS = 3_000L
+        /** Recent births on the fine grid when the trail is longer. */
+        const val FINE_WINDOW_MS = 1_600L
+        const val BLEND_MS = 300L
+        const val COARSE_POINTS = 90L
+        /** Only bounds memory for corrupt inputs: the grids never need more than ~200 points each. */
+        private const val MAX_POINTS = 4096L
     }
 }
 
@@ -317,6 +420,13 @@ internal class ParticleSimContext(
     }
 
     /**
+     * Footprint factor of one particle: size times the pose scale, capped at [ParticleTuning.MAX_VISUAL_SIZE].
+     * A scaled-up emitter still spreads wider and moves faster with its full scale; only each particle stops
+     * growing, so the cost of drawing one stays bounded.
+     */
+    fun sizeK(scale: Float): Float = min(cfg.size * scale, ParticleTuning.MAX_VISUAL_SIZE)
+
+    /**
      * Visits particles of a steady stream with [ratePerSec] births whose age is below [maxLifeSec]
      * (oldest first). Births are jittered so the stream never looks like a metronome. Without prewarm,
      * nothing is born before sim time 0.
@@ -344,6 +454,9 @@ internal object ParticleTuning {
 
     /** Hard cap of live particles per emitter (performance budget). */
     const val MAX_LIVE = 1500
+
+    /** Largest particle footprint factor (size x pose scale), see [ParticleSimContext.sizeK]. */
+    const val MAX_VISUAL_SIZE = 4f
 
     /**
      * Sim times are kept within about ±3 years. Real projects are far inside this range; it only stops
@@ -408,17 +521,11 @@ internal object ParticleTuning {
         return base * cfg.lifetime
     }
 
-    /** Pose grid step: 10 ms, widened for very long-lived emitters so the callback runs <= ~300 times. */
-    fun poseStepMs(maxLifeSec: Double): Long {
-        val windowMs = maxLifeSec * 1000.0 + 100.0
-        return max(10L, ceil(windowMs / 300.0).toLong())
-    }
-
     private class Bloom(val sigma1: Float, val weight1: Float, val sigma2: Float, val weight2: Float)
 
     private fun bloomOf(type: ParticleType): Bloom? = when (type) {
         // Fire: a tight glow plus a wide, warm spill of light around the flame.
-        ParticleType.FIRE -> Bloom(0.016f, 0.2f, 0.065f, 0.4f)
+        ParticleType.FIRE -> Bloom(0.016f, 0.2f, 0.055f, 0.42f)
         ParticleType.LIGHTNING -> Bloom(0.012f, 1.0f, 0.055f, 0.8f)
         ParticleType.ENERGY -> Bloom(0.013f, 0.7f, 0.055f, 0.5f)
         ParticleType.SPARKS -> Bloom(0.008f, 0.8f, 0.035f, 0.45f)
@@ -430,11 +537,11 @@ internal object ParticleTuning {
     /** Flame densities (relative to the emitter intensity) covered by the flame ramp. */
     const val FLAME_D_MAX = 4f
     const val FLAME_RAMP_N = 160
-    /** Density window of the flame's crisp edge. */
-    private const val FLAME_EDGE0 = 0.15f
+    /** Density window of the flame's edge (below [FLAME_EDGE0] the flame is empty). */
+    const val FLAME_EDGE0 = 0.15f
     private const val FLAME_EDGE1 = 0.36f
     /** Density at which the flame reaches its hottest colour. */
-    private const val FLAME_D_HOT = 3.2f
+    private const val FLAME_D_HOT = 2.5f
 
     /**
      * Flame look by density (see [ParticleRenderStyle.flameRamp]). Temperature rises with density: the
@@ -482,28 +589,74 @@ internal object ParticleTuning {
         return ramp
     }
 
-    fun renderStyle(cfg: ParticleEmitterConfig, unit: Float): ParticleRenderStyle {
+    /**
+     * Render settings of one frame. The flame density (fire) and the smoke layer are drawn at a reduced
+     * resolution: about 200 texels per U on a preview and 0.45 / [SMOKE_FRACTION] of the resolution on an
+     * export (and at least [SMOKE_MIN_TEXELS] texels per U for smoke), but never more texels than their work budget
+     * ([FLAME_BUDGET] / [SMOKE_BUDGET] times the canvas area), so huge or numerous primitives get a coarser
+     * layer instead of a slower frame. Full-resolution detail is added back by the renderer (flame warp,
+     * smoke texture), anchored to the current emitter [pose].
+     */
+    fun renderStyle(
+        cfg: ParticleEmitterConfig,
+        unit: Float,
+        list: ParticleDrawList,
+        canvasW: Int,
+        canvasH: Int,
+        pose: ParticleEmitterPose,
+        simMs: Long
+    ): ParticleRenderStyle {
         val type = cfg.type
-        // Soft layers only hold big, blurry shapes: render them at about [softTexels] px per U.
-        // Smoke sprites have no detail beyond ~128 px, so smoke goes coarser than flames and halos.
-        val softTexels = when (type) {
-            ParticleType.SMOKE -> 240f
-            ParticleType.FIRE -> 200f
-            else -> 300f
-        }
-        val softScale = min(1f, softTexels / unit)
-        // Fire's thin smoke is only a faint haze: a coarse layer is enough.
-        val softNormalScale = if (type == ParticleType.FIRE) min(1f, 110f / unit) else softScale
-        val flameLevel = if (type == ParticleType.FIRE) max(0.05f, cfg.intensity) else 0f
+        val area = canvasW.toDouble() * canvasH
+        val fire = type == ParticleType.FIRE
+        val softScale = if (fire) {
+            // From FLAME_MIN_TEXELS per U on a 560 px preview to 0.45 of the resolution on a 1080 px export.
+            val texels = max(FLAME_MIN_TEXELS, FLAME_MIN_TEXELS + FLAME_TEXEL_SLOPE * (unit - 560f))
+            budgetScale(list, ParticleDrawList.SOFT_ADD, min(1f, texels / unit), FLAME_BUDGET * area, canvasW, canvasH)
+        } else 1f
+        val smokeBase = if (fire) min(1f, max(FIRE_SMOKE_FRACTION, FIRE_SMOKE_MIN_TEXELS / unit)) else min(1f, max(SMOKE_FRACTION, SMOKE_MIN_TEXELS / unit))
+        val softNormalScale = budgetScale(list, ParticleDrawList.SOFT_NORMAL, smokeBase, SMOKE_BUDGET * area, canvasW, canvasH)
+        val flameLevel = if (fire) max(0.05f, cfg.intensity) else 0f
         val flameRamp = if (flameLevel > 0f) flameRamp(cfg) else FloatArray(0)
+        val p = safePose(pose)
+        val dir = (cfg.directionDeg + p.rotationDeg) * ParticleEffects.DEG
+        val upX = cos(dir)
+        val upY = sin(dir)
+        val len = unit * p.scale.coerceIn(0.05f, 20f)
+        val tSec = simMs / 1000.0
+        val speedK = cfg.speed.coerceIn(0.3f, 2.5f).toDouble()
+        val flameDetail = if (fire) {
+            val heightK = (0.55f + 0.45f * cfg.gravity) * cfg.lifetime.pow(0.35f) * cfg.speed.coerceIn(0.3f, 2.5f).pow(0.3f)
+            val turb = 0.55f + 0.45f * cfg.turbulence.coerceIn(0f, 2f)
+            ParticleDetailStyle(
+                ax = p.x, ay = p.y, upX = upX, upY = upY, invL = 1f / len,
+                fAcross1 = 3.4f, fAlong1 = 1.45f, seed1 = 0.37f + (cfg.seed and 63) / 64f,
+                scroll1 = frac(tSec * 0.85 * speedK * 1.45),
+                // The finer octave only where its smallest features still span a few output pixels.
+                fAcross2 = if (len >= 800f) 7.5f else 0f, fAlong2 = 3.6f, seed2 = 0.71f + (cfg.seed and 127) / 128f,
+                scroll2 = frac(tSec * 1.15 * speedK * 3.6),
+                warp0 = 0.005f * turb, warp1 = 0.04f * turb, heightL = 0.55f * heightK,
+                carve0 = 0.02f, carve1 = 0.5f
+            )
+        } else null
+        val smokeDetail = if (type == ParticleType.SMOKE || fire) {
+            ParticleDetailStyle(
+                ax = 0f, ay = 0f, upX = upX, upY = upY, invL = 1f / len,
+                fAcross1 = 2.1f, fAlong1 = 0.95f, seed1 = 0.13f + (cfg.seed and 63) / 64f,
+                scroll1 = frac(tSec * 0.09 * speedK * 0.95),
+                carve1 = if (fire) 0.55f else 0.7f
+            )
+        } else null
         val bloom = bloomOf(type)
-            ?: return ParticleRenderStyle(softScale, 0, IntArray(0), IntArray(0), 0f, 0f, 0, flameLevel, flameRamp, softNormalScale)
+            ?: return ParticleRenderStyle(softScale, 0, IntArray(0), IntArray(0), 0f, 0f, 0, flameLevel, flameRamp, softNormalScale,
+                flameDetail, smokeDetail)
         val s1 = bloom.sigma1 * unit
         val s2 = bloom.sigma2 * unit
         val down = (s1 / 2.5f).roundToInt().coerceIn(1, 4)
         val r1 = boxesForGauss(s1 / down)
-        val r2 = boxesForGauss(s2 / down)
-        val reach = max(r1.sum(), r2.sum())
+        // The wide glow is blurred on a grid twice as coarse as the bloom buffer.
+        val r2 = boxesForGauss(s2 / (2 * down))
+        val reach = max(r1.sum() + 2, 2 * r2.sum() + 4)
         return ParticleRenderStyle(
             softScale = softScale,
             bloomDown = down,
@@ -511,11 +664,64 @@ internal object ParticleTuning {
             bloomRadii2 = r2,
             bloomWeight1 = bloom.weight1,
             bloomWeight2 = bloom.weight2,
-            bloomMarginPx = (reach + 2) * down + 2,
+            bloomMarginPx = reach * down + 2,
             flameLevel = flameLevel,
             flameRamp = flameRamp,
-            softNormalScale = softNormalScale
+            softNormalScale = softNormalScale,
+            flameDetail = flameDetail,
+            smokeDetail = smokeDetail
         )
+    }
+
+    /** Flame density layer: texels per U (at least, and gained per px of U above 560), budget per canvas px. */
+    private const val FLAME_MIN_TEXELS = 200f
+    private const val FLAME_TEXEL_SLOPE = 0.55f
+    private const val FLAME_BUDGET = 0.3
+    /** Smoke layer (smoke puffs; fire's thin smoke is coarser) and its budget per canvas px. */
+    private const val SMOKE_FRACTION = 0.3f
+    private const val SMOKE_MIN_TEXELS = 240f
+    private const val FIRE_SMOKE_FRACTION = 0.16f
+    private const val FIRE_SMOKE_MIN_TEXELS = 100f
+    private const val SMOKE_BUDGET = 0.25
+    /** Coarsest layer scale a budget can force (only reached by canvas-sized primitives). */
+    private const val MIN_LAYER_SCALE = 1f / 32f
+
+    private fun frac(v: Double): Float {
+        val f = v - floor(v)
+        return if (f.isFinite()) f.toFloat() else 0f
+    }
+
+    /**
+     * Largest layer scale <= [base] whose estimated raster work, the sum over the layer's primitives of
+     * their (canvas-clipped) box in texels, stays within [budget] texels.
+     */
+    fun budgetScale(list: ParticleDrawList, layer: Int, base: Float, budget: Double, canvasW: Int, canvasH: Int): Float {
+        var a = 0.0
+        var b = 0.0
+        var n = 0
+        val f = list.f
+        for (i in 0 until list.size) {
+            if (list.layer(i) != layer) continue
+            val o = i * ParticleDrawList.STRIDE
+            val x0 = f[o + ParticleDrawList.B_MINX].coerceIn(0f, canvasW.toFloat())
+            val y0 = f[o + ParticleDrawList.B_MINY].coerceIn(0f, canvasH.toFloat())
+            val x1 = f[o + ParticleDrawList.B_MAXX].coerceIn(0f, canvasW.toFloat())
+            val y1 = f[o + ParticleDrawList.B_MAXY].coerceIn(0f, canvasH.toFloat())
+            val bw = (x1 - x0).toDouble()
+            val bh = (y1 - y0).toDouble()
+            a += bw * bh
+            b += bw + bh
+            n++
+        }
+        if (n == 0) return base
+        // Work(s) = sum (bw s + c)(bh s + c) = a s^2 + c b s + c^2 n, with c texels of slack per axis.
+        val c = 2.0
+        fun work(s: Double) = a * s * s + c * b * s + c * c * n
+        if (work(base.toDouble()) <= budget) return base
+        val k = c * c * n - budget
+        if (k >= 0.0 || a <= 0.0) return MIN_LAYER_SCALE
+        val s = (-c * b + sqrt(c * c * b * b - 4.0 * a * k)) / (2.0 * a)
+        return s.toFloat().coerceIn(MIN_LAYER_SCALE, base)
     }
 
     /** Radii of 3 box blurs whose repeated application approximates a gaussian of [sigma] px. */

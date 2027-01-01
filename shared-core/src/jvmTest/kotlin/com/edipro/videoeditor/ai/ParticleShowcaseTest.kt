@@ -125,10 +125,11 @@ class ParticleShowcaseTest {
 
     /**
      * Where each preset sits on the 9:16 frame (canvas fractions) and its emitter scale: hand-held effects
-     * at the raised hand; snow is an area emitter above the frame; confetti bursts up from low in the frame.
+     * at the raised hand; snow keeps its default centred area, which fills the frame; confetti bursts up
+     * from low in the frame.
      */
     private fun placement(type: ParticleType, anchor: List<Float>): Triple<Float, Float, Float> = when (type) {
-        ParticleType.SNOW -> Triple(0.5f, 0.26f, 1.35f)
+        ParticleType.SNOW -> Triple(0.5f, 0.5f, 1f)
         ParticleType.CONFETTI -> Triple(0.5f, 0.76f, 1f)
         else -> Triple(anchor[0], anchor[1], 1f)
     }

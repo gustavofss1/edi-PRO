@@ -12,10 +12,12 @@ import kotlin.math.sin
  * which drives the dirty bounds and lets the rasteriser skip bands quickly.
  *
  * Layers:
- * - [FINE_ADD]: glow energy at full resolution (sharp cores: lightning, sparks, glints).
- * - [SOFT_ADD]: glow energy rendered at reduced resolution (big soft blobs: flames, orb halo).
- * - [FINE_NORMAL]: normal-blended colour at full resolution (snow, confetti, bubbles).
- * - [SOFT_NORMAL]: normal-blended colour at reduced resolution (smoke puffs).
+ * - [FINE_ADD], [SOFT_ADD]: glow energy. The renderer draws each primitive at the coarsest resolution that
+ *   still gives its narrowest feature a few texels, so the two only differ for fire, whose [SOFT_ADD] layer
+ *   is the flame's density field (turned into colour by its temperature ramp).
+ * - [FINE_NORMAL]: normal-blended colour (snow, confetti, bubbles), drawn in order; bigger, softer
+ *   primitives may go to coarser targets, which are composited over the finer ones (bigger = nearer).
+ * - [SOFT_NORMAL]: normal-blended colour at a budgeted reduced resolution (smoke puffs), under the rest.
  */
 internal class ParticleDrawList(initialCapacity: Int = 256) {
 
@@ -107,15 +109,25 @@ internal class ParticleDrawList(initialCapacity: Int = 256) {
         box(o, min(x0, x1) - ext, min(y0, y1) - ext, max(x0, x1) + ext, max(y0, y1) + ext)
     }
 
-    /** Textured smoke puff of radius [radius] (sprite [variant]), rotated by [angleRad], optionally mirrored. */
+    /**
+     * Textured smoke puff of radius [radius] (sprite [variant]), rotated by [angleRad], optionally mirrored,
+     * and stretched by [stretch] (>= 1) along its rotated x axis, which turns old puffs into wisps.
+     */
     fun puff(layer: Int, x: Float, y: Float, radius: Float, r: Float, g: Float, b: Float, alpha: Float,
-             angleRad: Float, mirror: Boolean, variant: Int) {
-        if (alpha <= 0f || radius <= 0.5f || !finite(x, y, radius, r, g, b, alpha, angleRad)) return
+             angleRad: Float, mirror: Boolean, variant: Int, stretch: Float = 1f) {
+        if (alpha <= 0f || radius <= 0.5f || !finite(x, y, radius, r, g, b, alpha, angleRad) || !stretch.isFinite()) return
         val o = begin(PUFF, layer, variant)
+        val c = cos(angleRad)
+        val s = sin(angleRad)
+        val st = stretch.coerceIn(1f, 4f)
         f[o + 4] = x; f[o + 5] = y; f[o + 6] = radius
         f[o + 7] = r; f[o + 8] = g; f[o + 9] = b; f[o + 10] = alpha
-        f[o + 11] = cos(angleRad); f[o + 12] = sin(angleRad); f[o + 13] = if (mirror) -1f else 1f
-        box(o, x - radius, y - radius, x + radius, y + radius)
+        f[o + 11] = c; f[o + 12] = s; f[o + 13] = if (mirror) -1f else 1f
+        f[o + 14] = st
+        val ra = radius * st
+        val ex = kotlin.math.sqrt(ra * ra * c * c + radius * radius * s * s) + 1f
+        val ey = kotlin.math.sqrt(ra * ra * s * s + radius * radius * c * c) + 1f
+        box(o, x - ex, y - ey, x + ex, y + ey)
     }
 
     /** Anti-aliased rotated rectangle with half sizes [hx], [hy]. */

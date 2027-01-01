@@ -251,6 +251,73 @@ class ParticleSystemTest {
     }
 
     @Test
+    fun `gpu layers can be rendered into the previous layers' arrays`() {
+        for (type in types) {
+            val first = assertNotNull(ParticleRenderer.renderLayers(frame(config(type), 3_200L)), "$type has no layers")
+            // A smaller, later frame reuses the bigger arrays; its pixels match a fresh render.
+            val next = frame(config(type), 3_233L, pose = pose().copy(scale = 0.7f))
+            val fresh = assertNotNull(ParticleRenderer.renderLayers(next))
+            val reused = assertNotNull(ParticleRenderer.renderLayers(next, reuse = first))
+            val n = fresh.width * fresh.height
+            assertEquals(listOf(fresh.left, fresh.top, fresh.width, fresh.height), listOf(reused.left, reused.top, reused.width, reused.height))
+            for ((a, b, old) in listOf(Triple(fresh.normal, reused.normal, first.normal), Triple(fresh.additive, reused.additive, first.additive))) {
+                if (a == null) {
+                    assertNull(b, "$type has a layer it did not draw")
+                    continue
+                }
+                val got = assertNotNull(b, "$type lost a layer")
+                assertContentEquals(a, got.copyOf(n), "$type: reused layers differ from a fresh render")
+                if (old != null && old.size >= n) assertTrue(got === old, "$type: an array big enough was not reused")
+            }
+        }
+    }
+
+    @Test
+    fun `snow from a centred emitter fills a portrait frame evenly`() {
+        val cw = 270
+        val ch = 480
+        val bg = background(cw, ch)
+        val rows = IntArray(10)
+        val cols = IntArray(3)
+        for (t in longArrayOf(6_000L, 9_000L, 12_000L)) {
+            val f = ParticleSystem.simulate(config(ParticleType.SNOW), t, 0L, cw, ch) { ParticleEmitterPose(cw * 0.5f, ch * 0.5f) }
+            val out = composite(f, cw, ch, bg)
+            for (i in out.indices) if (out[i] != bg[i]) {
+                rows[(i / cw) * 10 / ch]++
+                cols[(i % cw) * 3 / cw]++
+            }
+        }
+        val rowMean = rows.average()
+        for ((k, n) in rows.withIndex()) assertTrue(n > 0.6 * rowMean, "band ${k + 1} of 10 (from the top) has $n changed pixels, mean $rowMean")
+        val colMean = cols.average()
+        for ((k, n) in cols.withIndex()) assertTrue(n > 0.8 * colMean, "column ${k + 1} of 3 has $n changed pixels, mean $colMean")
+    }
+
+    @Test
+    fun `smoke puffs stay see-through and grow to three and a half times their birth size`() {
+        assertEquals(1f, ParticleMatterFx.smokeGrow(0f), 1e-6f)
+        assertEquals(3.5f, ParticleMatterFx.smokeGrow(1f), 1e-5f)
+        val mean = ParticleSmokeSprites.sprites.mean
+        val normal = config(ParticleType.SMOKE)
+        val strongest = config(ParticleType.SMOKE).copy(amount = 3f, lifetime = 3f, intensity = 2f)
+        for (cfg in listOf(normal, strongest)) {
+            var densest = 0f
+            for (t in longArrayOf(3_000L, 7_000L, 15_000L)) {
+                val list = frame(cfg, t).prims
+                for (i in 0 until list.size) {
+                    if (list.kind(i) != ParticleDrawList.PUFF) continue
+                    val alpha = list.f[i * ParticleDrawList.STRIDE + 10]
+                    assertTrue(alpha <= ParticleMatterFx.SMOKE_MAX_ALPHA + 1e-6f, "a smoke puff's densest texel has alpha $alpha")
+                    densest = max(densest, alpha * mean[list.variant(i)])
+                }
+            }
+            // A puff's overall opacity (alpha times its sprite's mean density).
+            if (cfg === normal) assertTrue(densest in 0.08f..0.18f, "smoke puff opacity up to $densest at the default intensity")
+            else assertTrue(densest <= ParticleMatterFx.SMOKE_MAX_ALPHA * mean.max(), "smoke puff opacity up to $densest")
+        }
+    }
+
+    @Test
     fun `hidden, transparent or zero-intensity emitters draw nothing`() {
         val bg = background(w, h)
         for (type in types) {
@@ -399,6 +466,36 @@ class ParticleSystemTest {
         assertTrue(births.any { it < 0L }, "prewarmed particles were born before the layer started")
     }
 
+    @Test
+    fun `recent births of long trails read the pose on the 10 ms grid, and the whole trail stays cheap`() {
+        val origin = 1_234L
+        val sim = 20_000L
+        val from = sim - 12_000L
+        val asked = ArrayList<Long>()
+        val curve: (Long) -> ParticleEmitterPose = { ms -> asked += ms; ParticleEmitterPose(ms * ms * 1e-4f, 0f) }
+        val out = ParticlePoseSample()
+        // The last 1.6 s: a pose between two instants 10 ms apart on the absolute sim clock.
+        for (t in ((sim - 1_595L)..sim step 10L) + ((sim - 1_598L)..sim step 10L)) {
+            asked.clear()
+            ParticlePoseCache(origin, sim, from, sim, curve).at(t / 1000.0, out)
+            val k = t.floorDiv(10L) * 10L
+            assertEquals(listOf(k - origin, k + 10L - origin), asked.sorted(), "pose of a birth at sim $t ms")
+        }
+        // Older births use a coarser grid, and a whole 12 s trail asks for fewer than ~300 poses.
+        asked.clear()
+        val cache = ParticlePoseCache(origin, sim, from, sim, curve)
+        var t = from
+        while (t <= sim) {
+            cache.at(t / 1000.0, out)
+            val exact = (t - origin).toFloat().let { it * it * 1e-4f }
+            assertEquals(exact, out.x, 1f, "interpolated pose at sim $t ms")
+            t += 3L
+        }
+        assertEquals(asked.size, asked.toSet().size, "a grid pose was fetched twice")
+        assertTrue(asked.size <= 300, "${asked.size} poses for a 12 s trail")
+        assertEquals(asked.size, cache.calls)
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Light
     // ---------------------------------------------------------------------------------------------
@@ -482,14 +579,30 @@ class ParticleSystemTest {
         assertTrue(fire.y < p.y && abs(fire.x - p.x) < 1f, "fire light at (${fire.x}, ${fire.y})")
     }
 
+    @Test
+    fun `light dims with the emitter intensity and goes out with the particles`() {
+        for (type in types.filter { it.defaultLightOn }) {
+            val cfg = config(type)
+            for (t in longArrayOf(2_400L, 3_000L, 4_321L)) {
+                val full = assertNotNull(ParticleSystem.lightAt(cfg, t, 0L, pose(), w, h)).intensity
+                val half = assertNotNull(ParticleSystem.lightAt(cfg.copy(intensity = 0.5f), t, 0L, pose(), w, h)).intensity
+                val strong = assertNotNull(ParticleSystem.lightAt(cfg.copy(intensity = 2f), t, 0L, pose(), w, h)).intensity
+                val off = ParticleSystem.lightAt(cfg.copy(intensity = 0f), t, 0L, pose(), w, h)?.intensity ?: 0f
+                assertEquals(0f, off, "$type casts light at intensity 0, where it draws nothing")
+                assertEquals(0.5f * full, half, 1e-4f * full + 1e-6f, "$type light at half intensity")
+                assertEquals(full, strong, 1e-4f * full + 1e-6f, "$type light above intensity 1 stays at its own setting")
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Performance
     // ---------------------------------------------------------------------------------------------
 
-    private fun bestRenderMs(cfg: ParticleEmitterConfig, cw: Int, ch: Int): Long {
+    private fun bestRenderMs(cfg: ParticleEmitterConfig, cw: Int, ch: Int, poseScale: Float = 1f): Long {
         val bg = background(cw, ch)
         val px = IntArray(cw * ch)
-        val p = pose(cw, ch)
+        val p = pose(cw, ch, poseScale)
         repeat(2) {
             bg.copyInto(px)
             ParticleRenderer.compositeInto(ParticleSystem.simulate(cfg, 3_000L + it * 33L, 0L, cw, ch) { p }, px, cw, ch)
@@ -513,6 +626,37 @@ class ParticleSystemTest {
             assertTrue(export < 400, "$type took $export ms for a 1080x1920 frame")
             val preview = bestRenderMs(config(type), 560, 996)
             assertTrue(preview < 120, "$type took $preview ms for a 560 px preview frame")
+        }
+    }
+
+    @Test
+    fun `frame cost stays capped with huge particles on a big tracked object`() {
+        // Size 3 on an object tracked at scale 3 makes sprites 9 times bigger (their footprint is clamped to
+        // 4 times); big primitives go to coarser layers and the soft layers follow a work budget, so the
+        // texels visited per frame stay within a few times the canvas area whatever the settings.
+        val heavy = listOf<(ParticleType) -> ParticleEmitterConfig>(
+            { config(it).copy(size = 3f) },
+            { config(it).copy(amount = 3f, size = 3f, lifetime = 3f, turbulence = 3f, intensity = 2f) }
+        )
+        for (type in types) for (make in heavy) for ((cw, ch) in listOf(560 to 996, 1080 to 1920)) {
+            val p = ParticleEmitterPose(cw * 0.5f, ch * 0.55f, scale = 3f)
+            for (t in longArrayOf(3_000L, 6_000L)) {
+                val f = ParticleSystem.simulate(make(type), t, 0L, cw, ch) { p }
+                if (f.isEmpty()) continue
+                val c = ParticleComposer(f, f.left, f.top, f.right, f.bottom)
+                c.run { _, _, _, _, _ -> }
+                val perPx = c.work.toDouble() / (cw.toLong() * ch)
+                assertTrue(perPx < 8.0, "$type ${cw}x$ch at $t ms visited $perPx texels per canvas pixel")
+            }
+        }
+        // In time: ~60 ms per export frame and ~8 ms per preview frame is the budget of a typical emitter;
+        // these extreme ones measure about 60 and 30 ms, and the limits leave room for a busy machine.
+        for (type in types) {
+            val cfg = config(type).copy(size = 3f)
+            val export = bestRenderMs(cfg, 1080, 1920, poseScale = 3f)
+            assertTrue(export < 200, "$type at size 3 on a scale-3 object took $export ms for a 1080x1920 frame")
+            val preview = bestRenderMs(cfg, 560, 996, poseScale = 3f)
+            assertTrue(preview < 100, "$type at size 3 on a scale-3 object took $preview ms for a 560 px preview frame")
         }
     }
 }

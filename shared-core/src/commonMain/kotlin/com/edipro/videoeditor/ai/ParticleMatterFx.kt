@@ -7,11 +7,13 @@ import com.edipro.videoeditor.ai.ParticleEffects.TWO_PI
 import com.edipro.videoeditor.ai.ParticleEffects.blue
 import com.edipro.videoeditor.ai.ParticleEffects.green
 import com.edipro.videoeditor.ai.ParticleEffects.kinPos
+import com.edipro.videoeditor.ai.ParticleEffects.kinVel
 import com.edipro.videoeditor.ai.ParticleEffects.red
 import com.edipro.videoeditor.ai.ParticleGlowFx.lerp
 import com.edipro.videoeditor.ai.ParticleNoise.s11
 import com.edipro.videoeditor.ai.ParticleNoise.u01
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
@@ -25,7 +27,9 @@ internal object ParticleMatterFx {
 
     // ---------------------------------------------------------------------------------------------
     // SMOKE: big, soft, textured puffs (procedural billow sprites), slow buoyant rise, expanding
-    // 1 -> 3.5x, slow rotation, low alpha, turbulent drift. Lit from above.
+    // 1 -> 3.5x, low alpha, turbulent drift. Young puffs turn slowly; older ones align with the flow and
+    // stretch along it into wisps. Lit from above whatever their rotation; the renderer adds a
+    // full-resolution, flow-aligned texture on top.
     // ---------------------------------------------------------------------------------------------
 
     fun smoke(ctx: ParticleSimContext) {
@@ -39,6 +43,11 @@ internal object ParticleMatterFx {
         val rate = min(16.0 * cfg.amount, 150.0 / life0)
         // When capped, fewer puffs each carry a little more density.
         val capBoost = (16.0 * cfg.amount / rate).toFloat().coerceIn(1f, 2.5f).pow(0.6f)
+        // A puff's overall opacity (its alpha times its sprite's mean density) is SMOKE_OPACITY to
+        // SMOKE_OPACITY + SMOKE_OPACITY_VAR at the default intensity, so overlapping puffs build the body;
+        // its densest texel never goes above SMOKE_MAX_ALPHA, whatever the intensity.
+        val densityK = min(cfg.intensity * capBoost, SMOKE_MAX_GAIN)
+        val spriteMean = ParticleSmokeSprites.sprites.mean
         val ch = (ctx.seed and 255) * 0.61f
         ctx.forEachBirth(rate, life0, ParticleEffects.S_MAIN) { _, birth, h ->
             val life = (life0 * (0.75 + 0.25 * u01(h, 1))).toFloat()
@@ -57,37 +66,67 @@ internal object ParticleMatterFx {
             val k = 0.45f
             // Initial push along the cone, buoyancy along the emission direction, and a slow sideways
             // drift so the plume widens as it rises.
+            val liftAcc = 0.045f * u * s * cfg.gravity * cfg.speed.coerceIn(0.3f, 2f)
             val push = kinPos(sp, 0f, k, age)
-            val lift = kinPos(0f, 0.045f * u * s * cfg.gravity * cfg.speed.coerceIn(0.3f, 2f), k, age)
-            val side = s11(h, 12) * 0.045f * u * s * cfg.speed * age
+            val lift = kinPos(0f, liftAcc, k, age)
+            val sideV = s11(h, 12) * 0.045f * u * s * cfg.speed
+            val side = sideV * age
             var x = x0 + cos(a) * push + cos(dir) * lift - sin(dir) * side
             var y = y0 + sin(a) * push + sin(dir) * lift + cos(dir) * side
+            // Velocity (for the flow direction the old puffs stretch along).
+            val vPush = kinVel(sp, 0f, k, age)
+            val vLift = kinVel(0f, liftAcc, k, age)
+            var vx = cos(a) * vPush + cos(dir) * vLift - sin(dir) * sideV
+            var vy = sin(a) * vPush + sin(dir) * vLift + cos(dir) * sideV
             val turb = 0.12f * u * s * cfg.turbulence * ParticleLuts.smoothstep(0f, 2.2f, age)
             if (turb > 0f) {
                 val sc = 1f / (0.28f * u * s)
                 ParticleNoise.curl2(x * sc, y * sc + tf * 0.05f, tf * 0.12f + ch, ctx.vec2, ctx.scratch3)
                 x += ctx.vec2[0] * turb
                 y += ctx.vec2[1] * turb
+                // The curl field also bends the local flow.
+                vx += ctx.vec2[0] * turb * 0.6f
+                vy += ctx.vec2[1] * turb * 0.6f
             }
-            val grow = 1f + 4.5f * (1f - (1f - lu).pow(1.6f))
-            val radius = 0.032f * u * cfg.size * s * grow * (0.8f + 0.4f * u01(h, 6))
-            val rot = s11(h, 7) * 0.5f + s11(h, 8) * 0.25f * age
-            val peak = (0.24f + 0.12f * u01(h, 9)) * cfg.intensity * capBoost
+            val radius = 0.04f * u * ctx.sizeK(s) * smokeGrow(lu) * (0.8f + 0.4f * u01(h, 6))
+            // Young puffs turn slowly on their own; older ones line up with the flow and stretch along it.
+            val align = ParticleLuts.smoothstep(0.12f, 0.6f, lu)
+            val flow = if (vx * vx + vy * vy > 1e-6f) atan2(vy, vx) else dir
+            val spin = s11(h, 7) * 0.9f + s11(h, 8) * 0.25f * age
+            val rot = flow + spin * (1f - align)
+            val stretch = 1f + (0.7f + 0.9f * u01(h, 13)) * ParticleLuts.smoothstep(0.2f, 1f, lu)
+            val variant = (h ushr 5) % ParticleSmokeSprites.VARIANTS
+            val opacity = (SMOKE_OPACITY + SMOKE_OPACITY_VAR * u01(h, 9)) * densityK
             val env = ParticleLuts.smoothstep(0f, 0.12f, lu) * (1f - ParticleLuts.smoothstep(0.2f, 1f, lu))
-            val alpha = (peak * env).coerceAtMost(1f)
+            val alpha = (opacity / spriteMean[variant] * env).coerceAtMost(SMOKE_MAX_ALPHA)
             val c = 0.7f * ParticleLuts.smoothstep(0f, 1f, lu)
             val shadeVar = 0.94f + 0.12f * u01(h, 10)
             val cr = lerp(pr, sr, c) * shadeVar
             val cg = lerp(pg, sg, c) * shadeVar
             val cb = lerp(pb, sb, c) * shadeVar
-            ctx.out.puff(SOFT_NORMAL, x, y, radius, cr, cg, cb, alpha, rot, u01(h, 11) < 0.5f, (h ushr 5) % ParticleSmokeSprites.VARIANTS)
+            ctx.out.puff(SOFT_NORMAL, x, y, radius, cr, cg, cb, alpha, rot, u01(h, 11) < 0.5f, variant, stretch)
             ctx.particleCount++
         }
     }
 
+    /** Base peak alpha of a smoke puff, the most intensity/cap can raise it by, and its hard ceiling. */
+    /** Overall opacity of a smoke puff at the default intensity (spec: low alpha, 0.08 to 0.18). */
+    const val SMOKE_OPACITY = 0.085f
+    const val SMOKE_OPACITY_VAR = 0.035f
+    /** Intensity (times the density boost of a capped rate) stops adding density here. */
+    private const val SMOKE_MAX_GAIN = 1.45f
+    /** Alpha of a puff's densest texel never goes above this: smoke stays see-through. */
+    const val SMOKE_MAX_ALPHA = 0.5f
+
+    /** How much a smoke puff has grown at life fraction [lu]: 1 at birth to 3.5 at the end, fast at first. */
+    fun smokeGrow(lu: Float): Float = 1f + 2.5f * (1f - (1f - lu.coerceIn(0f, 1f)).pow(1.6f))
+
     // ---------------------------------------------------------------------------------------------
-    // SNOW: soft flakes falling with sway, three parallax depth layers (size, speed, softness), over a
-    // wide area emitter. Far flakes are drawn first.
+    // SNOW: soft flakes falling with sway, three parallax depth layers (size, speed, softness). The
+    // emitter is an area centred on the emitter position, emitterRadius x the canvas size across each
+    // axis (the default 0.5 covers the whole frame, any aspect ratio). Flakes fall through it and wrap
+    // around, fading out in a margin outside the area, so the snowfall is uniform and has no visible edge
+    // inside the frame. Far flakes are drawn first.
     // ---------------------------------------------------------------------------------------------
 
     private val SNOW_SIZE = floatArrayOf(0.0021f, 0.0042f, 0.0088f)
@@ -96,6 +135,10 @@ internal object ParticleMatterFx {
     private val SNOW_SOFT = floatArrayOf(0.45f, 0.5f, 1.0f)
     private val SNOW_SWAY = floatArrayOf(0.006f, 0.010f, 0.018f)
     private val SNOW_SHARE = floatArrayOf(0.5f, 0.33f, 0.17f)
+    /** Fade margin outside the area, in U (also where flakes wrap around). */
+    private const val SNOW_MARGIN = 0.07f
+    /** Area (in U², margins included) that gets 110 flakes per second at amount 1. */
+    private const val SNOW_AREA_REF = 1.75f
 
     fun snow(ctx: ParticleSimContext) {
         val cfg = ctx.cfg
@@ -105,7 +148,13 @@ internal object ParticleMatterFx {
         val pr = red(cfg.colorArgb); val pg = green(cfg.colorArgb); val pb = blue(cfg.colorArgb)
         val sr = red(cfg.secondaryColorArgb); val sg = green(cfg.secondaryColorArgb); val sb = blue(cfg.secondaryColorArgb)
         val life0 = 8.6 * cfg.lifetime
-        val totalRate = min(110.0 * cfg.amount, 1200.0 / life0)
+        // Births scale with the area so the density does not depend on the aspect ratio (the emitter's
+        // scale is left out: it changes over time, and the birth schedule must not).
+        val radius = max(cfg.emitterRadius, 0.02f)
+        val refW = 2f * radius * ctx.canvasW + 2f * SNOW_MARGIN * u
+        val refH = 2f * radius * ctx.canvasH + 2f * SNOW_MARGIN * u
+        val areaU2 = refW * refH / (u * u)
+        val totalRate = min(110.0 * cfg.amount * areaU2 / SNOW_AREA_REF, 1380.0 / life0)
         val fall = 0.35f + 0.65f * cfg.gravity
         for (layer in 0..2) {
             val rate = totalRate * SNOW_SHARE[layer]
@@ -117,15 +166,23 @@ internal object ParticleMatterFx {
                 val p = ctx.birthPose(birth)
                 if (!p.visible) return@forEachBirth
                 val s = p.scale
-                ctx.diskPointScaled(u01(h, 2), u01(h, 3), cfg.emitterRadius * u * s)
-                val x0 = p.x + ctx.vec2[0]
-                val y0 = p.y + ctx.vec2[1]
+                val m = SNOW_MARGIN * u * s
+                val hw = radius * ctx.canvasW * s + m
+                val hh = radius * ctx.canvasH * s + m
                 val a = (cfg.directionDeg + p.rotationDeg) * DEG + s11(h, 4) * 0.5f * cfg.spreadDeg * DEG
                 val sp = SNOW_SPEED[layer] * u * s * cfg.speed * (0.85f + 0.3f * u01(h, 5)) * fall
-                var x = x0 + cos(a) * sp * age
-                var y = y0 + sin(a) * sp * age
+                // Position inside the area (origin at its top-left corner), moving and wrapping around.
+                val ax = wrap(u01(h, 2) * 2f * hw + cos(a) * sp * age, 2f * hw)
+                val ay = wrap(u01(h, 3) * 2f * hh + sin(a) * sp * age, 2f * hh)
+                val edge = edgeFade(ax, 2f * hw, m) * edgeFade(ay, 2f * hh, m)
+                if (edge <= 0f) return@forEachBirth
+                var x = p.x - hw + ax
+                var y = p.y - hh + ay
                 val swayAmp = SNOW_SWAY[layer] * u * s * (0.5f + 0.5f * cfg.turbulence)
-                x += swayAmp * sin(TWO_PI * (0.2f + 0.35f * u01(h, 6)) * age + u01(h, 7) * TWO_PI)
+                val sway = swayAmp * sin(TWO_PI * (0.2f + 0.35f * u01(h, 6)) * age + u01(h, 7) * TWO_PI)
+                // Sway across the fall direction.
+                x += -sin(a) * sway
+                y += cos(a) * sway
                 val turb = 0.02f * u * s * cfg.turbulence
                 if (turb > 0f) {
                     val sc = 1f / (0.3f * u * s)
@@ -134,16 +191,27 @@ internal object ParticleMatterFx {
                     y += ctx.vec2[1] * turb
                 }
                 val env = ParticleLuts.smoothstep(0f, 0.1f, lu) * (1f - ParticleLuts.smoothstep(0.85f, 1f, lu))
-                val alpha = (SNOW_ALPHA[layer] * env * cfg.intensity * (0.8f + 0.2f * u01(h, 8))).coerceAtMost(1f)
+                val alpha = (SNOW_ALPHA[layer] * env * edge * cfg.intensity * (0.8f + 0.2f * u01(h, 8))).coerceAtMost(1f)
                 val tint = when (layer) { 0 -> 0.6f; 1 -> 0.3f; else -> 0.08f }
                 val dim = when (layer) { 0 -> 0.9f; 1 -> 0.96f; else -> 1f }
-                val w = SNOW_SIZE[layer] * u * cfg.size * s * (0.75f + 0.5f * u01(h, 9))
+                val w = SNOW_SIZE[layer] * u * ctx.sizeK(s) * (0.75f + 0.5f * u01(h, 9))
                 ctx.out.dot(FINE_NORMAL, x, y, w, lerp(pr, sr, tint) * dim, lerp(pg, sg, tint) * dim, lerp(pb, sb, tint) * dim,
                     alpha, SNOW_SOFT[layer])
                 ctx.particleCount++
             }
         }
     }
+
+    /** [v] wrapped into [0, period). */
+    private fun wrap(v: Float, period: Float): Float {
+        if (period <= 0f) return 0f
+        val r = v - floor(v / period) * period
+        return if (r >= period) 0f else r
+    }
+
+    /** 0 at both ends of [0, size], 1 once [margin] inside. */
+    private fun edgeFade(v: Float, size: Float, margin: Float): Float =
+        ParticleLuts.smoothstep(0f, margin, v) * ParticleLuts.smoothstep(0f, margin, size - v)
 
     // ---------------------------------------------------------------------------------------------
     // CONFETTI: periodic bursts of small rectangles tumbling in 3D (width follows the flip), air drag,
@@ -190,7 +258,7 @@ internal object ParticleMatterFx {
                 val flip = u01(h, 11) * TWO_PI + (4f + 8f * u01(h, 12)) * age
                 val cf = cos(flip)
                 val square = u01(h, 13) < 0.22f
-                val hx0 = (0.011f + 0.007f * u01(h, 14)) * u * cfg.size * s
+                val hx0 = (0.011f + 0.007f * u01(h, 14)) * u * ctx.sizeK(s)
                 val hy = if (square) hx0 * 0.85f else hx0 * (0.42f + 0.2f * u01(h, 15))
                 val hx = hx0 * max(0.08f, abs(cf))
                 val ci = ((h ushr 7) % (palette.size / 3)) * 3
@@ -266,7 +334,7 @@ internal object ParticleMatterFx {
                 wob * sin(TWO_PI * (0.22f + 0.3f * u01(h, 6)) * age + u01(h, 7) * TWO_PI)
             val y = p.y + ctx.vec2[1] + kinPos(sin(a) * sp, sin(dir) * lift, k, age) + cos(dir) * side +
                 wob * 0.35f * sin(TWO_PI * (0.55f + 0.5f * u01(h, 8)) * age)
-            val baseR = (0.02f + 0.03f * u01(h, 9)) * u * cfg.size * s * (0.82f + 0.18f * ParticleLuts.smoothstep(0f, 0.1f, lu))
+            val baseR = (0.02f + 0.03f * u01(h, 9)) * u * ctx.sizeK(s) * (0.82f + 0.18f * ParticleLuts.smoothstep(0f, 0.1f, lu))
             val popStart = 0.93f
             val pop = if (lu > popStart) (lu - popStart) / (1f - popStart) else 0f
             val radius = baseR * (1f + 0.45f * pop)

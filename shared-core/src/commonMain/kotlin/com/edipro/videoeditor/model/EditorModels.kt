@@ -15,7 +15,13 @@ enum class MediaKind {
 enum class OverlayType {
     VIDEO,
     IMAGE,
-    TEXT
+    TEXT,
+
+    /**
+     * Particle emitter (smoke, fire, lightning, ...). It has no media ([OverlayItem.uriString] is null);
+     * its look lives in [OverlayItem.particles]. Builds older than this value read it back as TEXT.
+     */
+    PARTICLES
 }
 
 enum class AspectRatioPreset(val label: String, val widthRatio: Int, val heightRatio: Int) {
@@ -500,7 +506,9 @@ data class OverlayItem(
     val blendMode: BlendModeType = BlendModeType.NORMAL,
     val chromaKey: ChromaKeyConfig = ChromaKeyConfig(),
     val transform: ClipTransformData = ClipTransformData(),
-    val colorManagement: ColorManagementConfig = ColorManagementConfig()
+    val colorManagement: ColorManagementConfig = ColorManagementConfig(),
+    /** Emitter settings of a [OverlayType.PARTICLES] item (null for every other type). */
+    val particles: ParticleEmitterConfig? = null
 ) {
     val rawTrimDurationMs: Long
         get() = (trimEndMs - trimStartMs).coerceAtLeast(40L)

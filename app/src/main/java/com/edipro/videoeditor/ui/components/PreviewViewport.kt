@@ -1992,6 +1992,8 @@ private fun OverlayCanvasItem(
                     }
                 }
             }
+            // Particle emitters have no media content to place in this box.
+            OverlayType.PARTICLES -> Unit
         }
         }
 

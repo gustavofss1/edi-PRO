@@ -1275,6 +1275,8 @@ private class TimelineCompositeBitmapOverlay(
                         drawFittedBitmap(targetCanvas, bmp, drawAlphaInt, anim.hueShiftDeg, anim.revealFraction)
                     }
                 }
+                // Particle emitters are not drawn through the transformed-content path.
+                OverlayType.PARTICLES -> Unit
             }
             targetCanvas.restore()
         }

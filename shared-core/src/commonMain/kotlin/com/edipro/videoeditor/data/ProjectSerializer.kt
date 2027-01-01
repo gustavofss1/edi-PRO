@@ -251,6 +251,7 @@ object ProjectSerializer {
         put("isBold", style.isBold)
         put("isItalic", style.isItalic)
         put("shadowEnabled", style.shadowEnabled)
+        if (style.glowColorArgb != 0L) put("glowColorArgb", style.glowColorArgb)
     }
 
     private fun decodeTextStyle(obj: JsonObject): TextStyleConfig = TextStyleConfig(
@@ -265,7 +266,8 @@ object ProjectSerializer {
         letterSpacingSp = obj.dbl("letterSpacingSp", 0.5).toFloat(),
         isBold = obj.bool("isBold", false),
         isItalic = obj.bool("isItalic", false),
-        shadowEnabled = obj.bool("shadowEnabled", true)
+        shadowEnabled = obj.bool("shadowEnabled", true),
+        glowColorArgb = obj.long("glowColorArgb", 0L).coerceIn(0L, 0xFFFFFFFFL)
     )
 
     private fun encodeStem(stem: SeparatedStem): JsonObject = buildJsonObject {

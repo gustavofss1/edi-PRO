@@ -1695,8 +1695,8 @@ private fun OverlayCanvasItem(
             .graphicsLayer(
                 translationX = transX,
                 translationY = transY,
-                scaleX = effScale * flipSX,
-                scaleY = effScale * flipSY,
+                scaleX = effScale * flipSX * anim.scaleXMul,
+                scaleY = effScale * flipSY * anim.scaleYMul,
                 rotationZ = pose.totalRotationDeg() + anim.rotationDeltaDeg
             )
             .then(
@@ -1738,7 +1738,7 @@ private fun OverlayCanvasItem(
             OverlayType.TEXT -> {
                 val rawStyle = item.textStyle ?: TextStyleConfig()
                 val effStyle = rawStyle.copy(
-                    text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio)
+                    text = MotionMath.applyTypewriterText(rawStyle.text, minOf(anim.textVisibleRatio, anim.letterPopRatio))
                 )
                 StyledOverlayText(style = effStyle)
             }
@@ -1939,6 +1939,7 @@ private fun StyledOverlayText(style: TextStyleConfig) {
     val bgColor = Color(style.backgroundColorArgb)
     val fillColor = Color(style.textColorArgb)
     val strokeColor = Color(style.strokeColorArgb)
+    val glowColor = Color(style.glowColorArgb)
     val fontWeight = if (style.isBold) FontWeight.Bold else FontWeight.Normal
     val fontStyle = if (style.isItalic) FontStyle.Italic else FontStyle.Normal
 
@@ -1977,7 +1978,9 @@ private fun StyledOverlayText(style: TextStyleConfig) {
             text = style.text.ifEmpty { " " },
             style = baseTextStyle.copy(
                 color = fillColor,
-                shadow = if (style.shadowEnabled) {
+                shadow = if (glowColor.alpha > 0.01f) {
+                    Shadow(color = glowColor, offset = Offset.Zero, blurRadius = 16f)
+                } else if (style.shadowEnabled) {
                     Shadow(color = Color.Black.copy(alpha = 0.75f), offset = Offset(2f, 2f), blurRadius = 4f)
                 } else null
             )

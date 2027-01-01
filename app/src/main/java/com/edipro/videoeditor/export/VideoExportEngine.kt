@@ -1204,12 +1204,12 @@ private class TimelineCompositeBitmapOverlay(
             targetCanvas.save()
             targetCanvas.translate(cx, cy)
             targetCanvas.rotate(rot)
-            targetCanvas.scale(sx, sy)
+            targetCanvas.scale(sx * anim.scaleXMul, sy * anim.scaleYMul)
             when (item.type) {
                 OverlayType.TEXT -> {
                     val rawStyle = item.textStyle ?: TextStyleConfig()
                     val effStyle = rawStyle.copy(
-                        text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio)
+                        text = MotionMath.applyTypewriterText(rawStyle.text, minOf(anim.textVisibleRatio, anim.letterPopRatio))
                     )
                     drawStyledText(targetCanvas, effStyle, drawAlphaInt)
                 }
@@ -1276,7 +1276,9 @@ private class TimelineCompositeBitmapOverlay(
             this.color = style.textColorArgb.toInt()
             this.alpha = ((Color.alpha(style.textColorArgb.toInt()) * alphaInt) / 255)
             this.letterSpacing = style.letterSpacingSp * 0.04f
-            if (style.shadowEnabled) {
+            if (Color.alpha(style.glowColorArgb.toInt()) > 0) {
+                setShadowLayer(textSizePx * 0.22f, 0f, 0f, style.glowColorArgb.toInt())
+            } else if (style.shadowEnabled) {
                 setShadowLayer(4f * scaleFactor, 2f * scaleFactor, 2f * scaleFactor, Color.argb(180, 0, 0, 0))
             }
         }

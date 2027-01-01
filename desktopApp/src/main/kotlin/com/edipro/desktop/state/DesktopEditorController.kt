@@ -1495,6 +1495,23 @@ class DesktopEditorController(
         }
     }
 
+    /** Applies a ready-made look to the selected text (its words are kept) or adds a new styled text. */
+    fun applyTextStylePreset(preset: TextStylePreset) {
+        val hasSelectedText = _projectState.value.selectedOverlayItem()?.second?.type == OverlayType.TEXT
+        if (!hasSelectedText) addTextOverlay("Novo Título")
+        val sel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        commitMutation(recordUndo = hasSelectedText) { st ->
+            st.copy(overlayTracks = st.overlayTracks.map { tr ->
+                if (tr.id == sel.trackId) tr.copy(items = tr.items.map { item ->
+                    if (item.id == sel.itemId && item.type == OverlayType.TEXT) {
+                        item.copy(textStyle = TextStylePresets.applyTo(preset, item.textStyle ?: TextStyleConfig()))
+                    } else item
+                }) else tr
+            })
+        }
+        notifyUser("Estilo \"${preset.label}\" aplicado")
+    }
+
     // -------------------------------------------------------------------------
     // Phase 1: Media Transitions & Overlay Animations (In / Out / Loop)
     // -------------------------------------------------------------------------

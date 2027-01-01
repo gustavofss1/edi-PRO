@@ -150,4 +150,30 @@ class ExportOptionsTest {
         assertEquals("b.png", ExportOptionsMath.uniqueFileName("b.png") { it in taken })
         assertEquals("noext_2", ExportOptionsMath.uniqueFileName("noext") { it == "noext" })
     }
+
+    @Test
+    fun dialogFormatFollowsTheProjectUntilTheUserPicksOne() {
+        val audioOnly = ProjectState(
+            audioClips = listOf(AudioClip(id = "a", uriString = "/tmp/a.wav", displayName = "a", sourceDurationMs = 5000L, trimEndMs = 5000L))
+        )
+        val withText = audioOnly.copy(
+            overlayTracks = listOf(
+                OverlayTrack(id = "t", name = "Camada", items = listOf(
+                    OverlayItem(id = "o", type = OverlayType.TEXT, displayName = "txt", startMs = 0L, sourceDurationMs = 2000L, trimEndMs = 2000L)
+                ))
+            )
+        )
+        // Automatic: audio-only opens on AUDIO, and switches back to MP4 once the project gets a visual.
+        val first = ExportOptionsMath.prepareDialog(ExportOptionsUiState(), audioOnly)
+        assertTrue(first.isDialogOpen)
+        assertEquals(ExportFormat.AUDIO, first.format)
+        assertTrue(first.formatAutomatic)
+        assertEquals(ExportFormat.MP4, ExportOptionsMath.prepareDialog(first.copy(isDialogOpen = false), withText).format)
+
+        // An explicit choice is never overridden, not even MP4 on an audio-only project.
+        val picked = first.copy(isDialogOpen = false, format = ExportFormat.MP4, formatAutomatic = false)
+        assertEquals(ExportFormat.MP4, ExportOptionsMath.prepareDialog(picked, audioOnly).format)
+        val gif = picked.copy(format = ExportFormat.GIF)
+        assertEquals(ExportFormat.GIF, ExportOptionsMath.prepareDialog(gif, withText).format)
+    }
 }

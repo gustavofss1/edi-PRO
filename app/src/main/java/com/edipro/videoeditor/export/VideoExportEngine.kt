@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -38,6 +40,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.edipro.videoeditor.ai.OverlayFxPixels
 import com.edipro.videoeditor.fonts.FontCatalog
 import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.CanvasBackgroundConfig
@@ -60,6 +63,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.nio.IntBuffer
 import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.hypot
@@ -678,7 +682,10 @@ private class TimelineCompositeBitmapOverlay(
         } else {
             when {
                 !upscalePath.isNullOrBlank() -> BitmapFactory.decodeFile(upscalePath)
-                mainRife != null -> mainRife.resolveFramePath(localMs)?.let { BitmapFactory.decodeFile(it) }
+                mainRife != null -> mainRife.resolveFramePath(
+                    // Plays forwards on the phone; frames a PC made for a reversed clip are looked up by source.
+                    com.edipro.videoeditor.model.ReversePlaybackMath.rifeLookupMs(state, mainRife, clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs, false)
+                )?.let { BitmapFactory.decodeFile(it) }
                 clip.kind == MediaKind.IMAGE -> {
                     ownRaw = false
                     loadImageBitmap(clip.uriString)
@@ -1140,7 +1147,11 @@ private class TimelineCompositeBitmapOverlay(
                     }
                 }
                 OverlayType.VIDEO -> {
-                    val rifePath = item.rifeFrames?.resolveFramePath(itemLocalTimelineMs)
+                    val rifePath = item.rifeFrames?.let {
+                        it.resolveFramePath(
+                            com.edipro.videoeditor.model.ReversePlaybackMath.rifeLookupMs(state, it, item.speedAutomation, item.rawTrimDurationMs, item.startMs, itemLocalTimelineMs, false)
+                        )
+                    }
                     val relightSrcPath = itemRelight?.resolveSourceFramePath(itemRelightLookupMs)
                     when {
                         !cutoutPath.isNullOrBlank() -> BitmapFactory.decodeFile(cutoutPath)
@@ -1208,17 +1219,44 @@ private class TimelineCompositeBitmapOverlay(
             when (item.type) {
                 OverlayType.TEXT -> {
                     val rawStyle = item.textStyle ?: TextStyleConfig()
-                    val effStyle = rawStyle.copy(
+                    // "Arco-íris" loop: same colour cycle as the desktop renderer (text + neon glow).
+                    val huedStyle = if (anim.hueShiftDeg != 0f) {
+                        rawStyle.copy(
+                            textColorArgb = OverlayFxPixels.rainbowizeArgb(rawStyle.textColorArgb, anim.hueShiftDeg),
+                            glowColorArgb = if (((rawStyle.glowColorArgb ushr 24) and 0xFFL) > 0L) {
+                                OverlayFxPixels.rainbowizeArgb(rawStyle.glowColorArgb, anim.hueShiftDeg)
+                            } else rawStyle.glowColorArgb
+                        )
+                    } else rawStyle
+                    val effStyle = huedStyle.copy(
                         text = MotionMath.applyTypewriterText(rawStyle.text, minOf(anim.textVisibleRatio, anim.letterPopRatio))
                     )
-                    drawStyledText(targetCanvas, effStyle, drawAlphaInt)
+                    drawStyledText(targetCanvas, effStyle, drawAlphaInt, anim.revealFraction)
                 }
                 OverlayType.IMAGE, OverlayType.VIDEO -> {
-                    processedMedia?.let { bmp -> drawFittedBitmap(targetCanvas, bmp, drawAlphaInt) }
+                    processedMedia?.let { bmp ->
+                        drawFittedBitmap(targetCanvas, bmp, drawAlphaInt, anim.hueShiftDeg, anim.revealFraction)
+                    }
                 }
             }
             targetCanvas.restore()
         }
+
+        // "Desfoque" in/out (and the soft blur of "Subir Suave"): same radius rule as the desktop renderer.
+        val blurRadiusPx = if (anim.blurAmount > 0.003f) {
+            val basePx = if (item.type == OverlayType.TEXT) {
+                (item.textStyle ?: TextStyleConfig()).fontSizeSp * (canvasWidth / 360f) * 0.3f
+            } else {
+                processedMedia?.let { bmp ->
+                    val fit = minOf(
+                        canvasWidth * 0.45f / bmp.width.coerceAtLeast(1),
+                        canvasHeight * 0.45f / bmp.height.coerceAtLeast(1)
+                    )
+                    maxOf(bmp.width, bmp.height) * fit * 0.05f
+                } ?: 0f
+            }
+            anim.blurAmount * basePx * effScale
+        } else 0f
 
         try {
             val needsOffscreen = (item.blendMode != BlendModeType.NORMAL ||
@@ -1233,6 +1271,17 @@ private class TimelineCompositeBitmapOverlay(
                     mask = if (item.type == OverlayType.TEXT) item.mask else MaskConfig(),
                     localTimeMs = itemLocalTimelineMs
                 ) { layerCanvas ->
+                    // Same order as the desktop: blur the layer first, then effect/mask, then blend.
+                    if (blurRadiusPx >= 0.75f) {
+                        drawBlurredLayer(layerCanvas, 255, blurRadiusPx) { blurCanvas ->
+                            drawTransformedInto(blurCanvas, 255)
+                        }
+                    } else {
+                        drawTransformedInto(layerCanvas, 255)
+                    }
+                }
+            } else if (blurRadiusPx >= 0.75f) {
+                drawBlurredLayer(canvas, alphaInt, blurRadiusPx) { layerCanvas ->
                     drawTransformedInto(layerCanvas, 255)
                 }
             } else {
@@ -1245,7 +1294,41 @@ private class TimelineCompositeBitmapOverlay(
         }
     }
 
-    private fun drawFittedBitmap(canvas: Canvas, bitmap: Bitmap, alphaInt: Int) {
+    /**
+     * Draws one layer into an offscreen bitmap (half resolution for big radii), box-blurs it with the
+     * same premultiplied blur the desktop uses and composites it with the layer opacity.
+     */
+    private fun drawBlurredLayer(canvas: Canvas, alphaInt: Int, radiusPx: Float, drawLayer: (Canvas) -> Unit) {
+        val downscale = if (radiusPx > 8f) 0.5f else 1f
+        val layerW = (canvasWidth * downscale).roundToInt().coerceAtLeast(1)
+        val layerH = (canvasHeight * downscale).roundToInt().coerceAtLeast(1)
+        val layer = Bitmap.createBitmap(layerW, layerH, Bitmap.Config.ARGB_8888)
+        try {
+            val layerCanvas = Canvas(layer)
+            layerCanvas.scale(downscale, downscale)
+            drawLayer(layerCanvas)
+            // Raw ARGB_8888 memory is premultiplied; the blur treats the four byte lanes alike.
+            val buffer = IntBuffer.allocate(layerW * layerH)
+            layer.copyPixelsToBuffer(buffer)
+            OverlayFxPixels.boxBlurPremultiplied(
+                buffer.array(), layerW, layerH, (radiusPx * downscale).roundToInt().coerceAtLeast(1)
+            )
+            buffer.rewind()
+            layer.copyPixelsFromBuffer(buffer)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = alphaInt }
+            canvas.drawBitmap(layer, null, RectF(0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat()), paint)
+        } finally {
+            layer.recycle()
+        }
+    }
+
+    private fun drawFittedBitmap(
+        canvas: Canvas,
+        bitmap: Bitmap,
+        alphaInt: Int,
+        hueShiftDeg: Float = 0f,
+        revealFraction: Float = 1f
+    ) {
         val targetMaxW = canvasWidth * 0.45f
         val targetMaxH = canvasHeight * 0.45f
         val ratio = minOf(targetMaxW / bitmap.width.coerceAtLeast(1), targetMaxH / bitmap.height.coerceAtLeast(1))
@@ -1253,12 +1336,23 @@ private class TimelineCompositeBitmapOverlay(
         val drawH = bitmap.height * ratio
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             alpha = alphaInt
+            if (hueShiftDeg != 0f) {
+                colorFilter = ColorMatrixColorFilter(ColorMatrix(OverlayFxPixels.hueRotationColorMatrix(hueShiftDeg)))
+            }
         }
         val dest = RectF(-drawW / 2f, -drawH / 2f, drawW / 2f, drawH / 2f)
-        canvas.drawBitmap(bitmap, null, dest, paint)
+        if (revealFraction < 0.999f) {
+            // "Revelar →": uncover the layer from the left edge.
+            canvas.save()
+            canvas.clipRect(dest.left, dest.top, dest.left + dest.width() * revealFraction.coerceIn(0f, 1f), dest.bottom)
+            canvas.drawBitmap(bitmap, null, dest, paint)
+            canvas.restore()
+        } else {
+            canvas.drawBitmap(bitmap, null, dest, paint)
+        }
     }
 
-    private fun drawStyledText(canvas: Canvas, style: TextStyleConfig, alphaInt: Int) {
+    private fun drawStyledText(canvas: Canvas, style: TextStyleConfig, alphaInt: Int, revealFraction: Float = 1f) {
         val baseTypeface = FontCatalog.getTypeface(context, style.fontId)
         val tfStyle = when {
             style.isBold && style.isItalic -> Typeface.BOLD_ITALIC
@@ -1276,10 +1370,14 @@ private class TimelineCompositeBitmapOverlay(
             this.color = style.textColorArgb.toInt()
             this.alpha = ((Color.alpha(style.textColorArgb.toInt()) * alphaInt) / 255)
             this.letterSpacing = style.letterSpacingSp * 0.04f
+            // A translucent shadow colour keeps its own alpha (it ignores the paint's), so scale it by the
+            // layer opacity here or the glow would stay at full strength while the letters fade.
             if (Color.alpha(style.glowColorArgb.toInt()) > 0) {
-                setShadowLayer(textSizePx * 0.22f, 0f, 0f, style.glowColorArgb.toInt())
+                val glow = style.glowColorArgb.toInt()
+                val glowA = Color.alpha(glow) * alphaInt / 255
+                setShadowLayer(textSizePx * 0.22f, 0f, 0f, (glow and 0x00FFFFFF) or (glowA shl 24))
             } else if (style.shadowEnabled) {
-                setShadowLayer(4f * scaleFactor, 2f * scaleFactor, 2f * scaleFactor, Color.argb(180, 0, 0, 0))
+                setShadowLayer(4f * scaleFactor, 2f * scaleFactor, 2f * scaleFactor, Color.argb(180 * alphaInt / 255, 0, 0, 0))
             }
         }
 
@@ -1302,6 +1400,27 @@ private class TimelineCompositeBitmapOverlay(
         }
         val boxW = (maxLineW + 32f * scaleFactor).coerceAtMost(maxLayoutW.toFloat())
         val boxH = fillLayout.height + 18f * scaleFactor
+
+        // "Revelar →": uncover from the left edge of what is actually drawn (the lines sit inside a
+        // maxLayoutW-wide layout, so LEFT/RIGHT-aligned text is off-centre), glow on the left stays visible.
+        val revealing = revealFraction < 0.999f
+        if (revealing) {
+            var inkLeft = Float.MAX_VALUE
+            var inkRight = -Float.MAX_VALUE
+            for (i in 0 until fillLayout.lineCount) {
+                inkLeft = minOf(inkLeft, fillLayout.getLineLeft(i))
+                inkRight = maxOf(inkRight, fillLayout.getLineRight(i))
+            }
+            var revealLeft = if (inkLeft <= inkRight) -maxLayoutW / 2f + inkLeft else -boxW / 2f
+            var revealRight = if (inkLeft <= inkRight) -maxLayoutW / 2f + inkRight else boxW / 2f
+            if (Color.alpha(style.backgroundColorArgb.toInt()) > 0) {
+                revealLeft = minOf(revealLeft, -boxW / 2f)
+                revealRight = maxOf(revealRight, boxW / 2f)
+            }
+            val far = canvasWidth.toFloat() * 4f + canvasHeight.toFloat() * 4f
+            canvas.save()
+            canvas.clipRect(-far, -far, revealLeft + (revealRight - revealLeft) * revealFraction.coerceIn(0f, 1f), far)
+        }
 
         // Optional background pill
         val bgAlpha = Color.alpha(style.backgroundColorArgb.toInt())
@@ -1337,6 +1456,7 @@ private class TimelineCompositeBitmapOverlay(
 
         fillLayout.draw(canvas)
         canvas.restore()
+        if (revealing) canvas.restore()
     }
 
     private fun loadImageBitmap(uriString: String): Bitmap? {

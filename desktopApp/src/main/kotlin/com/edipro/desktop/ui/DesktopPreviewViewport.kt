@@ -405,24 +405,29 @@ fun DesktopPreviewViewport(
             }
         }
 
-        // Transport: timecode · play controls · fit (format lives in the header now)
-        Row(
+        // Transport: timecode · play controls · in/out + frame (format lives in the header now).
+        // Narrow preview columns collapse the extras into a menu so nothing gets squeezed out.
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 8.dp)
         ) {
+            val compactExtras = maxWidth < 620.dp
+            val showTotalTime = maxWidth >= 470.dp
+            val showFrameSteps = maxWidth >= 380.dp
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = androidx.compose.ui.text.buildAnnotatedString {
                         append(formatTimecode(state.playheadMs))
-                        pushStyle(androidx.compose.ui.text.SpanStyle(color = ZorinColors.TextMuted))
-                        append(" / ${formatTimecode(totalDurationMs)}")
-                        pop()
+                        if (showTotalTime) {
+                            pushStyle(androidx.compose.ui.text.SpanStyle(color = ZorinColors.TextMuted))
+                            append(" / ${formatTimecode(totalDurationMs)}")
+                            pop()
+                        }
                     },
                     color = ZorinColors.TextPrimary,
                     fontSize = 13.sp,
@@ -430,34 +435,34 @@ fun DesktopPreviewViewport(
                     maxLines = 1,
                     softWrap = false
                 )
-            }
-            Spacer(Modifier.weight(1f))
+                Spacer(Modifier.weight(1f))
 
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TransportIcon(Icons.Default.SkipPrevious, "Ir para o início") { controller.seekTo(0L) }
-                TransportIcon(Icons.Default.ChevronLeft, "Quadro anterior (←)") { controller.stepFrame(-1) }
-                Box(
-                    modifier = Modifier
-                        .padding(horizontal = 6.dp)
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(ZorinColors.TextPrimary)
-                        .clickable { controller.togglePlayback() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        if (state.isPlaying) "Pausar (Espaço)" else "Reproduzir (Espaço)",
-                        tint = ZorinColors.BgDeep,
-                        modifier = Modifier.size(26.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TransportIcon(Icons.Default.SkipPrevious, "Ir para o início") { controller.seekTo(0L) }
+                    if (showFrameSteps) TransportIcon(Icons.Default.ChevronLeft, "Quadro anterior (←)") { controller.stepFrame(-1) }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 6.dp)
+                            .size(46.dp)
+                            .clip(CircleShape)
+                            .background(ZorinColors.TextPrimary)
+                            .clickable { controller.togglePlayback() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            if (state.isPlaying) "Pausar (Espaço)" else "Reproduzir (Espaço)",
+                            tint = ZorinColors.BgDeep,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                    if (showFrameSteps) TransportIcon(Icons.Default.ChevronRight, "Próximo quadro (→)") { controller.stepFrame(1) }
+                    TransportIcon(Icons.Default.SkipNext, "Ir para o fim") { controller.seekTo(totalDurationMs) }
                 }
-                TransportIcon(Icons.Default.ChevronRight, "Próximo quadro (→)") { controller.stepFrame(1) }
-                TransportIcon(Icons.Default.SkipNext, "Ir para o fim") { controller.seekTo(totalDurationMs) }
-            }
 
-            Spacer(Modifier.weight(1f))
-            ExportTransportExtras(controller)
+                Spacer(Modifier.weight(1f))
+                ExportTransportExtras(controller, compact = compactExtras)
+            }
         }
     }
 }

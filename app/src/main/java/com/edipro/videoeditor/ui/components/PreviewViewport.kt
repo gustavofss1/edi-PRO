@@ -49,7 +49,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -68,6 +70,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -89,6 +92,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.edipro.videoeditor.R
 import com.edipro.videoeditor.ai.EnhanceImageMath
+import com.edipro.videoeditor.ai.OverlayFxPixels
 import com.edipro.videoeditor.ai.Relight3DEngine
 import com.edipro.videoeditor.ai.VisualFxProcessor
 import com.edipro.videoeditor.export.AndroidVisualFxHelper
@@ -1097,6 +1101,12 @@ fun PreviewViewport(
             ) {
             val activeMainCutout = activeMain?.cutout
             val activeMainRife = activeMain?.rifeFrames
+            // The phone plays every clip forwards; frames a PC made for a reversed clip are looked up by source.
+            val activeMainRifeLookupMs = activeMainPair?.let { (clip, start) ->
+                activeMainRife?.let {
+                    com.edipro.videoeditor.model.ReversePlaybackMath.rifeLookupMs(state, it, clip.speedAutomation, clip.rawTrimDurationMs, start, activeMainLocalMs, false)
+                }
+            } ?: activeMainLocalMs
             when {
                 activeMain == null -> {
                     EmptyPreviewPlaceholder(onAddMainMediaClick = onAddMainMediaClick)
@@ -1216,7 +1226,7 @@ fun PreviewViewport(
                         (activeMain.trimStartMs + srcOff - activeMainRelight.sourceTrimStartMs).coerceAtLeast(0L)
                     } else 0L
                     val srcFramePath = activeMainUpscalePath ?: if (activeMain.kind == MediaKind.VIDEO) {
-                        activeMainRife?.resolveFramePath(activeMainLocalMs)
+                        activeMainRife?.resolveFramePath(activeMainRifeLookupMs)
                             ?: activeMainRelight.resolveSourceFramePath(relightLookupMs)
                     } else null
                     val depthPath = activeMainRelight.resolveDepthFramePath(relightLookupMs)
@@ -1286,7 +1296,7 @@ fun PreviewViewport(
                     }
                 }
                 activeMainRife != null -> {
-                    val rifePath = activeMainRife.resolveFramePath(activeMainLocalMs)
+                    val rifePath = activeMainRife.resolveFramePath(activeMainRifeLookupMs)
                     if (!rifePath.isNullOrBlank()) {
                         if (activeMainChroma.isActive() && state.canvasBackground.mode == CanvasBackgroundMode.BLACK) {
                             CheckerboardBackdrop(modifier = Modifier.fillMaxSize())
@@ -1537,6 +1547,9 @@ fun PreviewViewport(
                 } else {
                     0L
                 }
+                val itemRifeLookupMs = item.rifeFrames?.let {
+                    com.edipro.videoeditor.model.ReversePlaybackMath.rifeLookupMs(state, it, item.speedAutomation, item.rawTrimDurationMs, item.startMs, itemLocalMs, false)
+                } ?: itemLocalMs
                 val itemVideoFrameMs = if (item.type == OverlayType.VIDEO) {
                     val safeMin = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
                     val safeMax = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeMin)
@@ -1551,6 +1564,7 @@ fun PreviewViewport(
                     itemCutoutLookupMs = itemCutoutLookupMs,
                     itemRelightLookupMs = itemRelightLookupMs,
                     itemEnhanceLookupMs = itemEnhanceLookupMs,
+                    itemRifeLookupMs = itemRifeLookupMs,
                     itemVideoFrameMs = itemVideoFrameMs,
                     compareOriginalEnhance = compareOriginalEnhance,
                     isSelected = isSelected,
@@ -1665,6 +1679,7 @@ private fun OverlayCanvasItem(
     itemCutoutLookupMs: Long,
     itemRelightLookupMs: Long,
     itemEnhanceLookupMs: Long,
+    itemRifeLookupMs: Long,
     itemVideoFrameMs: Long?,
     compareOriginalEnhance: Boolean,
     isSelected: Boolean,
@@ -1687,6 +1702,58 @@ private fun OverlayCanvasItem(
             Paint().apply { blendMode = toComposeBlendMode(item.blendMode) }
         } else null
     }
+    // "Arco-íris" on photo/video layers: hue rotation on a layer (text gets rainbow colours instead).
+    val huePaint = if (anim.hueShiftDeg != 0f && item.type != OverlayType.TEXT) {
+        Paint().apply {
+            colorFilter = ColorFilter.colorMatrix(ColorMatrix(OverlayFxPixels.hueRotationColorMatrix(anim.hueShiftDeg)))
+        }
+    } else null
+    val revealFraction = anim.revealFraction.coerceIn(0f, 1f)
+    // Which local edge "Revelar →" starts from so it reads left → right on screen, like the export. The
+    // export bakes flips and quarter turns into photo/video pixels before drawing, but here they come from
+    // graphicsLayer, so undo them: local direction = flip · rotate(-quarterTurns) · (1, 0).
+    // Text is mirrored and rotated as a whole in both exports too, so it always reveals along its own +x
+    // (a mirrored title uncovers from the screen right, exactly as exported).
+    val revealDir = if (item.type == OverlayType.TEXT) 0 else (((pose.rotateQuarterTurns % 4) + 4) % 4)
+    val revealAlongX = revealDir % 2 == 0
+    val revealPositive = if (item.type == OverlayType.TEXT) true else when (revealDir) {
+        0 -> flipSX > 0f      // local +x
+        1 -> flipSY < 0f      // local -y (flipped: +y)
+        2 -> flipSX < 0f      // local -x (flipped: +x)
+        else -> flipSY > 0f   // local +y
+    }
+    // Hue, reveal and blur apply to the layer content only, not to the selection frame or the delete button.
+    val contentFxModifier = Modifier
+        .then(
+            if (huePaint != null) {
+                Modifier.drawWithContent {
+                    drawContext.canvas.saveLayer(Rect(Offset.Zero, size), huePaint)
+                    drawContent()
+                    drawContext.canvas.restore()
+                }
+            } else Modifier
+        )
+        .then(
+            if (revealFraction < 0.999f) {
+                Modifier.drawWithContent {
+                    val w = size.width
+                    val h = size.height
+                    val f = revealFraction
+                    when {
+                        revealAlongX && revealPositive -> clipRect(right = w * f) { this@drawWithContent.drawContent() }
+                        revealAlongX -> clipRect(left = w * (1f - f)) { this@drawWithContent.drawContent() }
+                        revealPositive -> clipRect(bottom = h * f) { this@drawWithContent.drawContent() }
+                        else -> clipRect(top = h * (1f - f)) { this@drawWithContent.drawContent() }
+                    }
+                }
+            } else Modifier
+        )
+        .then(
+            // "Desfoque" in/out (Android 12+; older devices simply skip the blur).
+            if (anim.blurAmount > 0.01f) {
+                Modifier.blur((anim.blurAmount * 10f).dp, BlurredEdgeTreatment.Unbounded)
+            } else Modifier
+        )
 
     Box(
         modifier = Modifier
@@ -1734,10 +1801,19 @@ private fun OverlayCanvasItem(
         val upscalePath = activeEnhance?.resolveUpscaledFramePath(itemEnhanceLookupMs)
         val hasPhase2PixelFx = item.chromaKey.isActive() || item.videoEffect.isActive() || item.mask.isActive() || pose.crop.isCropped()
 
+        Box(modifier = contentFxModifier) {
         when (item.type) {
             OverlayType.TEXT -> {
                 val rawStyle = item.textStyle ?: TextStyleConfig()
-                val effStyle = rawStyle.copy(
+                val huedStyle = if (anim.hueShiftDeg != 0f) {
+                    rawStyle.copy(
+                        textColorArgb = OverlayFxPixels.rainbowizeArgb(rawStyle.textColorArgb, anim.hueShiftDeg),
+                        glowColorArgb = if (((rawStyle.glowColorArgb ushr 24) and 0xFFL) > 0L) {
+                            OverlayFxPixels.rainbowizeArgb(rawStyle.glowColorArgb, anim.hueShiftDeg)
+                        } else rawStyle.glowColorArgb
+                    )
+                } else rawStyle
+                val effStyle = huedStyle.copy(
                     text = MotionMath.applyTypewriterText(rawStyle.text, minOf(anim.textVisibleRatio, anim.letterPopRatio))
                 )
                 StyledOverlayText(style = effStyle)
@@ -1790,7 +1866,7 @@ private fun OverlayCanvasItem(
                 }
             }
             OverlayType.VIDEO -> {
-                val rifePath = item.rifeFrames?.resolveFramePath(itemLocalMs)
+                val rifePath = item.rifeFrames?.resolveFramePath(itemRifeLookupMs)
                 val relightSrcPath = activeRelight?.resolveSourceFramePath(itemRelightLookupMs)
                 val relightDepthPath = activeRelight?.resolveDepthFramePath(itemRelightLookupMs)
                 val directSeqPath = cutoutPath ?: upscalePath ?: rifePath ?: relightSrcPath
@@ -1903,6 +1979,7 @@ private fun OverlayCanvasItem(
                     }
                 }
             }
+        }
         }
 
         if (isSelected) {

@@ -370,7 +370,7 @@ private fun TextInspector(controller: DesktopEditorController) {
                 value = style.text,
                 onValueChange = { txt -> controller.updateSelectedTextStyle { it.copy(text = txt) } },
                 label = { Text("Texto") },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().studioTextInput(),
                 maxLines = 4
             )
             OutlinedButton(
@@ -421,7 +421,7 @@ private fun TextInspector(controller: DesktopEditorController) {
                 onValueChange = { fontQuery = it },
                 placeholder = { Text("Buscar fonte (ex: Montserrat, Anton...)", fontSize = 11.sp) },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().studioTextInput()
             )
             val filtered = remember(fontQuery) {
                 val q = fontQuery.trim().lowercase()

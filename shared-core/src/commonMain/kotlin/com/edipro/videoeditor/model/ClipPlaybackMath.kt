@@ -133,6 +133,110 @@ object ReversePlaybackMath {
         }
     }
 
+    /**
+     * Forward output time of the source frame a clip shows at local output time [localMs].
+     *
+     * Auto-Reframe keys are built by walking the speed curve forwards (the key at time T is for source
+     * `speed.mapOutputToSourceMs(T)`). A forward clip already plays in that order. A reversed clip shows
+     * source `raw - progress` (its speed curve runs in playback order), so it looks up the forward time of
+     * that very frame: with speed ramps too, the camera follows the frame on screen (decoded, cutout,
+     * upscaled or RIFE, which all show that same source frame; see [rifeLookupMs]).
+     */
+    fun forwardLookupMs(
+        state: ProjectState,
+        speed: SpeedAutomation,
+        rawTrimDurationMs: Long,
+        clipStartMs: Long,
+        localMs: Long,
+        reversed: Boolean
+    ): Long {
+        if (!reversed) return localMs
+        val progress = state.mapOutputToSourceOffsetMs(speed, rawTrimDurationMs, clipStartMs, localMs)
+        val src = sourceOffsetMs(progress, rawTrimDurationMs, true)
+        return speed.mapSourceToOutputMs(src, rawTrimDurationMs, state.projectSpeed.baseSpeed)
+    }
+
+    /** Time to evaluate a main clip's Auto-Reframe at: see [forwardLookupMs]. */
+    fun reframeLookupMs(state: ProjectState, clip: MainClip, clipStartMs: Long, localMs: Long): Long =
+        forwardLookupMs(
+            state, clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs,
+            clip.reversed && clip.kind == MediaKind.VIDEO
+        )
+
+    /**
+     * Speed curve to generate RIFE frames with. RIFE walks the curve in source order; a reversed clip's
+     * curve runs in playback order, so it is mirrored (keyframe at progress p -> source raw - p): the
+     * frames still run forwards through the source, but the interpolated ones now sit where the reversed
+     * clip plays slowly, and the clip plays them backwards. Mark the result with
+     * [RifeInterpolationData.mirroredForReverse].
+     */
+    fun rifeGenerationCurve(speed: SpeedAutomation, rawTrimDurationMs: Long, reversed: Boolean): SpeedAutomation {
+        if (!reversed || speed.keyframes.isEmpty()) return speed
+        val raw = rawTrimDurationMs.coerceAtLeast(0L)
+        // Bound the curve to the trim first: keyframes past it (trimming keeps them) still shape the
+        // speed inside it, so they must not be squashed onto the edge by the mirror.
+        val bounded = speed.sliceForSourceRange(0L, raw)
+        return bounded.copy(
+            keyframes = bounded.keyframes
+                .map { it.copy(sourceTimeMs = (raw - it.sourceTimeMs).coerceIn(0L, raw)) }
+                .sortedBy { it.sourceTimeMs }
+        )
+    }
+
+    /**
+     * Time to look [rife] frames up at for local output time [localMs]. Frames made for the clip's current
+     * direction play straight through (mirrored for a reversed clip). Frames made for the other direction
+     * (the clip was reversed or un-reversed after RIFE ran) are looked up by the source frame playback
+     * shows, so the picture stays right; run RIFE again for smooth interpolation in the new direction.
+     */
+    fun rifeLookupMs(
+        state: ProjectState,
+        rife: RifeInterpolationData,
+        speed: SpeedAutomation,
+        rawTrimDurationMs: Long,
+        clipStartMs: Long,
+        localMs: Long,
+        reversed: Boolean
+    ): Long {
+        // Straight (time-based) playback of the sequence is exact unless a reversed clip sits under project
+        // speed keyframes, which RIFE generation doesn't see (it only gets the project base speed); then the
+        // source-based lookup below keeps the frame on the one playback shows. Forward clips keep time-based.
+        if (reversed == rife.mirroredForReverse && (!reversed || state.projectSpeed.keyframes.isEmpty())) {
+            return outputLookupMs(localMs, rife.outputDurationMs, reversed)
+        }
+        val progress = state.mapOutputToSourceOffsetMs(speed, rawTrimDurationMs, clipStartMs, localMs)
+        val shownSrc = sourceOffsetMs(progress, rawTrimDurationMs, reversed)
+        return rifeGenerationCurve(speed, rawTrimDurationMs, rife.mirroredForReverse)
+            .mapSourceToOutputMs(shownSrc, rawTrimDurationMs, state.projectSpeed.baseSpeed)
+    }
+
+    /**
+     * RIFE frames for the part of a clip covering local output [offsetMs, offsetMs + lengthMs) of
+     * [totalOutputMs], when the clip is split, frozen or jump-cut. Frames made for the clip's direction
+     * are a straight run in playback order, so each part keeps its window (mirrored for a reversed clip).
+     * So do frames of a constant-speed clip, where both directions are linear. Frames made for the other
+     * direction of a clip with a speed ramp map onto no single window, so the part drops them instead of
+     * showing frames from outside its own trim (RIFE can be run again on it).
+     */
+    fun slicedRifeFrames(
+        rife: RifeInterpolationData?,
+        speed: SpeedAutomation,
+        reversed: Boolean,
+        offsetMs: Long,
+        lengthMs: Long,
+        totalOutputMs: Long
+    ): RifeInterpolationData? {
+        if (rife == null) return null
+        if (cutDropsRife(rife, speed, reversed)) return null
+        return rife.sliceForOutputRange(outputSliceStartMs(offsetMs, lengthMs, totalOutputMs, reversed), lengthMs)
+    }
+
+    /** True when cutting this clip drops its RIFE frames (see [slicedRifeFrames]). */
+    fun cutDropsRife(rife: RifeInterpolationData?, speed: SpeedAutomation, reversed: Boolean): Boolean =
+        rife != null && speed.keyframes.isNotEmpty() && reversed != rife.mirroredForReverse
+
+    const val RIFE_DROPPED_NOTE = " O RIFE deste clipe (gerado antes de mudar o Reverso, com rampa de velocidade) saiu das partes: gere de novo se quiser."
+
     /** Lookup time into caches indexed by forward output time (e.g. RIFE frames). */
     fun outputLookupMs(localOutputMs: Long, totalOutputMs: Long, reversed: Boolean): Long {
         if (!reversed) return localOutputMs
@@ -230,5 +334,48 @@ fun AudioClip.withFadesForPart(index: Int, count: Int, partOutputMs: Long): Audi
         0 -> withFadesForFirstPart(partOutputMs)
         count - 1 -> withFadesForLastPart(partOutputMs)
         else -> copy(audioFadeInMs = 0L, audioFadeOutMs = 0L)
+    }
+}
+
+/**
+ * Platforms whose players can't play video backwards yet (Android) use this to refuse edits that would
+ * cut a reversed clip: the shared split/freeze/jump-cut math mirrors trims for reversed clips, which only
+ * matches what the user sees when the preview also plays them backwards.
+ */
+object ReversedClipGuard {
+
+    const val UNSUPPORTED_EDIT_MESSAGE =
+        "Este clipe está em Reverso (feito no EdiPRO Desktop). O celular ainda não toca vídeo de trás para frente: divida, congele ou corte esse clipe no PC."
+
+    /** True when [after] changed or removed any reversed video clip/layer of [before]. */
+    fun editTouchesReversedClip(before: ProjectState, after: ProjectState): Boolean {
+        val reversedMain = before.mainClips.filter { it.reversed && it.kind == MediaKind.VIDEO }
+        if (reversedMain.isNotEmpty()) {
+            val afterMain = after.mainClips.associateBy { it.id }
+            if (reversedMain.any { afterMain[it.id] != it }) return true
+        }
+        val reversedItems = before.overlayTracks.flatMap { it.items }.filter { it.reversed && it.type == OverlayType.VIDEO }
+        if (reversedItems.isNotEmpty()) {
+            val afterItems = after.overlayTracks.flatMap { it.items }.associateBy { it.id }
+            if (reversedItems.any { afterItems[it.id] != it }) return true
+        }
+        return false
+    }
+
+    /** True when the project uses clip functions that only the desktop renders today (reverse, fades). */
+    fun usesDesktopOnlyClipFunctions(state: ProjectState): Boolean {
+        val main = state.mainClips.any {
+            (it.reversed && it.kind == MediaKind.VIDEO) || it.audioFadeInMs > 0L || it.audioFadeOutMs > 0L ||
+                it.videoFadeInMs > 0L || it.videoFadeOutMs > 0L
+        }
+        if (main) return true
+        val overlays = state.overlayTracks.any { t ->
+            t.items.any {
+                (it.reversed && it.type == OverlayType.VIDEO) || it.audioFadeInMs > 0L || it.audioFadeOutMs > 0L ||
+                    it.videoFadeInMs > 0L || it.videoFadeOutMs > 0L
+            }
+        }
+        if (overlays) return true
+        return state.audioClips.any { it.audioFadeInMs > 0L || it.audioFadeOutMs > 0L }
     }
 }

@@ -380,7 +380,8 @@ object DesktopFrameCompositor {
         g: Graphics2D,
         style: TextStyleConfig,
         canvasW: Int,
-        alpha: Float
+        alpha: Float,
+        cacheGlowTint: Boolean = true
     ) {
         val scaleFactor = (canvasW / 360f).coerceAtLeast(1f)
         val fontPx = style.fontSizeSp * scaleFactor
@@ -431,7 +432,7 @@ object DesktopFrameCompositor {
 
         if (((style.glowColorArgb ushr 24) and 0xFF) > 0L) {
             val glowStrokePx = if (style.strokeWidthDp > 0.1f && strokeA > 0) style.strokeWidthDp * scaleFactor * 1.4f else 0f
-            DesktopOverlayFx.drawTextGlow(g, style, font, fm, lines, maxLineW, totalH, glowStrokePx)
+            DesktopOverlayFx.drawTextGlow(g, style, font, fm, lines, maxLineW, totalH, glowStrokePx, cacheGlowTint)
         }
 
         val frc = g.fontRenderContext
@@ -834,6 +835,7 @@ class DesktopVideoExportEngine {
     ) {
         val w = canvas.width
         val h = canvas.height
+        DesktopOverlayFx.beginFrame()
         val g = canvas.createGraphics()
         try {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
@@ -948,7 +950,11 @@ class DesktopVideoExportEngine {
             val cutout = clip.cutout
             val relight = clip.relight?.takeIf { it.enabled }
             val enhance = if (compareOriginalEnhance) null else clip.enhance?.takeIf { !it.isIdentity() }
-            val reframePose = clip.reframe?.takeIf { it.isMeaningful() }?.evaluateAt(localMs)
+            // Auto-Reframe keyframes are keyed by the forward output time of each source frame, so a
+            // reversed clip looks up the frame it is actually showing (exact with speed ramps too).
+            val reframePose = clip.reframe?.takeIf { it.isMeaningful() }?.evaluateAt(
+                ReversePlaybackMath.reframeLookupMs(state, clip, clipStartMs, localMs)
+            )
 
             val depthPath = relight?.let { rl ->
                 val lookup = if (clip.kind == MediaKind.VIDEO && rl.isVideoSequence) {
@@ -972,9 +978,13 @@ class DesktopVideoExportEngine {
             } else {
                 when {
                     !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                    clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(
-                        ReversePlaybackMath.outputLookupMs(localMs, clip.rifeFrames!!.outputDurationMs, clip.reversed)
-                    )?.let(loadImage)
+                    clip.rifeFrames != null -> clip.rifeFrames!!.let { rife ->
+                        rife.resolveFramePath(
+                            ReversePlaybackMath.rifeLookupMs(
+                                state, rife, clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs, clip.reversed
+                            )
+                        )
+                    }?.let(loadImage)
                     clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
                     else -> {
                         val exactMs = ReversePlaybackMath.frameSampleTimeMs(clip.trimStartMs, clip.trimEndMs, srcOffsetMs, clip.reversed)
@@ -1151,9 +1161,14 @@ class DesktopVideoExportEngine {
             val rawImg: BufferedImage? = when {
                 !cutoutPath.isNullOrBlank() -> loadImage(cutoutPath)
                 !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                item.rifeFrames != null -> item.rifeFrames!!.resolveFramePath(
-                    ReversePlaybackMath.outputLookupMs(localMs, item.rifeFrames!!.outputDurationMs, item.reversed)
-                )?.let(loadImage)
+                item.rifeFrames != null -> item.rifeFrames!!.let { rife ->
+                    rife.resolveFramePath(
+                        ReversePlaybackMath.rifeLookupMs(
+                            state, rife, item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs,
+                            item.reversed && item.type == OverlayType.VIDEO
+                        )
+                    )
+                }?.let(loadImage)
                 item.type == OverlayType.IMAGE -> item.uriString?.let(loadImage)
                 else -> item.uriString?.let { uri ->
                     val exactMs = ReversePlaybackMath.frameSampleTimeMs(item.trimStartMs, item.trimEndMs, srcOff, item.reversed)

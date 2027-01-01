@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ClipPlaybackMathTest {
@@ -344,5 +345,349 @@ class ClipPlaybackMathTest {
         assertTrue(dup.reversed)
         assertEquals(100L, dup.audioFadeInMs)
         assertEquals(200L, dup.videoFadeOutMs)
+    }
+
+    // ---------------------------------------------------------------- reverse + auto-reframe
+
+    @Test
+    fun `splitting a reversed clip slices auto-reframe by forward output time`() {
+        // Keyframes are keyed by forward output time: subject on the left at 0, on the right at 4000.
+        val reframe = AutoReframeData(
+            keyframes = listOf(
+                ReframeKeyframe(localOutputTimeMs = 0L, focusX = 0.1f, focusY = 0.5f),
+                ReframeKeyframe(localOutputTimeMs = 4000L, focusX = 0.9f, focusY = 0.5f)
+            )
+        )
+        val clip = video(reversed = true).copy(reframe = reframe)
+        val state = ProjectState(
+            mainClips = listOf(clip),
+            playheadMs = 1000L,
+            selection = SelectionTarget.MainClipTarget(clip.id)
+        )
+        val res = assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(state))
+        val (first, second) = res.updatedState.mainClips
+        // First played part = source 3000..4000 (end of the source), so its reframe covers forward 3000..4000.
+        assertEquals(3000L to 4000L, first.trimStartMs to first.trimEndMs)
+        val firstStart = first.reframe!!.evaluateAt(0L).focusX
+        val firstEnd = first.reframe!!.evaluateAt(1000L).focusX
+        assertTrue(abs(firstStart - reframe.evaluateAt(3000L).focusX) < 0.02f, "first part starts at forward 3000 (x=$firstStart)")
+        assertTrue(abs(firstEnd - reframe.evaluateAt(4000L).focusX) < 0.02f, "first part ends at forward 4000 (x=$firstEnd)")
+        val secondStart = second.reframe!!.evaluateAt(0L).focusX
+        val secondEnd = second.reframe!!.evaluateAt(3000L).focusX
+        assertTrue(abs(secondStart - reframe.evaluateAt(0L).focusX) < 0.02f, "second part starts at forward 0 (x=$secondStart)")
+        assertTrue(abs(secondEnd - reframe.evaluateAt(3000L).focusX) < 0.02f, "second part ends at forward 3000 (x=$secondEnd)")
+
+        // Forward clips keep the plain slicing.
+        val fwd = video().copy(reframe = reframe)
+        val fwdRes = assertIs<SplitOutcome.Success>(
+            ClipSplitHelper.splitAtPlayhead(state.copy(mainClips = listOf(fwd)))
+        )
+        val fwdSecond = fwdRes.updatedState.mainClips[1]
+        assertTrue(abs(fwdSecond.reframe!!.evaluateAt(0L).focusX - reframe.evaluateAt(1000L).focusX) < 0.02f)
+    }
+
+    // ---------------------------------------------------------------- reversed clip guard (Android)
+
+    @Test
+    fun `reversed clip guard flags edits that cut a reversed clip only`() {
+        val rev = video(id = "rev", reversed = true)
+        val fwd = video(id = "fwd")
+        val state = ProjectState(
+            mainClips = listOf(rev, fwd),
+            playheadMs = 1000L,
+            selection = SelectionTarget.MainClipTarget(rev.id)
+        )
+        val splitRev = assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(state))
+        assertTrue(ReversedClipGuard.editTouchesReversedClip(state, splitRev.updatedState))
+
+        val fwdState = state.copy(playheadMs = 5000L, selection = SelectionTarget.MainClipTarget(fwd.id))
+        val splitFwd = assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(fwdState))
+        assertFalse(ReversedClipGuard.editTouchesReversedClip(fwdState, splitFwd.updatedState))
+
+        assertTrue(ReversedClipGuard.usesDesktopOnlyClipFunctions(state))
+        assertFalse(ReversedClipGuard.usesDesktopOnlyClipFunctions(ProjectState(mainClips = listOf(fwd))))
+        assertTrue(ReversedClipGuard.usesDesktopOnlyClipFunctions(ProjectState(mainClips = listOf(video(videoFadeInMs = 500L)))))
+    }
+
+    @Test
+    fun `reversed clip with a speed ramp keeps auto-reframe on the frame shown after split and freeze`() {
+        val raw = 4000L
+        // Asymmetric ramp: slow first half of the source, fast second half.
+        val speed = SpeedAutomation(
+            keyframes = listOf(
+                SpeedKeyframe(0L, 0.5f), SpeedKeyframe(1900L, 0.5f),
+                SpeedKeyframe(2100L, 2f), SpeedKeyframe(4000L, 2f)
+            )
+        )
+        // Keys built like the analyzer: forward output time of source s, subject x = s / raw.
+        val keys = (0..16).map { i ->
+            val src = i * 250L
+            ReframeKeyframe(speed.mapSourceToOutputMs(src, raw), focusX = src / raw.toFloat(), focusY = 0.5f)
+        }
+        val clip = video(reversed = true, speed = speed).copy(reframe = AutoReframeData(keyframes = keys))
+        val base = ProjectState(mainClips = listOf(clip), selection = SelectionTarget.MainClipTarget(clip.id))
+        val total = base.effectiveDurationMs(clip, 0L)
+
+        fun shownSource(st: ProjectState, c: MainClip, local: Long): Long {
+            val start = st.mainClipStartMs(c.id)
+            val p = st.mapOutputToSourceOffsetMs(c.speedAutomation, c.rawTrimDurationMs, start, local)
+            return c.trimStartMs + ReversePlaybackMath.sourceOffsetMs(p, c.rawTrimDurationMs, true)
+        }
+        fun focusAt(st: ProjectState, timelineMs: Long): Pair<Float, Long>? {
+            var start = 0L
+            for (c in st.mainClips) {
+                val dur = st.effectiveDurationMs(c, start)
+                if (timelineMs in start until start + dur) {
+                    if (c.kind != MediaKind.VIDEO) return null
+                    val local = timelineMs - start
+                    val x = c.reframe!!.evaluateAt(ReversePlaybackMath.reframeLookupMs(st, c, start, local)).focusX
+                    return x to shownSource(st, c, local)
+                }
+                start += dur
+            }
+            return null
+        }
+
+        // Unsplit: the camera follows the source frame actually shown.
+        for (t in listOf(100L, total / 4, total / 2, total * 3 / 4, total - 100L)) {
+            val (x, src) = focusAt(base, t)!!
+            assertTrue(abs(x - src / raw.toFloat()) < 0.03f, "unsplit t=$t x=$x src=$src")
+        }
+
+        // Split: every part shows the same camera the unsplit clip showed at the same timeline time.
+        val split = assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(base.copy(playheadMs = total * 3 / 10))).updatedState
+        assertEquals(2, split.mainClips.size)
+        for (t in listOf(50L, total / 5, total * 3 / 10 + 40L, total / 2, total * 4 / 5, total - 60L)) {
+            val (xs, srcS) = focusAt(split, t) ?: continue
+            val (xu, _) = focusAt(base, t)!!
+            assertTrue(abs(xs - xu) < 0.02f, "split t=$t part x=$xs unsplit x=$xu")
+            assertTrue(abs(xs - srcS / raw.toFloat()) < 0.03f, "split t=$t x=$xs src=$srcS")
+        }
+
+        // Freeze in the middle: the parts before and after it keep following their source frames.
+        val playhead = total / 2
+        val exactSrc = shownSource(base, clip, playhead)
+        val frozen = FreezeFrameHelper.insertMainTrackFreeze(base, clip.id, playhead, exactSrc, "/tmp/f.png", "/tmp/f.png")
+        var checked = 0
+        for (t in listOf(60L, total / 4, total * 3 / 4 + 3000L, total + 2500L)) {
+            val (x, src) = focusAt(frozen, t) ?: continue
+            assertTrue(abs(x - src / raw.toFloat()) < 0.03f, "freeze t=$t x=$x src=$src")
+            checked++
+        }
+        assertTrue(checked >= 2, "freeze parts were checked ($checked)")
+    }
+
+    /** RIFE data as the desktop generates it: frames walk [gen] (the generation curve) in source order. */
+    private fun rifeFor(speed: SpeedAutomation, raw: Long, reversed: Boolean, mirrored: Boolean): Pair<RifeInterpolationData, SpeedAutomation> {
+        val gen = if (mirrored) ReversePlaybackMath.rifeGenerationCurve(speed, raw, reversed) else speed
+        val out = gen.computeOutputDurationMs(raw)
+        val data = RifeInterpolationData(
+            modelVariant = RifeModelVariant.values().first(),
+            frameDir = "/tmp/rife",
+            outputFps = 60,
+            frameCount = (out * 60L / 1000L).toInt(),
+            outputDurationMs = out,
+            mirroredForReverse = mirrored && reversed
+        )
+        return data to gen
+    }
+
+    /** Source offset the RIFE frame at [framePath] shows, for frames generated along [gen]. */
+    private fun rifeFrameSource(full: RifeInterpolationData, gen: SpeedAutomation, raw: Long, framePath: String): Long {
+        val idx = framePath.substringAfterLast("rife_").removeSuffix(".jpg").toInt()
+        val outMs = idx.toLong() * full.outputDurationMs / full.frameCount
+        return gen.mapOutputToSourceMs(outMs, raw)
+    }
+
+    private val playbackRamp = SpeedAutomation(
+        // Playback order for a reversed clip: slow first, fast at the end.
+        keyframes = listOf(SpeedKeyframe(0L, 0.5f), SpeedKeyframe(1900L, 0.5f), SpeedKeyframe(2100L, 2f), SpeedKeyframe(4000L, 2f))
+    )
+
+    @Test
+    fun `reversed RIFE frames show the frame plain playback shows and are smooth where it plays slowly`() {
+        val raw = 4000L
+        val distinctInSlowSecond = mutableMapOf<Boolean, Int>()
+        for (mirrored in listOf(false, true)) {
+            val (rife, gen) = rifeFor(playbackRamp, raw, reversed = true, mirrored = mirrored)
+            val clip = video(reversed = true, speed = playbackRamp).copy(rifeFrames = rife)
+            val st = ProjectState(mainClips = listOf(clip))
+            val total = st.effectiveDurationMs(clip, 0L)
+            fun path(t: Long) = rife.resolveFramePath(
+                ReversePlaybackMath.rifeLookupMs(st, rife, clip.speedAutomation, raw, 0L, t, true)
+            )!!
+            for (t in listOf(0L, 300L, total / 3, total / 2, total * 2 / 3, total - 50L)) {
+                val progress = st.mapOutputToSourceOffsetMs(clip.speedAutomation, raw, 0L, t)
+                val shown = ReversePlaybackMath.sourceOffsetMs(progress, raw, true)
+                val rifeSrc = rifeFrameSource(rife, gen, raw, path(t))
+                assertTrue(abs(rifeSrc - shown) <= 40L, "mirrored=$mirrored t=$t rife shows $rifeSrc, playback shows $shown")
+            }
+            distinctInSlowSecond[mirrored] = (0 until 60).map { path(it * 1000L / 60L) }.toSet().size
+        }
+        // Frames generated for the reversed clip put the interpolation in its slow (0.5x) first second.
+        assertTrue(distinctInSlowSecond[true]!! >= 55, "mirrored distinct frames ${distinctInSlowSecond[true]}")
+        assertTrue(distinctInSlowSecond[true]!! > distinctInSlowSecond[false]!!, "$distinctInSlowSecond")
+        // Frames made for the reversed clip, played forwards (clip un-reversed later, or the phone, which
+        // plays every clip forwards): looked up by source, so the picture still matches plain playback.
+        val (revRife, revGen) = rifeFor(playbackRamp, raw, reversed = true, mirrored = true)
+        val fwdClip = video(speed = playbackRamp).copy(rifeFrames = revRife)
+        val fwdSt = ProjectState(mainClips = listOf(fwdClip))
+        for (t in listOf(0L, 400L, 1500L, 2500L, fwdSt.effectiveDurationMs(fwdClip, 0L) - 50L)) {
+            val shown = fwdSt.mapOutputToSourceOffsetMs(playbackRamp, raw, 0L, t)
+            val path = revRife.resolveFramePath(ReversePlaybackMath.rifeLookupMs(fwdSt, revRife, playbackRamp, raw, 0L, t, false))!!
+            val rifeSrc = rifeFrameSource(revRife, revGen, raw, path)
+            assertTrue(abs(rifeSrc - shown) <= 40L, "forward playback of reversed frames t=$t rife $rifeSrc vs shown $shown")
+        }
+        // Forward clips with forward frames are untouched.
+        val (fwdRife, _) = rifeFor(playbackRamp, raw, reversed = false, mirrored = true)
+        val fwdState = ProjectState(mainClips = listOf(video(speed = playbackRamp).copy(rifeFrames = fwdRife)))
+        assertEquals(777L, ReversePlaybackMath.rifeLookupMs(fwdState, fwdRife, playbackRamp, raw, 0L, 777L, false))
+        assertEquals(777L, ReversePlaybackMath.forwardLookupMs(fwdState, playbackRamp, raw, 0L, 777L, false))
+    }
+
+    @Test
+    fun `cutting a reversed RIFE clip keeps frames that match its direction and drops mismatched ramp frames`() {
+        val raw = 4000L
+        fun checkParts(state: ProjectState, full: RifeInterpolationData, gen: SpeedAutomation, label: String) {
+            var start = 0L
+            for (part in state.mainClips) {
+                val len = state.effectiveDurationMs(part, start)
+                val rife = assertNotNull(part.rifeFrames, "$label part@$start lost RIFE")
+                for (t in listOf(20L, len / 2, len - 40L)) {
+                    val pr = part.rawTrimDurationMs
+                    val progress = state.mapOutputToSourceOffsetMs(part.speedAutomation, pr, start, t)
+                    val shownAbs = part.trimStartMs + ReversePlaybackMath.sourceOffsetMs(progress, pr, true)
+                    val path = rife.resolveFramePath(
+                        ReversePlaybackMath.rifeLookupMs(state, rife, part.speedAutomation, pr, start, t, true)
+                    )!!
+                    val rifeAbs = rifeFrameSource(full, gen, raw, path)
+                    assertTrue(abs(rifeAbs - shownAbs) <= 45L, "$label part@$start t=$t rife $rifeAbs vs shown $shownAbs")
+                }
+                start += len
+            }
+        }
+        fun split(clip: MainClip, at: (Long) -> Long): SplitOutcome.Success {
+            val st = ProjectState(mainClips = listOf(clip), selection = SelectionTarget.MainClipTarget(clip.id))
+            return assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(st.copy(playheadMs = at(st.effectiveDurationMs(clip, 0L)))))
+        }
+
+        // Constant speed: old (unmirrored) frames stay valid in both directions.
+        val flat = SpeedAutomation(baseSpeed = 0.5f)
+        val (flatRife, flatGen) = rifeFor(flat, raw, reversed = true, mirrored = false)
+        val flatSplit = split(video(reversed = true, speed = flat).copy(rifeFrames = flatRife)) { it / 4 }
+        assertFalse(flatSplit.message.contains("RIFE"))
+        checkParts(flatSplit.updatedState, flatRife, flatGen, "flat")
+
+        // Ramp + frames generated for the reversed clip: every part keeps a correct window.
+        val (mirRife, mirGen) = rifeFor(playbackRamp, raw, reversed = true, mirrored = true)
+        for (frac in listOf(5, 3, 2)) {
+            val s = split(video(reversed = true, speed = playbackRamp).copy(rifeFrames = mirRife)) { it / frac }
+            assertFalse(s.message.contains("RIFE"))
+            checkParts(s.updatedState, mirRife, mirGen, "mirrored 1/$frac")
+        }
+
+        // Ramp + frames made before the clip was reversed: no window fits, so the parts drop them and say so.
+        val (oldRife, _) = rifeFor(playbackRamp, raw, reversed = true, mirrored = false)
+        val oldSplit = split(video(reversed = true, speed = playbackRamp).copy(rifeFrames = oldRife)) { it / 3 }
+        assertTrue(oldSplit.updatedState.mainClips.all { it.rifeFrames == null })
+        assertTrue(oldSplit.message.contains("RIFE"))
+
+        // A forward clip with the same ramp keeps its frames.
+        val (fwdRife, _) = rifeFor(playbackRamp, raw, reversed = false, mirrored = false)
+        val fwdSplit = split(video(speed = playbackRamp).copy(rifeFrames = fwdRife)) { 1500L }
+        assertTrue(fwdSplit.updatedState.mainClips.all { it.rifeFrames != null })
+    }
+
+    @Test
+    fun `rife generation curve mirrors a reversed ramp and survives a save`() {
+        val mirrored = ReversePlaybackMath.rifeGenerationCurve(playbackRamp, 4000L, true)
+        assertEquals(listOf(0L, 1900L, 2100L, 4000L), mirrored.keyframes.map { it.sourceTimeMs })
+        assertEquals(listOf(2f, 2f, 0.5f, 0.5f), mirrored.keyframes.map { it.speed })
+        assertEquals(playbackRamp, ReversePlaybackMath.rifeGenerationCurve(playbackRamp, 4000L, false))
+        val (rife, _) = rifeFor(playbackRamp, 4000L, reversed = true, mirrored = true)
+        val clip = video(reversed = true, speed = playbackRamp).copy(rifeFrames = rife)
+        val loaded = ProjectSerializer.fromJsonString(ProjectSerializer.toJsonString(ProjectState(mainClips = listOf(clip))))
+        assertEquals(true, loaded.mainClips.single().rifeFrames?.mirroredForReverse)
+    }
+
+    @Test
+    fun `cutting keeps the tracked zoom at the edges even with a manual zoom boost`() {
+        val keys = (0..8).map { i -> ReframeKeyframe(i * 500L, focusX = 0.5f, focusY = 0.5f, zoom = 1.65f) }
+        val clip = video().copy(reframe = AutoReframeData(manualZoomBoost = 2f, keyframes = keys))
+        val st = ProjectState(mainClips = listOf(clip), selection = SelectionTarget.MainClipTarget(clip.id))
+        val split = assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(st.copy(playheadMs = 1200L))).updatedState
+        for (part in split.mainClips) {
+            assertTrue(part.reframe!!.keyframes.all { abs(it.zoom - 1.65f) < 0.001f }, "${part.reframe!!.keyframes.map { it.zoom }}")
+        }
+        val rev = video(reversed = true).copy(reframe = AutoReframeData(manualZoomBoost = 2f, keyframes = keys))
+        val revSplit = assertIs<SplitOutcome.Success>(
+            ClipSplitHelper.splitAtPlayhead(st.copy(mainClips = listOf(rev), selection = SelectionTarget.MainClipTarget(rev.id), playheadMs = 1200L))
+        ).updatedState
+        for (part in revSplit.mainClips) {
+            assertTrue(part.reframe!!.keyframes.all { abs(it.zoom - 1.65f) < 0.001f }, "rev ${part.reframe!!.keyframes.map { it.zoom }}")
+        }
+    }
+
+    @Test
+    fun `splitting while auto-reframe is paused keeps the tracked camera at the cut`() {
+        val raw = 4000L
+        val keys = (0..8).map { i -> ReframeKeyframe(i * 500L, focusX = i / 8f, focusY = 0.5f, zoom = 1.4f) }
+        for (reversed in listOf(false, true)) {
+            val clip = video(reversed = reversed).copy(reframe = AutoReframeData(enabled = false, keyframes = keys))
+            val st = ProjectState(mainClips = listOf(clip), selection = SelectionTarget.MainClipTarget(clip.id))
+            val split = assertIs<SplitOutcome.Success>(ClipSplitHelper.splitAtPlayhead(st.copy(playheadMs = 1200L))).updatedState
+            val live = clip.reframe!!.copy(enabled = true)
+            var start = 0L
+            for (part in split.mainClips) {
+                val len = split.effectiveDurationMs(part, start)
+                val partLive = part.reframe!!.copy(enabled = true)
+                for (t in listOf(10L, len - 10L)) {
+                    val partPose = partLive.evaluateAt(ReversePlaybackMath.reframeLookupMs(split, part, start, t))
+                    val wholePose = live.evaluateAt(ReversePlaybackMath.reframeLookupMs(st, clip, 0L, start + t))
+                    assertTrue(abs(partPose.focusX - wholePose.focusX) < 0.03f, "rev=$reversed part@$start t=$t ${partPose.focusX} vs ${wholePose.focusX}")
+                    assertTrue(abs(partPose.zoom - wholePose.zoom) < 0.03f, "rev=$reversed zoom ${partPose.zoom} vs ${wholePose.zoom}")
+                }
+                start += len
+            }
+        }
+    }
+
+    @Test
+    fun `reversed RIFE stays on the shown frame with speed keys past the trim and project speed ramps`() {
+        val raw = 4000L
+        fun maxError(state: ProjectState, clip: MainClip, rife: RifeInterpolationData, gen: SpeedAutomation, clipStart: Long): Long {
+            val total = state.effectiveDurationMs(clip, clipStart)
+            var worst = 0L
+            var t = 0L
+            while (t < total - 20L) {
+                val progress = state.mapOutputToSourceOffsetMs(clip.speedAutomation, raw, clipStart, t)
+                val shown = ReversePlaybackMath.sourceOffsetMs(progress, raw, true)
+                val path = rife.resolveFramePath(
+                    ReversePlaybackMath.rifeLookupMs(state, rife, clip.speedAutomation, raw, clipStart, t, true)
+                )!!
+                worst = maxOf(worst, abs(rifeFrameSource(rife, gen, raw, path) - shown))
+                t += 37L
+            }
+            return worst
+        }
+        // Speed keyframe beyond the 4 s trim (trimming keeps keyframes): it still shapes the speed inside.
+        val pastTrim = SpeedAutomation(keyframes = listOf(SpeedKeyframe(0L, 0.5f), SpeedKeyframe(6000L, 2f)))
+        val (rifeA, genA) = rifeFor(pastTrim, raw, reversed = true, mirrored = true)
+        val clipA = video(sourceDurationMs = 8000L, trimEndMs = raw, reversed = true, speed = pastTrim).copy(rifeFrames = rifeA)
+        val stA = ProjectState(mainClips = listOf(clipA))
+        assertEquals(stA.effectiveDurationMs(clipA, 0L).toDouble(), rifeA.outputDurationMs.toDouble(), 30.0)
+        assertTrue(maxError(stA, clipA, rifeA, genA, 0L) <= 45L, "past-trim keys: ${maxError(stA, clipA, rifeA, genA, 0L)}")
+
+        // Project speed ramp (RIFE generation only sees the project base speed).
+        val flat = SpeedAutomation()
+        val (rifeB, genB) = rifeFor(flat, raw, reversed = true, mirrored = true)
+        val lead = video(id = "lead", sourceDurationMs = 2000L)
+        val clipB = video(id = "b", reversed = true, speed = flat).copy(rifeFrames = rifeB)
+        val stB = ProjectState(
+            mainClips = listOf(lead, clipB),
+            projectSpeed = SpeedAutomation(keyframes = listOf(SpeedKeyframe(0L, 1f), SpeedKeyframe(8000L, 2f)))
+        )
+        val startB = stB.mainClipStartMs(clipB.id)
+        assertTrue(maxError(stB, clipB, rifeB, genB, startB) <= 45L, "project ramp: ${maxError(stB, clipB, rifeB, genB, startB)}")
     }
 }

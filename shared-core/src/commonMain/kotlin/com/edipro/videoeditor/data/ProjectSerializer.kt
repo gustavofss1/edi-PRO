@@ -348,6 +348,7 @@ object ProjectSerializer {
         put("frameCount", rife.frameCount)
         put("outputDurationMs", rife.outputDurationMs)
         put("startFrameIndex", rife.startFrameIndex)
+        if (rife.mirroredForReverse) put("mirroredForReverse", true)
     }
 
     private fun decodeRife(obj: JsonObject): RifeInterpolationData = RifeInterpolationData(
@@ -356,7 +357,8 @@ object ProjectSerializer {
         outputFps = obj.int("outputFps", 30),
         frameCount = obj.int("frameCount", 0),
         outputDurationMs = obj.long("outputDurationMs", 0L),
-        startFrameIndex = obj.int("startFrameIndex", 0).coerceAtLeast(0)
+        startFrameIndex = obj.int("startFrameIndex", 0).coerceAtLeast(0),
+        mirroredForReverse = obj.bool("mirroredForReverse", false)
     )
 
     private fun sanitizeTrimBounds(rawStart: Long, rawEnd: Long, maxDur: Long): Pair<Long, Long> {

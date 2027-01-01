@@ -118,24 +118,65 @@ data class AutoReframeData(
         if (keyframes.isEmpty()) return this
         val safeOff = offsetMs.coerceAtLeast(0L)
         val safeEnd = safeOff + durationMs.coerceAtLeast(40L)
-        val startPose = evaluateAt(safeOff)
-        val endPose = evaluateAt(safeEnd)
+        // Boundary poses come from the tracked path even while Auto-Reframe is paused (re-enabling it after
+        // a cut doesn't snap the edges to the centre), and without the manual zoom boost, whose 2.5x display
+        // clamp would otherwise bake a lower zoom into the edges than the inner keys have.
+        val live = copy(enabled = true, manualZoomBoost = 1f)
+        val startPose = live.evaluateAt(safeOff)
+        val endPose = live.evaluateAt(safeEnd)
         val inside = keyframes
             .filter { it.localOutputTimeMs in (safeOff + 1L) until safeEnd }
             .map { it.copy(localOutputTimeMs = it.localOutputTimeMs - safeOff) }
 
-        val safeBoost = manualZoomBoost.coerceIn(1.0f, 2.2f)
         val sliced = buildList {
-            add(ReframeKeyframe(0L, startPose.focusX, startPose.focusY, (startPose.zoom / safeBoost).coerceIn(1f, 2.2f)))
+            add(ReframeKeyframe(0L, startPose.focusX, startPose.focusY, startPose.zoom))
             addAll(inside)
             if (durationMs > 40L) {
-                add(ReframeKeyframe(durationMs, endPose.focusX, endPose.focusY, (endPose.zoom / safeBoost).coerceIn(1f, 2.2f)))
+                add(ReframeKeyframe(durationMs, endPose.focusX, endPose.focusY, endPose.zoom))
             }
         }
         return copy(keyframes = sliced)
     }
 
     fun isMeaningful(): Boolean = enabled && (keyframes.isNotEmpty() || abs(manualZoomBoost - 1f) > 0.02f)
+
+    /**
+     * Re-keys the keyframes for one part of a REVERSED clip that is being split.
+     *
+     * The analyzer keys Auto-Reframe keyframes by forward output time: source offset `s` -> key
+     * `clipSpeed.mapSourceToOutputMs(s)`. A reversed clip's speed curve runs in playback order, so after a
+     * split a part's keys can't be a plain time slice. Each key is mapped back to its source offset, kept
+     * when it falls inside the part's source range [partSrcStartMs, partSrcEndMs) (offsets from the
+     * original clip's trim start) and re-timed with the part's own speed curve, so the part shows exactly
+     * the camera the unsplit clip showed for the same source frame.
+     */
+    fun rekeyForSourcePart(
+        clipSpeed: SpeedAutomation,
+        clipRawDurationMs: Long,
+        partSpeed: SpeedAutomation,
+        partSrcStartMs: Long,
+        partSrcEndMs: Long,
+        projectSpeedMultiplier: Float
+    ): AutoReframeData {
+        if (keyframes.isEmpty()) return this
+        val partRaw = (partSrcEndMs - partSrcStartMs).coerceAtLeast(40L)
+        fun partKeyTime(srcInClip: Long): Long =
+            partSpeed.mapSourceToOutputMs((srcInClip - partSrcStartMs).coerceIn(0L, partRaw), partRaw, projectSpeedMultiplier)
+        // Tracked path even while paused, and without the manual zoom boost (see sliceForClip).
+        val live = copy(enabled = true, manualZoomBoost = 1f)
+        fun boundaryKey(srcInClip: Long): ReframeKeyframe {
+            val pose = live.evaluateAt(clipSpeed.mapSourceToOutputMs(srcInClip, clipRawDurationMs, projectSpeedMultiplier))
+            return ReframeKeyframe(partKeyTime(srcInClip), pose.focusX, pose.focusY, pose.zoom)
+        }
+        val inside = keyframes.mapNotNull { k ->
+            val src = clipSpeed.mapOutputToSourceMs(k.localOutputTimeMs, clipRawDurationMs, projectSpeedMultiplier)
+            if (src > partSrcStartMs && src < partSrcEndMs) k.copy(localOutputTimeMs = partKeyTime(src)) else null
+        }
+        val rekeyed = (listOf(boundaryKey(partSrcStartMs)) + inside + listOf(boundaryKey(partSrcEndMs)))
+            .sortedBy { it.localOutputTimeMs }
+            .distinctBy { it.localOutputTimeMs }
+        return copy(keyframes = rekeyed)
+    }
 }
 
 data class AutoReframeUiState(

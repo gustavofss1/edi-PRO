@@ -122,6 +122,7 @@ object ClipSplitHelper {
         // Reversed clips: the part that plays first holds the END of the source range.
         val rev = clip.reversed && clip.kind == MediaKind.VIDEO
         val trims = ReversePlaybackMath.splitTrims(safeTrimStart, safeTrimEnd, sourceSplitOffset, rev)
+        val reframeProjMult = state.projectSpeed.baseSpeed
 
         val firstPart = clip.copy(
             trimStartMs = trims.firstTrimStartMs,
@@ -129,11 +130,14 @@ object ClipSplitHelper {
             speedAutomation = firstSpeed,
             volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = clip.stems?.sliceForClip(0L, splitOffsetOut),
-            rifeFrames = clip.rifeFrames?.sliceForOutputRange(
-                ReversePlaybackMath.outputSliceStartMs(0L, splitOffsetOut, clipOutDur, rev), splitOffsetOut
-            ),
+            rifeFrames = ReversePlaybackMath.slicedRifeFrames(clip.rifeFrames, clip.speedAutomation, rev, 0L, splitOffsetOut, clipOutDur),
             relight = clip.relight?.sliceForClip(0L, splitOffsetOut),
-            reframe = clip.reframe?.sliceForClip(0L, splitOffsetOut),
+            reframe = if (rev) {
+                clip.reframe?.rekeyForSourcePart(
+                    clip.speedAutomation, rawDuration, firstSpeed,
+                    trims.firstTrimStartMs - safeTrimStart, trims.firstTrimEndMs - safeTrimStart, reframeProjMult
+                )
+            } else clip.reframe?.sliceForClip(0L, splitOffsetOut),
             transform = clip.transform.sliceForClip(0L, splitOffsetOut),
             transitionOut = null
         ).withFadesForFirstPart(splitOffsetOut)
@@ -145,11 +149,14 @@ object ClipSplitHelper {
             speedAutomation = secondSpeed,
             volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = clip.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
-            rifeFrames = clip.rifeFrames?.sliceForOutputRange(
-                ReversePlaybackMath.outputSliceStartMs(splitOffsetOut, secondOutDuration, clipOutDur, rev), secondOutDuration
-            ),
+            rifeFrames = ReversePlaybackMath.slicedRifeFrames(clip.rifeFrames, clip.speedAutomation, rev, splitOffsetOut, secondOutDuration, clipOutDur),
             relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
-            reframe = clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration),
+            reframe = if (rev) {
+                clip.reframe?.rekeyForSourcePart(
+                    clip.speedAutomation, rawDuration, secondSpeed,
+                    trims.secondTrimStartMs - safeTrimStart, trims.secondTrimEndMs - safeTrimStart, reframeProjMult
+                )
+            } else clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration),
             transform = clip.transform.sliceForClip(splitOffsetOut, secondOutDuration),
             transitionOut = clip.transitionOut
         ).withFadesForLastPart(secondOutDuration)
@@ -163,7 +170,8 @@ object ClipSplitHelper {
                 mainClips = mutable,
                 selection = SelectionTarget.MainClipTarget(secondPart.id)
             ),
-            message = "Clipe dividido!"
+            message = "Clipe dividido!" +
+                if (ReversePlaybackMath.cutDropsRife(clip.rifeFrames, clip.speedAutomation, rev)) ReversePlaybackMath.RIFE_DROPPED_NOTE else ""
         )
     }
 
@@ -275,9 +283,7 @@ object ClipSplitHelper {
             speedAutomation = firstSpeed,
             volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = item.stems?.sliceForClip(0L, splitOffsetOut),
-            rifeFrames = item.rifeFrames?.sliceForOutputRange(
-                ReversePlaybackMath.outputSliceStartMs(0L, splitOffsetOut, itemOutDur, rev), splitOffsetOut
-            ),
+            rifeFrames = ReversePlaybackMath.slicedRifeFrames(item.rifeFrames, item.speedAutomation, rev, 0L, splitOffsetOut, itemOutDur),
             relight = item.relight?.sliceForClip(0L, splitOffsetOut),
             transform = item.resolvedTransform().sliceForClip(0L, splitOffsetOut),
             animation = item.animation.copy(outType = OverlayInOutAnimType.NONE)
@@ -290,9 +296,7 @@ object ClipSplitHelper {
             speedAutomation = secondSpeed,
             volumeAutomation = item.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = item.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
-            rifeFrames = item.rifeFrames?.sliceForOutputRange(
-                ReversePlaybackMath.outputSliceStartMs(splitOffsetOut, secondOutDuration, itemOutDur, rev), secondOutDuration
-            ),
+            rifeFrames = ReversePlaybackMath.slicedRifeFrames(item.rifeFrames, item.speedAutomation, rev, splitOffsetOut, secondOutDuration, itemOutDur),
             relight = item.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
             transform = item.resolvedTransform().sliceForClip(splitOffsetOut, secondOutDuration),
             animation = item.animation.copy(inType = OverlayInOutAnimType.NONE)
@@ -314,7 +318,8 @@ object ClipSplitHelper {
                 overlayTracks = updatedTracks,
                 selection = SelectionTarget.OverlayItemTarget(track.id, secondPart.id)
             ),
-            message = "Camada dividida!"
+            message = "Camada dividida!" +
+                if (ReversePlaybackMath.cutDropsRife(item.rifeFrames, item.speedAutomation, rev)) ReversePlaybackMath.RIFE_DROPPED_NOTE else ""
         )
     }
 
@@ -470,21 +475,24 @@ object ClipSplitHelper {
                 clip.speedAutomation.mapSourceToOutputMs(seg.endMs, rawDuration, projMult)
             } else seg.endMs
             val outDur = (outEnd - outStart).coerceAtLeast(40L)
+            val partSpeed = if (clip.kind == MediaKind.VIDEO) {
+                clip.speedAutomation.sliceForSourceRange(seg.startMs, partSrcDur)
+            } else clip.speedAutomation
 
             clip.copy(
                 id = if (partIdx == 0) clip.id else newEdiId(),
                 trimStartMs = partTrimStart,
                 trimEndMs = partTrimEnd,
-                speedAutomation = if (clip.kind == MediaKind.VIDEO) {
-                    clip.speedAutomation.sliceForSourceRange(seg.startMs, partSrcDur)
-                } else clip.speedAutomation,
+                speedAutomation = partSpeed,
                 volumeAutomation = clip.volumeAutomation.sliceForClip(outStart, outDur),
                 stems = clip.stems?.sliceForClip(outStart, outDur),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(
-                    ReversePlaybackMath.outputSliceStartMs(outStart, outDur, totalOut, rev), outDur
-                ),
+                rifeFrames = ReversePlaybackMath.slicedRifeFrames(clip.rifeFrames, clip.speedAutomation, rev, outStart, outDur, totalOut),
                 relight = clip.relight?.sliceForClip(outStart, outDur),
-                reframe = clip.reframe?.sliceForClip(outStart, outDur)
+                reframe = if (rev) {
+                    clip.reframe?.rekeyForSourcePart(
+                        clip.speedAutomation, rawDuration, partSpeed, srcStart, srcEnd, projMult
+                    )
+                } else clip.reframe?.sliceForClip(outStart, outDur)
             ).withFadesForPart(partIdx, playbackSlices.size, outDur)
         }
 
@@ -492,11 +500,11 @@ object ClipSplitHelper {
         mutable.removeAt(idx)
         mutable.addAll(idx, newParts)
 
-        val msg = if (removeSilences) {
+        val msg = (if (removeSilences) {
             "Silêncios removidos! Clipe dividido em ${newParts.size} trechos de fala."
         } else {
             "Clipe fatiado em ${newParts.size} partes nos silêncios."
-        }
+        }) + if (ReversePlaybackMath.cutDropsRife(clip.rifeFrames, clip.speedAutomation, rev)) ReversePlaybackMath.RIFE_DROPPED_NOTE else ""
         return SplitOutcome.Success(
             updatedState = state.copy(
                 mainClips = mutable,
@@ -606,9 +614,7 @@ object ClipSplitHelper {
                 } else item.speedAutomation,
                 volumeAutomation = item.volumeAutomation.sliceForClip(outStart, outDur),
                 stems = item.stems?.sliceForClip(outStart, outDur),
-                rifeFrames = item.rifeFrames?.sliceForOutputRange(
-                    ReversePlaybackMath.outputSliceStartMs(outStart, outDur, totalOut, rev), outDur
-                ),
+                rifeFrames = ReversePlaybackMath.slicedRifeFrames(item.rifeFrames, item.speedAutomation, rev, outStart, outDur, totalOut),
                 relight = item.relight?.sliceForClip(outStart, outDur)
             ).withFadesForPart(partIdx, playbackSlices.size, outDur)
         }
@@ -621,11 +627,11 @@ object ClipSplitHelper {
                 t.copy(items = items)
             } else t
         }
-        val msg = if (removeSilences) {
+        val msg = (if (removeSilences) {
             "Silêncios removidos da camada (${newParts.size} trechos)."
         } else {
             "Camada fatiada em ${newParts.size} trechos nos silêncios."
-        }
+        }) + if (ReversePlaybackMath.cutDropsRife(item.rifeFrames, item.speedAutomation, rev)) ReversePlaybackMath.RIFE_DROPPED_NOTE else ""
         return SplitOutcome.Success(
             updatedState = state.copy(
                 overlayTracks = updatedTracks,

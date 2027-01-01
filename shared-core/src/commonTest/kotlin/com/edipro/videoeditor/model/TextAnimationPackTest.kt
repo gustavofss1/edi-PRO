@@ -282,4 +282,28 @@ class TextAnimationPackTest {
         val r = (white ushr 16) and 0xFF
         assertTrue(g > r)
     }
+
+    @Test
+    fun hueRotationColorMatrixMatchesThePixelPath() {
+        val colors = intArrayOf(0xFFFF0000.toInt(), 0xFF20A0FF.toInt(), 0xFF808080.toInt(), 0xFF00FF00.toInt())
+        for (deg in listOf(0f, 60f, 120f, 204f, 276f)) {
+            val px = colors.copyOf()
+            OverlayFxPixels.hueRotateInPlace(px, px.size, deg)
+            val m = OverlayFxPixels.hueRotationColorMatrix(deg)
+            assertEquals(20, m.size)
+            colors.forEachIndexed { i, c ->
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val nr = (m[0] * r + m[1] * g + m[2] * b).toInt().coerceIn(0, 255)
+                val ng = (m[5] * r + m[6] * g + m[7] * b).toInt().coerceIn(0, 255)
+                val nb = (m[10] * r + m[11] * g + m[12] * b).toInt().coerceIn(0, 255)
+                val p = px[i]
+                assertTrue(kotlin.math.abs(nr - ((p shr 16) and 0xFF)) <= 2, "r at $deg°")
+                assertTrue(kotlin.math.abs(ng - ((p shr 8) and 0xFF)) <= 2, "g at $deg°")
+                assertTrue(kotlin.math.abs(nb - (p and 0xFF)) <= 2, "b at $deg°")
+            }
+            assertEquals(1f, m[18])
+        }
+    }
 }

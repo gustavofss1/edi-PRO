@@ -119,26 +119,96 @@ object DesktopOverlayFx {
     // Neon glow (TextStyleConfig.glowColorArgb), hooked into DesktopFrameCompositor.drawStyledText
     // ---------------------------------------------------------------------------------------
 
-    private data class GlowKey(
+    /** Shape of the halo: everything except its colour and strength. */
+    private data class GlowShapeKey(
         val lines: List<String>,
         val fontName: String,
         val fontStyle: Int,
         val fontPx: Float,
         val alignment: TextAlignOption,
-        val strokePx: Float,
-        val glowArgb: Long
+        val strokePx: Float
     )
 
-    private class GlowSprite(val image: BufferedImage, val originX: Int, val originY: Int)
+    private data class GlowTintKey(val shape: GlowShapeKey, val glowArgb: Long)
 
-    private const val GLOW_CACHE_MAX = 24
-    private val glowCache = object : LinkedHashMap<GlowKey, GlowSprite>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<GlowKey, GlowSprite>?): Boolean = size > GLOW_CACHE_MAX
+    /**
+     * White (colour-independent) blurred coverage before gain, already at sprite size, one alpha byte
+     * per pixel. Blur is linear, so tinting it afterwards gives the same halo as blurring coloured
+     * glyphs: the Rainbow loop only re-tints (one pass), it never re-rasterizes, re-blurs or re-scales.
+     */
+    private class GlowCoverage(val wideA: ByteArray, val tightA: ByteArray, val w: Int, val h: Int) {
+        val bytes: Long get() = wideA.size.toLong() + tightA.size.toLong()
+    }
+
+    private class GlowSprite(val image: BufferedImage, val originX: Int, val originY: Int) {
+        val bytes: Long get() = image.width.toLong() * image.height * 4L
+    }
+
+    /** LRU bounded by pixel bytes (not entry count), so 4K titles can't pin hundreds of MB. */
+    /** Bumped once per composed frame (preview or export) by [beginFrame]. */
+    private val frameGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * Call at the start of every composed frame. Sprites used by the frame being drawn are never evicted to
+     * make room for another sprite of the same frame, so several big titles on screen don't push each
+     * other out and get rebuilt every frame.
+     */
+    fun beginFrame() {
+        frameGeneration.incrementAndGet()
     }
 
     /**
+     * LRU cache bounded by bytes. An entry used in the current frame is never evicted for a newcomer; a
+     * newcomer that doesn't fit next to them is simply not cached (recomputed next frame, as before).
+     */
+    private class ByteBoundedLru<K : Any, V : Any>(
+        private val budgetBytes: Long,
+        private val generation: java.util.concurrent.atomic.AtomicLong,
+        private val sizeOf: (V) -> Long
+    ) {
+        private class Entry<V>(val value: V, val bytes: Long, var lastUsedGen: Long)
+        private val map = LinkedHashMap<K, Entry<V>>(32, 0.75f, true)
+        private var totalBytes = 0L
+
+        @Synchronized
+        fun get(key: K): V? = map[key]?.let { e ->
+            e.lastUsedGen = generation.get()
+            e.value
+        }
+
+        @Synchronized
+        fun put(key: K, value: V) {
+            val size = sizeOf(value)
+            if (size > budgetBytes) return // larger than the whole budget: never pinned
+            val gen = generation.get()
+            map.remove(key)?.let { totalBytes -= it.bytes }
+            // Give up before evicting anything if the newcomer can't fit next to this frame's entries:
+            // otherwise it would throw out entries the rest of this frame is about to draw, for nothing.
+            val pinnedBytes = map.values.sumOf { if (it.lastUsedGen == gen) it.bytes else 0L }
+            if (pinnedBytes + size > budgetBytes) return
+            val it = map.entries.iterator() // least recently used first
+            while (totalBytes + size > budgetBytes && it.hasNext()) {
+                val e = it.next()
+                if (e.value.lastUsedGen == gen) continue // drawn in this frame: keep it
+                totalBytes -= e.value.bytes
+                it.remove()
+            }
+            map[key] = Entry(value, size, gen)
+            totalBytes += size
+        }
+    }
+
+    // At 4K a 2-line 72 sp title is a ~25 MB tinted sprite and a 3-line 110 sp one ~75 MB; coverage is
+    // half that. One big static title stays a single drawImage per frame, and a second one that doesn't fit
+    // next to it is re-tinted from its cached coverage instead of evicting the first.
+    private val glowShapeCache = ByteBoundedLru<GlowShapeKey, GlowCoverage>(128L * 1024 * 1024, frameGeneration) { it.bytes }
+    private val glowTintCache = ByteBoundedLru<GlowTintKey, GlowSprite>(96L * 1024 * 1024, frameGeneration) { it.bytes }
+
+    /**
      * Draws the blurred neon halo behind the letters, in the current transform/composite of [g].
-     * The halo is rasterized once per text/style and cached, so animated text stays cheap.
+     * The blurred shape is cached per text/font and the tinted halo per colour, so animated text
+     * (including the Rainbow loop, which changes the colour every frame) stays cheap. Pass
+     * [cacheTint] = false when the colour changes every frame: that tint would never be reused.
      */
     fun drawTextGlow(
         g: Graphics2D,
@@ -148,49 +218,47 @@ object DesktopOverlayFx {
         lines: List<String>,
         maxLineW: Int,
         totalH: Int,
-        strokePx: Float
+        strokePx: Float,
+        cacheTint: Boolean = true
     ) {
         val glowA = ((style.glowColorArgb ushr 24) and 0xFF).toInt()
         if (glowA <= 0) return
-        val key = GlowKey(lines, font.fontName, font.style, font.size2D, style.alignment, strokePx, style.glowColorArgb)
-        val sprite = synchronized(glowCache) { glowCache[key] } ?: buildGlow(style, font, fm, lines, maxLineW, totalH, strokePx).also {
-            synchronized(glowCache) { glowCache[key] = it }
+        val shapeKey = GlowShapeKey(lines, font.fontName, font.style, font.size2D, style.alignment, strokePx)
+        val tintKey = GlowTintKey(shapeKey, style.glowColorArgb)
+        val sprite = glowTintCache.get(tintKey) ?: run {
+            val coverage = glowShapeCache.get(shapeKey)
+                ?: buildGlowCoverage(style.alignment, font, fm, lines, maxLineW, totalH, strokePx).also { glowShapeCache.put(shapeKey, it) }
+            tintGlow(coverage, style.glowColorArgb).also { if (cacheTint) glowTintCache.put(tintKey, it) }
         }
         g.drawImage(sprite.image, -sprite.originX, -sprite.originY, null)
     }
 
-    private fun buildGlow(
-        style: TextStyleConfig,
+    private fun buildGlowCoverage(
+        alignment: TextAlignOption,
         font: Font,
         fm: FontMetrics,
         lines: List<String>,
         maxLineW: Int,
         totalH: Int,
         strokePx: Float
-    ): GlowSprite {
+    ): GlowCoverage {
         val fontPx = font.size2D
         val rWide = max(2f, fontPx * GLOW_WIDE_PER_FONT_PX)
         val rTight = max(1f, fontPx * GLOW_TIGHT_PER_FONT_PX)
         val margin = ceil(rWide * 2.2f + strokePx).toInt() + 2
         val w = maxLineW + margin * 2
         val h = totalH + margin * 2
-        val glowA = ((style.glowColorArgb ushr 24) and 0xFF).toInt()
-        val glowColor = Color(
-            ((style.glowColorArgb ushr 16) and 0xFF).toInt(),
-            ((style.glowColorArgb ushr 8) and 0xFF).toInt(),
-            (style.glowColorArgb and 0xFF).toInt()
-        )
 
         val (shape, sg) = newSprite(w, h)
         sg.translate(w / 2.0, h / 2.0)
         sg.font = font
-        sg.color = glowColor
+        sg.color = Color.WHITE
         val frc = sg.fontRenderContext
         val ascent = fm.ascent
         val lineHeight = fm.height
         lines.forEachIndexed { i, line ->
             val lw = fm.stringWidth(line)
-            val x = when (style.alignment) {
+            val x = when (alignment) {
                 TextAlignOption.LEFT -> -maxLineW / 2f
                 TextAlignOption.CENTER -> -lw / 2f
                 TextAlignOption.RIGHT -> maxLineW / 2f - lw
@@ -206,15 +274,83 @@ object DesktopOverlayFx {
 
         val wide = blurred(copyOf(shape), rWide)
         val tight = blurred(shape, rTight)
-        val strength = glowA / 255f
-        gainImage(wide, 1.5f * strength)
-        gainImage(tight, 2.2f * strength)
+        return GlowCoverage(alphaAtSize(wide, w, h), alphaAtSize(tight, w, h), w, h)
+    }
 
+    /** Scales a (possibly downscaled) white premultiplied sprite back to [w]x[h] and keeps only alpha. */
+    private fun alphaAtSize(src: BufferedImage, w: Int, h: Int): ByteArray {
+        val full = if (src.width == w && src.height == h) src else {
+            val (img, g) = newSprite(w, h)
+            g.drawImage(src, 0, 0, w, h, null)
+            g.dispose()
+            img
+        }
+        val px = pixels(full)
+        return ByteArray(w * h) { i -> (px[i] ushr 24).toByte() }
+    }
+
+    /**
+     * Tints both halo layers with the glow colour, applies the same saturating gain as
+     * [OverlayFxPixels.gainPremultiplied] (wide x1.5, tight x2.2, times the glow strength) and
+     * composites tight over wide, all in one pass into a new premultiplied sprite.
+     */
+    private fun tintGlow(coverage: GlowCoverage, glowArgb: Long): GlowSprite {
+        val strength = ((glowArgb ushr 24) and 0xFF).toInt() / 255f
+        val r = ((glowArgb ushr 16) and 0xFF).toInt()
+        val gr = ((glowArgb ushr 8) and 0xFF).toInt()
+        val b = (glowArgb and 0xFF).toInt()
+        val gainWide = (1.5f * strength * 256f).roundToInt().coerceAtLeast(0)
+        val gainTight = (2.2f * strength * 256f).roundToInt().coerceAtLeast(0)
+        val w = coverage.w
+        val h = coverage.h
+        // The tinted, gained colour of each layer depends only on its coverage byte: 256-entry tables.
+        val lutWide = IntArray(256) { c -> tintedGained(c, r, gr, b, gainWide) }
+        val lutTight = IntArray(256) { c -> tintedGained(c, r, gr, b, gainTight) }
         val (out, og) = newSprite(w, h)
-        og.drawImage(wide, 0, 0, w, h, null)
-        og.drawImage(tight, 0, 0, w, h, null)
         og.dispose()
+        val dp = pixels(out)
+        val wideA = coverage.wideA
+        val tightA = coverage.tightA
+        for (i in 0 until w * h) {
+            val aw = wideA[i].toInt() and 0xFF
+            val at = tightA[i].toInt() and 0xFF
+            if (at == 0) {
+                if (aw != 0) dp[i] = lutWide[aw]
+                continue
+            }
+            val t = lutTight[at]
+            val ta = t ushr 24
+            if (aw == 0 || ta == 255) {
+                dp[i] = t
+                continue
+            }
+            // tight SRC_OVER wide (premultiplied)
+            val wv = lutWide[aw]
+            val inv = 255 - ta
+            val oa = ta + div255((wv ushr 24) * inv)
+            val orr = ((t shr 16) and 0xFF) + div255(((wv shr 16) and 0xFF) * inv)
+            val ogg = ((t shr 8) and 0xFF) + div255(((wv shr 8) and 0xFF) * inv)
+            val obb = (t and 0xFF) + div255((wv and 0xFF) * inv)
+            dp[i] = (oa shl 24) or (orr shl 16) or (ogg shl 8) or obb
+        }
         return GlowSprite(out, w / 2, h / 2)
+    }
+
+    /** White coverage [c] tinted with (r, g, b) then gained like [OverlayFxPixels.gainPremultiplied]. */
+    private fun tintedGained(c: Int, r: Int, g: Int, b: Int, gain256: Int): Int {
+        if (c == 0) return 0
+        val a = min(255, (c * gain256) shr 8)
+        val cr = min(a, (div255(c * r) * gain256) shr 8)
+        val cg = min(a, (div255(c * g) * gain256) shr 8)
+        val cb = min(a, (div255(c * b) * gain256) shr 8)
+        return (a shl 24) or (cr shl 16) or (cg shl 8) or cb
+    }
+
+    /** Rounded v / 255 for v in 0..65025. */
+    @Suppress("NOTHING_TO_INLINE")
+    private inline fun div255(v: Int): Int {
+        val t = v + 128
+        return (t + (t shr 8)) shr 8
     }
 
     private fun copyOf(src: BufferedImage): BufferedImage {
@@ -222,10 +358,6 @@ object DesktopOverlayFx {
         g.drawImage(src, 0, 0, null)
         g.dispose()
         return dst
-    }
-
-    private fun gainImage(img: BufferedImage, gain: Float) {
-        OverlayFxPixels.gainPremultiplied(pixels(img), img.width * img.height, gain)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -253,7 +385,7 @@ object DesktopOverlayFx {
         } else style
 
         if (!anim.needsPixelFx) {
-            drawTextContent(g, colored, canvasW, alpha, anim.letterPopRatio)
+            drawTextContent(g, colored, canvasW, alpha, anim.letterPopRatio, cacheGlowTint = anim.hueShiftDeg == 0f)
             return
         }
 
@@ -269,7 +401,7 @@ object DesktopOverlayFx {
 
         val (sprite, sg) = newSprite(w, h)
         sg.translate(w / 2.0, h / 2.0)
-        drawTextContent(sg, colored, canvasW, 1f, anim.letterPopRatio)
+        drawTextContent(sg, colored, canvasW, 1f, anim.letterPopRatio, cacheGlowTint = anim.hueShiftDeg == 0f)
         sg.dispose()
 
         var working = sprite
@@ -295,9 +427,16 @@ object DesktopOverlayFx {
     }
 
     /** Plain text or the letter-by-letter pop, drawn directly into [g]. */
-    private fun drawTextContent(g: Graphics2D, style: TextStyleConfig, canvasW: Int, alpha: Float, letterPop: Float) {
+    private fun drawTextContent(
+        g: Graphics2D,
+        style: TextStyleConfig,
+        canvasW: Int,
+        alpha: Float,
+        letterPop: Float,
+        cacheGlowTint: Boolean = true
+    ) {
         if (letterPop >= 0.999f) {
-            DesktopFrameCompositor.drawStyledText(g, style, canvasW, alpha)
+            DesktopFrameCompositor.drawStyledText(g, style, canvasW, alpha, cacheGlowTint)
             return
         }
         if (letterPop <= 0.001f) return
@@ -337,7 +476,8 @@ object DesktopOverlayFx {
                             g,
                             letterStyle.copy(text = glyph),
                             canvasW,
-                            alpha * OverlayAnimFxMath.letterPopAlpha(p)
+                            alpha * OverlayAnimFxMath.letterPopAlpha(p),
+                            cacheGlowTint
                         )
                         g.transform = saved
                     }

@@ -482,6 +482,7 @@ class DesktopEditorController(
             aspectRatio = aspectRatio
         )
         _projectState.value = fresh
+        resetExportSession()
         _screenMode.value = DesktopScreenMode.EDITOR
         _activeTool.value = DesktopToolTab.MEDIA
         scope.launch(Dispatchers.IO) {
@@ -500,6 +501,7 @@ class DesktopEditorController(
                 updateUndoFlags()
                 resetPreviewZoom()
                 _projectState.value = loaded.copy(isPlaying = false)
+                resetExportSession()
                 val bin = loadOrBootstrapMediaBin(loaded)
                 _mediaBin.value = bin
                 _selectedMediaBinIds.value = emptySet()
@@ -607,6 +609,7 @@ class DesktopEditorController(
                     updateUndoFlags()
                     resetPreviewZoom()
                     _projectState.value = imported.copy(isPlaying = false)
+                    resetExportSession()
                     _mediaBin.value = loadOrBootstrapMediaBin(imported)
                     _selectedMediaBinIds.value = emptySet()
                     _screenMode.value = DesktopScreenMode.EDITOR
@@ -1183,6 +1186,7 @@ class DesktopEditorController(
                     ?: run { notifyUser("Não foi possível capturar o quadro."); return@launch }
                 val pngFile = File(DesktopPaths.freezeDir, "freeze_${System.currentTimeMillis()}.png")
                 DesktopMediaEngine.savePng(frame, pngFile)
+                var rifeDropped = false
                 commitMutation { cur ->
                     FreezeFrameHelper.insertOverlayTrackFreeze(
                         state = cur,
@@ -1191,9 +1195,13 @@ class DesktopEditorController(
                         playheadMs = t,
                         exactSourceMs = exactSrc,
                         freezeUriString = pngFile.absolutePath
-                    )
+                    ).also { next ->
+                        fun rifeOf(s: ProjectState) =
+                            s.overlayTracks.firstOrNull { it.id == track.id }?.items?.firstOrNull { it.id == item.id }?.rifeFrames
+                        rifeDropped = rifeOf(cur) != null && rifeOf(next) == null
+                    }
                 }
-                notifyUser("Quadro congelado inserido na camada!")
+                notifyUser("Quadro congelado inserido na camada!" + if (rifeDropped) ReversePlaybackMath.RIFE_DROPPED_NOTE else "")
                 return@launch
             }
 
@@ -1216,6 +1224,7 @@ class DesktopEditorController(
                 ?: run { notifyUser("Não foi possível capturar o quadro."); return@launch }
             val pngFile = File(DesktopPaths.freezeDir, "freeze_${System.currentTimeMillis()}.png")
             DesktopMediaEngine.savePng(frame, pngFile)
+            var rifeDropped = false
             commitMutation { cur ->
                 FreezeFrameHelper.insertMainTrackFreeze(
                     state = cur,
@@ -1224,9 +1233,12 @@ class DesktopEditorController(
                     exactSourceMs = exactSrc,
                     freezeUriString = pngFile.absolutePath,
                     freezeThumbPath = pngFile.absolutePath
-                )
+                ).also { next ->
+                    fun rifeOf(s: ProjectState) = s.mainClips.firstOrNull { it.id == clip.id }?.rifeFrames
+                    rifeDropped = rifeOf(cur) != null && rifeOf(next) == null
+                }
             }
-            notifyUser("Foto congelada (3s) inserida na trilha principal!")
+            notifyUser("Foto congelada (3s) inserida na trilha principal!" + if (rifeDropped) ReversePlaybackMath.RIFE_DROPPED_NOTE else "")
         }
     }
 
@@ -2776,6 +2788,17 @@ class DesktopEditorController(
         val variant = _speedUiState.value.selectedRifeVariant
         val outFps = if (isFpsBoostMode) _speedUiState.value.fpsBoostTargetFps else _speedUiState.value.targetFps
         val projSpd = _projectState.value.projectSpeed.baseSpeed
+        // A reversed clip's speed curve runs in playback order: generate with it mirrored into source order,
+        // so the interpolated frames land where the reversed clip actually plays slowly.
+        val reversed = _projectState.value.let { st ->
+            st.mainClips.firstOrNull { it.id == target.id }?.let { it.reversed && it.kind == MediaKind.VIDEO }
+                ?: st.overlayTracks.asSequence().flatMap { it.items.asSequence() }.firstOrNull { it.id == target.id }
+                    ?.let { it.reversed && it.type == OverlayType.VIDEO }
+                ?: false
+        }
+        val rifeSpeed = ReversePlaybackMath.rifeGenerationCurve(
+            target.speedAutomation, (target.trimEndMs - target.trimStartMs).coerceAtLeast(0L), reversed
+        )
         activeAiJob?.cancel()
         activeAiJob = scope.launch {
             _speedUiState.update { it.copy(isInterpolating = true, progress = 0.02f, stageText = "Iniciando ${variant.shortLabel}...", lastError = null) }
@@ -2792,14 +2815,14 @@ class DesktopEditorController(
                     fps = outFps,
                     isFpsBoostMode = isFpsBoostMode,
                     projectSpeedMultiplier = projSpd,
-                    baseSpeed = target.speedAutomation.baseSpeed,
-                    speedKeyframeTimesMs = target.speedAutomation.keyframes.map { it.sourceTimeMs },
-                    speedKeyframeValues = target.speedAutomation.keyframes.map { it.speed }
+                    baseSpeed = rifeSpeed.baseSpeed,
+                    speedKeyframeTimesMs = rifeSpeed.keyframes.map { it.sourceTimeMs },
+                    speedKeyframeValues = rifeSpeed.keyframes.map { it.speed }
                 )
             ) { p, stage -> _speedUiState.update { it.copy(progress = p, stageText = stage) } }
             res.fold(
                 onSuccess = { resp ->
-                    val data = DesktopAiWorkerClient.toRifeData(variant, resp)
+                    val data = DesktopAiWorkerClient.toRifeData(variant, resp).copy(mirroredForReverse = reversed)
                     mutateVisualTarget(true, { it.copy(rifeFrames = data) }, { it.copy(rifeFrames = data) })
                     _speedUiState.update { it.copy(isInterpolating = false, progress = 1f) }
                     notifyUser("RIFE pronto (${data.frameCount} quadros a ${data.outputFps}fps)!")
@@ -3076,24 +3099,18 @@ class DesktopEditorController(
 
     fun applySilenceJumpCuts() {
         val analysis = _smartCutState.value.lastSilenceResult ?: return
-        val clip = _projectState.value.mainClips.firstOrNull { it.id == analysis.targetId } ?: run {
-            notifyUser("O corte automático de silêncios aplica-se à trilha principal.")
-            return
+        // Shared helper: keeps the fade-in only on the first piece and the fade-out only on the last,
+        // puts reversed clips in playback order and slices speed/volume/stems/RIFE/relight/reframe.
+        when (val outcome = ClipSplitHelper.applyJumpCutKeepRanges(
+            _projectState.value, analysis.targetId, analysis.keepIntervals, removeSilences = true
+        )) {
+            is SplitOutcome.Success -> {
+                commitMutation { outcome.updatedState }
+                _smartCutState.update { it.copy(lastSilenceResult = null) }
+                notifyUser(outcome.message)
+            }
+            is SplitOutcome.Rejected -> notifyUser(outcome.message)
         }
-        val pieces = analysis.keepIntervals.mapNotNull { iv ->
-            val s = (clip.trimStartMs + iv.startMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
-            val e = (clip.trimStartMs + iv.endMs).coerceIn(s, clip.trimEndMs)
-            if (e - s >= 120L) clip.copy(id = UUID.randomUUID().toString(), trimStartMs = s, trimEndMs = e, rifeFrames = null) else null
-        }
-        if (pieces.isEmpty()) return
-        commitMutation { st ->
-            st.copy(
-                mainClips = st.mainClips.flatMap { if (it.id == clip.id) pieces else listOf(it) },
-                selection = SelectionTarget.MainClipTarget(pieces.first().id)
-            )
-        }
-        _smartCutState.update { it.copy(lastSilenceResult = null) }
-        notifyUser("Silêncios removidos! ${pieces.size} cortes dinâmicos criados.")
     }
 
     fun runBeatDetection() {
@@ -3298,12 +3315,30 @@ class DesktopEditorController(
     fun startExportDialog() {
         stopPlayback()
         val st = _projectState.value
-        if (st.mainClips.isEmpty()) {
-            notifyUser("Adicione pelo menos um vídeo ou foto antes de exportar.")
+        if (st.totalDurationMs() < ExportOptionsMath.MIN_RANGE_MS) {
+            notifyUser("Adicione um vídeo, foto, texto ou áudio antes de exportar.")
             return
         }
         if (_exportState.value.isExporting) return
-        _exportOptions.update { it.copy(isDialogOpen = true) }
+        // Audio-only projects (podcast, music) open straight on "Só o áudio" unless the user picked a format.
+        _exportOptions.update { ExportOptionsMath.prepareDialog(it, st) }
+    }
+
+    /**
+     * In/out marks and the range belong to one project: reset them when switching projects. An automatic
+     * format pick is redone for the next project; a format the user chose, and the GIF/audio quality
+     * choices, stay as session preferences.
+     */
+    private fun resetExportSession() {
+        _exportOptions.update {
+            it.copy(
+                markInMs = null,
+                markOutMs = null,
+                rangeMode = ExportRangeMode.FULL,
+                format = if (it.formatAutomatic) ExportFormat.MP4 else it.format,
+                isDialogOpen = false
+            )
+        }
     }
 
     fun closeExportOptions() {
@@ -3311,7 +3346,7 @@ class DesktopEditorController(
     }
 
     fun setExportFormat(format: ExportFormat) {
-        _exportOptions.update { it.copy(format = format) }
+        _exportOptions.update { it.copy(format = format, formatAutomatic = false) }
     }
 
     fun setAudioExportFormat(format: AudioExportFormat) {

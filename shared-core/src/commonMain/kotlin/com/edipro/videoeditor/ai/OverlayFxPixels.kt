@@ -159,6 +159,22 @@ object OverlayFxPixels {
         }
     }
 
+    /**
+     * The same luminance-preserving hue rotation as [hueRotateInPlace], as a 4x5 row-major colour
+     * matrix (the layout of android.graphics.ColorMatrix and Compose ColorMatrix), for GPU paths.
+     */
+    fun hueRotationColorMatrix(degrees: Float): FloatArray {
+        val rad = (degrees % 360f) * (PI.toFloat() / 180f)
+        val c = cos(rad)
+        val s = sin(rad)
+        return floatArrayOf(
+            0.213f + c * 0.787f - s * 0.213f, 0.715f - c * 0.715f - s * 0.715f, 0.072f - c * 0.072f + s * 0.928f, 0f, 0f,
+            0.213f - c * 0.213f + s * 0.143f, 0.715f + c * 0.285f + s * 0.140f, 0.072f - c * 0.072f - s * 0.283f, 0f, 0f,
+            0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0f, 0f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    }
+
     /** Luminance-preserving hue rotation (works on premultiplied or straight ARGB). */
     fun hueRotateInPlace(px: IntArray, count: Int, degrees: Float) {
         val deg = degrees % 360f

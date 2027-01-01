@@ -41,7 +41,12 @@ data class ExportOptionsUiState(
     val markInMs: Long? = null,
     val markOutMs: Long? = null,
     /** Format of the export currently running (or last finished), for the progress dialog texts. */
-    val runningFormat: ExportFormat = ExportFormat.MP4
+    val runningFormat: ExportFormat = ExportFormat.MP4,
+    /**
+     * True while [format] is the editor's automatic pick (MP4, or "Só o áudio" for an audio-only
+     * project) rather than a format the user chose. An explicit choice is never overridden.
+     */
+    val formatAutomatic: Boolean = true
 )
 
 data class GifExportPlan(
@@ -56,6 +61,18 @@ data class GifExportPlan(
 )
 
 object ExportOptionsMath {
+    /**
+     * Options to show when the export dialog opens for [state]: while the format is still automatic it
+     * follows the project (audio-only projects open on "Só o áudio", anything with video, photo or text
+     * on MP4); a format the user picked stays as it is.
+     */
+    fun prepareDialog(opts: ExportOptionsUiState, state: ProjectState): ExportOptionsUiState {
+        if (!opts.formatAutomatic) return opts.copy(isDialogOpen = true)
+        val hasVisual = state.mainClips.isNotEmpty() || state.overlayTracks.any { it.items.isNotEmpty() }
+        val auto = if (!hasVisual && state.audioClips.isNotEmpty()) ExportFormat.AUDIO else ExportFormat.MP4
+        return opts.copy(isDialogOpen = true, format = auto)
+    }
+
     /** Frame rates offered in the export dialog; 0 in [ProjectState.exportFps] means automatic. */
     val FPS_CHOICES: List<Int> = listOf(24, 25, 30, 50, 60)
     val GIF_WIDTH_CHOICES: List<Int> = listOf(320, 480, 720)

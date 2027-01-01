@@ -336,7 +336,14 @@ data class RifeInterpolationData(
     val outputFps: Int,
     val frameCount: Int,
     val outputDurationMs: Long,
-    val startFrameIndex: Int = 0
+    val startFrameIndex: Int = 0,
+    /**
+     * True when the frames were generated for a REVERSED clip, with its playback-order speed curve
+     * mirrored into source order. The frames still run forwards through the source, but their spacing
+     * puts the interpolated ones where the reversed clip plays slowly; the clip plays them backwards.
+     * See ReversePlaybackMath.rifeLookupMs.
+     */
+    val mirroredForReverse: Boolean = false
 ) {
     fun resolveFramePath(localOutputTimeMs: Long): String? {
         if (frameCount <= 0) return null

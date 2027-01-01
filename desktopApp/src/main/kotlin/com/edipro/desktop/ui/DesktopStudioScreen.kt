@@ -270,7 +270,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                     value = renameText,
                     onValueChange = { renameText = it },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().studioTextInput()
                 )
             },
             confirmButton = {

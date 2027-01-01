@@ -518,6 +518,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _projectState.value = loaded.copy(isPlaying = false, activeTool = ActiveToolTab.NONE)
             playbackController.syncState(_projectState.value, forceSeek = true)
             _isInEditor.value = true
+            if (com.edipro.videoeditor.model.ReversedClipGuard.usesDesktopOnlyClipFunctions(loaded)) {
+                showToast("Este projeto usa Reverso ou Fade de clipe do EdiPRO Desktop: no celular eles ainda não aparecem na prévia nem na exportação, mas ficam salvos no projeto.")
+            }
         }
     }
 
@@ -929,6 +932,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val current = _projectState.value
         when (val outcome = com.edipro.videoeditor.model.ClipSplitHelper.splitAtPlayhead(current)) {
             is com.edipro.videoeditor.model.SplitOutcome.Success -> {
+                if (com.edipro.videoeditor.model.ReversedClipGuard.editTouchesReversedClip(current, outcome.updatedState)) {
+                    showToast(com.edipro.videoeditor.model.ReversedClipGuard.UNSUPPORTED_EDIT_MESSAGE)
+                    return
+                }
                 commitMutation { outcome.updatedState }
                 playbackController.syncState(_projectState.value, forceSeek = true)
                 showToast(outcome.message)
@@ -1181,6 +1188,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             showToast("Pare a agulha sobre um vídeo (faixa principal ou camada) para congelar.")
             return
         }
+        // Android still plays reversed clips forwards, so a freeze here would land on the wrong frame.
+        if (mainTarget?.reversed == true || (mainTarget == null && finalOverlay?.second?.reversed == true)) {
+            showToast(com.edipro.videoeditor.model.ReversedClipGuard.UNSUPPORTED_EDIT_MESSAGE)
+            return
+        }
 
         viewModelScope.launch {
             if (mainTarget != null) {
@@ -1197,7 +1209,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val exactSourceMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
 
-                val rifePath = mainTarget.rifeFrames?.resolveFramePath(localOutMs)
+                val rifePath = mainTarget.rifeFrames?.let {
+                    it.resolveFramePath(
+                        com.edipro.videoeditor.model.ReversePlaybackMath.rifeLookupMs(state, it, mainTarget.speedAutomation, mainTarget.rawTrimDurationMs, clipStart, localOutMs, false)
+                    )
+                }
                 val freezeFile = if (!rifePath.isNullOrBlank() && File(rifePath).exists()) {
                     MediaMetadataHelper.copyFrameToFreezeStorage(appContext, rifePath)
                 } else {
@@ -1214,6 +1230,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val freezeUriStr = Uri.fromFile(freezeFile).toString()
+                var rifeDropped = false
                 commitMutation { s ->
                     com.edipro.videoeditor.data.FreezeFrameHelper.insertMainTrackFreeze(
                         state = s,
@@ -1222,9 +1239,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         exactSourceMs = exactSourceMs,
                         freezeUriString = freezeUriStr,
                         freezeThumbPath = freezeFile.absolutePath
-                    )
+                    ).also { next ->
+                        rifeDropped = s.mainClips.firstOrNull { it.id == mainTarget.id }?.rifeFrames != null &&
+                            next.mainClips.firstOrNull { it.id == mainTarget.id }?.rifeFrames == null
+                    }
                 }
-                showToast("Quadro congelado adicionado na faixa principal!")
+                showToast("Quadro congelado adicionado na faixa principal!" + if (rifeDropped) com.edipro.videoeditor.model.ReversePlaybackMath.RIFE_DROPPED_NOTE else "")
             } else if (finalOverlay != null) {
                 val (track, item) = finalOverlay
                 val effDur = state.effectiveDurationMs(item)
@@ -1239,7 +1259,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val exactSourceMs = (safeMin + srcOffsetMs).coerceIn(safeMin, safeMax)
 
-                val rifePath = item.rifeFrames?.resolveFramePath(localOutMs)
+                val rifePath = item.rifeFrames?.let {
+                    it.resolveFramePath(
+                        com.edipro.videoeditor.model.ReversePlaybackMath.rifeLookupMs(state, it, item.speedAutomation, item.rawTrimDurationMs, item.startMs, localOutMs, false)
+                    )
+                }
                 val freezeFile = if (!rifePath.isNullOrBlank() && File(rifePath).exists()) {
                     MediaMetadataHelper.copyFrameToFreezeStorage(appContext, rifePath)
                 } else {
@@ -1256,6 +1280,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val freezeUriStr = Uri.fromFile(freezeFile).toString()
+                var rifeDropped = false
                 commitMutation { s ->
                     com.edipro.videoeditor.data.FreezeFrameHelper.insertOverlayTrackFreeze(
                         state = s,
@@ -1264,9 +1289,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         playheadMs = playhead,
                         exactSourceMs = exactSourceMs,
                         freezeUriString = freezeUriStr
-                    )
+                    ).also { next ->
+                        fun rifeOf(st: com.edipro.videoeditor.model.ProjectState) =
+                            st.overlayTracks.firstOrNull { it.id == track.id }?.items?.firstOrNull { it.id == item.id }?.rifeFrames
+                        rifeDropped = rifeOf(s) != null && rifeOf(next) == null
+                    }
                 }
-                showToast("Quadro congelado adicionado em ${track.name}!")
+                showToast("Quadro congelado adicionado em ${track.name}!" + if (rifeDropped) com.edipro.videoeditor.model.ReversePlaybackMath.RIFE_DROPPED_NOTE else "")
             }
         }
     }
@@ -3164,7 +3193,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 voiceEffectAudioPath = clip.voiceEffectAudioPath,
                 stems = clip.stems,
                 cutout = transparentCutout,
-                relight = clip.relight
+                relight = clip.relight,
+                reversed = clip.reversed,
+                audioFadeInMs = clip.audioFadeInMs,
+                audioFadeOutMs = clip.audioFadeOutMs,
+                videoFadeInMs = clip.videoFadeInMs,
+                videoFadeOutMs = clip.videoFadeOutMs
             )
             val updatedTracks = tracks.map { t ->
                 if (t.id == targetTrack.id) t.copy(items = t.items + overlayItem) else t
@@ -4602,9 +4636,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 )
             ) {
                 is com.edipro.videoeditor.model.SplitOutcome.Success -> {
-                    toastMsg = outcome.message
-                    succeeded = true
-                    outcome.updatedState
+                    if (com.edipro.videoeditor.model.ReversedClipGuard.editTouchesReversedClip(state, outcome.updatedState)) {
+                        toastMsg = com.edipro.videoeditor.model.ReversedClipGuard.UNSUPPORTED_EDIT_MESSAGE
+                        state
+                    } else {
+                        toastMsg = outcome.message
+                        succeeded = true
+                        outcome.updatedState
+                    }
                 }
                 is com.edipro.videoeditor.model.SplitOutcome.Rejected -> {
                     toastMsg = outcome.message
@@ -4717,10 +4756,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pausePlayback()
         var msg: String? = null
         commitMutation(recordUndo = true) { state ->
-            when (val outcome = com.edipro.videoeditor.model.ClipSplitHelper.splitMainTrackAtTimelinePoints(state, beats)) {
+            // Android still plays reversed clips forwards: leave beats that fall on them uncut.
+            val reversedRanges = state.mainClips
+                .filter { it.reversed && it.kind == MediaKind.VIDEO }
+                .map { c ->
+                    val start = state.mainClipStartMs(c.id)
+                    start..(start + state.effectiveDurationMs(c, start))
+                }
+            val usableBeats = beats.filter { b -> reversedRanges.none { b in it } }
+            if (usableBeats.isEmpty()) {
+                msg = com.edipro.videoeditor.model.ReversedClipGuard.UNSUPPORTED_EDIT_MESSAGE
+                return@commitMutation state
+            }
+            when (val outcome = com.edipro.videoeditor.model.ClipSplitHelper.splitMainTrackAtTimelinePoints(state, usableBeats)) {
                 is com.edipro.videoeditor.model.SplitOutcome.Success -> {
-                    msg = outcome.message
-                    outcome.updatedState
+                    if (com.edipro.videoeditor.model.ReversedClipGuard.editTouchesReversedClip(state, outcome.updatedState)) {
+                        msg = com.edipro.videoeditor.model.ReversedClipGuard.UNSUPPORTED_EDIT_MESSAGE
+                        state
+                    } else {
+                        msg = if (usableBeats.size < beats.size) {
+                            outcome.message + " Clipes em Reverso ficaram sem cortes."
+                        } else outcome.message
+                        outcome.updatedState
+                    }
                 }
                 is com.edipro.videoeditor.model.SplitOutcome.Rejected -> {
                     msg = outcome.message

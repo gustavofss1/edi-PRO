@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -239,12 +240,55 @@ private fun ExportSummaryRow(engine: DesktopVideoExportEngine, state: ProjectSta
 
 /** In/out marks and the "save frame" camera, shown at the right end of the preview transport bar. */
 @Composable
-fun ExportTransportExtras(controller: DesktopEditorController) {
+fun ExportTransportExtras(controller: DesktopEditorController, compact: Boolean = false) {
     val opts by controller.exportOptions.collectAsState()
+    val hasMarks = opts.markInMs != null || opts.markOutMs != null
+    if (compact) {
+        var menuOpen by remember { mutableStateOf(false) }
+        Box {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (hasMarks) ZorinColors.Signal.copy(alpha = 0.16f) else androidx.compose.ui.graphics.Color.Transparent)
+                    .clickable { menuOpen = true },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.MoreVert,
+                    "Entrada, saída e salvar quadro",
+                    tint = if (hasMarks) ZorinColors.Signal else ZorinColors.TextSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text(if (opts.markInMs != null) "Remarcar entrada (I)" else "Marcar entrada (I)", fontSize = 12.sp) },
+                    onClick = { menuOpen = false; controller.markExportIn() }
+                )
+                DropdownMenuItem(
+                    text = { Text(if (opts.markOutMs != null) "Remarcar saída (O)" else "Marcar saída (O)", fontSize = 12.sp) },
+                    onClick = { menuOpen = false; controller.markExportOut() }
+                )
+                if (hasMarks) {
+                    DropdownMenuItem(
+                        text = { Text("Limpar entrada e saída", fontSize = 12.sp) },
+                        onClick = { menuOpen = false; controller.clearExportMarks() }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("Salvar quadro (PNG)", fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.PhotoCamera, null, modifier = Modifier.size(16.dp)) },
+                    onClick = { menuOpen = false; controller.saveCurrentFrameAsPng() }
+                )
+            }
+        }
+        return
+    }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         MarkPill("Entrada", opts.markInMs != null) { controller.markExportIn() }
         MarkPill("Saída", opts.markOutMs != null) { controller.markExportOut() }
-        if (opts.markInMs != null || opts.markOutMs != null) {
+        if (hasMarks) {
             Box(
                 modifier = Modifier
                     .size(26.dp)

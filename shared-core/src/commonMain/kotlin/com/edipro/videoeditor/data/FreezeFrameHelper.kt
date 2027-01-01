@@ -60,30 +60,38 @@ object FreezeFrameHelper {
             val secondSourceDur = rawDur - progressSplit
             val trims = ReversePlaybackMath.splitTrims(safeStart, safeEnd, progressSplit, rev)
             val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
+            val firstSpeed = clip.speedAutomation.sliceForSourceRange(0L, firstSourceDur)
+            val secondSpeed = clip.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur)
             val firstPart = clip.copy(
                 trimStartMs = trims.firstTrimStartMs,
                 trimEndMs = trims.firstTrimEndMs,
-                speedAutomation = clip.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
+                speedAutomation = firstSpeed,
                 volumeAutomation = clip.volumeAutomation.sliceForClip(0L, localOutOffset),
                 stems = clip.stems?.sliceForClip(0L, localOutOffset),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(
-                    ReversePlaybackMath.outputSliceStartMs(0L, localOutOffset, effDur, rev), localOutOffset
-                ),
+                rifeFrames = ReversePlaybackMath.slicedRifeFrames(clip.rifeFrames, clip.speedAutomation, rev, 0L, localOutOffset, effDur),
                 relight = clip.relight?.sliceForClip(0L, localOutOffset),
-                reframe = clip.reframe?.sliceForClip(0L, localOutOffset)
+                reframe = if (rev) {
+                    clip.reframe?.rekeyForSourcePart(
+                        clip.speedAutomation, rawDur, firstSpeed,
+                        trims.firstTrimStartMs - safeStart, trims.firstTrimEndMs - safeStart, state.projectSpeed.baseSpeed
+                    )
+                } else clip.reframe?.sliceForClip(0L, localOutOffset)
             ).withFadesForFirstPart(localOutOffset)
             val secondPart = clip.copy(
                 id = newEdiId(),
                 trimStartMs = trims.secondTrimStartMs,
                 trimEndMs = trims.secondTrimEndMs,
-                speedAutomation = clip.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
+                speedAutomation = secondSpeed,
                 volumeAutomation = clip.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                 stems = clip.stems?.sliceForClip(localOutOffset, secondDuration),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(
-                    ReversePlaybackMath.outputSliceStartMs(localOutOffset, secondDuration, effDur, rev), secondDuration
-                ),
+                rifeFrames = ReversePlaybackMath.slicedRifeFrames(clip.rifeFrames, clip.speedAutomation, rev, localOutOffset, secondDuration, effDur),
                 relight = clip.relight?.sliceForClip(localOutOffset, secondDuration),
-                reframe = clip.reframe?.sliceForClip(localOutOffset, secondDuration)
+                reframe = if (rev) {
+                    clip.reframe?.rekeyForSourcePart(
+                        clip.speedAutomation, rawDur, secondSpeed,
+                        trims.secondTrimStartMs - safeStart, trims.secondTrimEndMs - safeStart, state.projectSpeed.baseSpeed
+                    )
+                } else clip.reframe?.sliceForClip(localOutOffset, secondDuration)
             ).withFadesForLastPart(secondDuration)
             mutable[idx] = firstPart
             mutable.add(idx + 1, freezeClip)
@@ -163,9 +171,7 @@ object FreezeFrameHelper {
                         speedAutomation = item.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(0L, localOutOffset),
                         stems = item.stems?.sliceForClip(0L, localOutOffset),
-                        rifeFrames = item.rifeFrames?.sliceForOutputRange(
-                            ReversePlaybackMath.outputSliceStartMs(0L, localOutOffset, effDur, rev), localOutOffset
-                        ),
+                        rifeFrames = ReversePlaybackMath.slicedRifeFrames(item.rifeFrames, item.speedAutomation, rev, 0L, localOutOffset, effDur),
                         relight = item.relight?.sliceForClip(0L, localOutOffset)
                     ).withFadesForFirstPart(localOutOffset)
                     val secondPart = item.copy(
@@ -176,9 +182,7 @@ object FreezeFrameHelper {
                         speedAutomation = item.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                         stems = item.stems?.sliceForClip(localOutOffset, secondDuration),
-                        rifeFrames = item.rifeFrames?.sliceForOutputRange(
-                            ReversePlaybackMath.outputSliceStartMs(localOutOffset, secondDuration, effDur, rev), secondDuration
-                        ),
+                        rifeFrames = ReversePlaybackMath.slicedRifeFrames(item.rifeFrames, item.speedAutomation, rev, localOutOffset, secondDuration, effDur),
                         relight = item.relight?.sliceForClip(localOutOffset, secondDuration)
                     ).withFadesForLastPart(secondDuration)
                     items[idx] = firstPart

@@ -17,6 +17,7 @@ import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.DesktopScreenMode
 import com.edipro.desktop.ui.DesktopProjectsHomeScreen
 import com.edipro.desktop.ui.DesktopStudioScreen
+import com.edipro.desktop.ui.DesktopTextInputFocus
 import com.edipro.desktop.ui.ZorinStudioTheme
 import java.awt.datatransfer.DataFlavor
 import java.awt.dnd.DnDConstants
@@ -82,6 +83,9 @@ fun main(args: Array<String>) {
             state = windowState,
             onKeyEvent = { event ->
                 if (screenMode != DesktopScreenMode.EDITOR || event.type != KeyEventType.KeyDown) {
+                    false
+                } else if (DesktopTextInputFocus.isTextInputFocused && !event.isCtrlPressed && !event.isAltPressed) {
+                    // Typing in a text field: letters, Espaço, Delete and arrows belong to the field.
                     false
                 } else {
                     when {

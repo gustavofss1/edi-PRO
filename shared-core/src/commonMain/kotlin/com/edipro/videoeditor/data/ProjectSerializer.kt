@@ -33,6 +33,13 @@ import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayLoopAnimType
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ParticleAnchor
+import com.edipro.videoeditor.model.ParticleEmitterConfig
+import com.edipro.videoeditor.model.ParticleLightConfig
+import com.edipro.videoeditor.model.ParticleTrackData
+import com.edipro.videoeditor.model.ParticleTrackMode
+import com.edipro.videoeditor.model.ParticleTrackPoint
+import com.edipro.videoeditor.model.ParticleType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.ReframeFramingMode
 import com.edipro.videoeditor.model.ReframeKeyframe
@@ -82,6 +89,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlin.math.roundToLong
 
 /**
  * Pure Kotlin Multiplatform (`commonMain`) JSON serializer/deserializer for full [ProjectState] snapshots.
@@ -90,6 +98,10 @@ import kotlinx.serialization.json.put
 object ProjectSerializer {
 
     private val prettyJson = Json { prettyPrint = true }
+
+    /** A track is at most a few hours of samples; anything bigger is a corrupt file. */
+    private const val MAX_PARTICLE_TRACK_POINTS = 500_000
+    private const val MAX_PARTICLE_TIME_OFFSET_MS = 86_400_000L
 
     fun toJsonString(state: ProjectState): String {
         val root = buildJsonObject {
@@ -757,6 +769,7 @@ object ProjectSerializer {
         if (item.chromaKey.isActive()) put("chromaKey", encodeChromaKey(item.chromaKey))
         if (item.transform.isActive()) put("transform", encodeTransform(item.transform))
         if (item.colorManagement != ColorManagementConfig.DEFAULT) put("colorManagement", encodeColorManagement(item.colorManagement))
+        item.particles?.let { put("particles", encodeParticles(it)) }
     }
 
     private fun decodeOverlayItem(obj: JsonObject): OverlayItem {
@@ -819,8 +832,167 @@ object ProjectSerializer {
             blendMode = enumOrDefault(obj.str("blendMode"), BlendModeType.NORMAL),
             chromaKey = obj.obj("chromaKey")?.let(::decodeChromaKey) ?: ChromaKeyConfig(),
             transform = decodedTransform,
-            colorManagement = obj.obj("colorManagement")?.let(::decodeColorManagement) ?: ColorManagementConfig()
+            colorManagement = obj.obj("colorManagement")?.let(::decodeColorManagement) ?: ColorManagementConfig(),
+            particles = obj.obj("particles")?.let(::decodeParticles)
+                ?: if (type == OverlayType.PARTICLES) ParticleEmitterConfig() else null
         )
+    }
+
+    private fun encodeParticles(p: ParticleEmitterConfig): JsonObject = buildJsonObject {
+        put("type", p.type.name)
+        put("seed", p.seed)
+        put("colorArgb", p.colorArgb)
+        put("secondaryColorArgb", p.secondaryColorArgb)
+        put("amount", finiteOr(p.amount, 1f).toDouble())
+        put("size", finiteOr(p.size, 1f).toDouble())
+        put("speed", finiteOr(p.speed, 1f).toDouble())
+        put("directionDeg", finiteOr(p.directionDeg, p.type.defaultDirectionDeg).toDouble())
+        put("spreadDeg", finiteOr(p.spreadDeg, p.type.defaultSpreadDeg).toDouble())
+        put("gravity", finiteOr(p.gravity, 1f).toDouble())
+        put("turbulence", finiteOr(p.turbulence, 1f).toDouble())
+        put("lifetime", finiteOr(p.lifetime, 1f).toDouble())
+        put("emitterRadius", finiteOr(p.emitterRadius, p.type.defaultEmitterRadius).toDouble())
+        put("intensity", finiteOr(p.intensity, 1f).toDouble())
+        if (p.timeOffsetMs != 0L) put("timeOffsetMs", p.timeOffsetMs)
+        put("prewarm", p.prewarm)
+        put("light", buildJsonObject {
+            put("enabled", p.light.enabled)
+            put("intensity", finiteOr(p.light.intensity, 1.2f).toDouble())
+            put("radius", finiteOr(p.light.radius, 0.6f).toDouble())
+            p.light.colorArgb?.let { put("colorArgb", it) }
+            put("flicker", finiteOr(p.light.flicker, 1f).toDouble())
+        })
+        p.tracking?.let { put("tracking", encodeParticleTracking(it)) }
+    }
+
+    /**
+     * Tracking samples are stored as parallel arrays ("t", "x", "y", "s", optional "a"/"c") instead of one
+     * object per sample: a hand tracked for a minute at 30 fps is ~1800 samples, so this keeps projects small.
+     */
+    private fun encodeParticleTracking(t: ParticleTrackData): JsonObject = buildJsonObject {
+        put("targetClipId", t.targetClipId)
+        if (t.targetIsOverlay) put("targetIsOverlay", true)
+        t.targetUri?.let { put("targetUri", it) }
+        if (t.frameWidth > 0) put("frameWidth", t.frameWidth)
+        if (t.frameHeight > 0) put("frameHeight", t.frameHeight)
+        put("mode", t.mode.name)
+        put("anchor", t.anchor.name)
+        put("referenceSize", roundTo(finiteOr(t.referenceSize, 0.1f), 1e5))
+        put("followScale", t.followScale)
+        put("followRotation", t.followRotation)
+        put("enabled", t.enabled)
+        val pts = t.points
+        put("t", buildJsonArray { pts.forEach { add(JsonPrimitive(it.sourceTimeMs)) } })
+        put("x", buildJsonArray { pts.forEach { add(JsonPrimitive(roundTo(finiteOr(it.x, 0.5f), 1e5))) } })
+        put("y", buildJsonArray { pts.forEach { add(JsonPrimitive(roundTo(finiteOr(it.y, 0.5f), 1e5))) } })
+        put("s", buildJsonArray { pts.forEach { add(JsonPrimitive(roundTo(finiteOr(it.size, 0.1f), 1e5))) } })
+        if (pts.any { it.angleDeg != 0f }) {
+            put("a", buildJsonArray { pts.forEach { add(JsonPrimitive(roundTo(finiteOr(it.angleDeg, 0f), 1e2))) } })
+        }
+        if (pts.any { it.confidence != 1f }) {
+            put("c", buildJsonArray { pts.forEach { add(JsonPrimitive(roundTo(finiteOr(it.confidence, 1f), 1e3))) } })
+        }
+    }
+
+    private fun decodeParticles(obj: JsonObject): ParticleEmitterConfig {
+        val type = enumOrDefault(obj.str("type"), ParticleType.ENERGY)
+        val defaults = ParticleEmitterConfig(type = type)
+        val lightObj = obj.obj("light")
+        val light = if (lightObj == null) {
+            defaults.light
+        } else {
+            ParticleLightConfig(
+                enabled = lightObj.bool("enabled", defaults.light.enabled),
+                intensity = lightObj.finiteFloat("intensity", defaults.light.intensity),
+                radius = lightObj.finiteFloat("radius", defaults.light.radius),
+                colorArgb = (lightObj["colorArgb"] as? JsonPrimitive)?.longOrNull,
+                flicker = lightObj.finiteFloat("flicker", defaults.light.flicker)
+            )
+        }
+        return ParticleEmitterConfig(
+            type = type,
+            seed = obj.int("seed", 1),
+            colorArgb = obj.long("colorArgb", type.defaultColorArgb),
+            secondaryColorArgb = obj.long("secondaryColorArgb", type.defaultSecondaryArgb),
+            amount = obj.finiteFloat("amount", 1f),
+            size = obj.finiteFloat("size", 1f),
+            speed = obj.finiteFloat("speed", 1f),
+            directionDeg = wrapDegrees(obj.finiteFloat("directionDeg", type.defaultDirectionDeg)),
+            spreadDeg = obj.finiteFloat("spreadDeg", type.defaultSpreadDeg),
+            gravity = obj.finiteFloat("gravity", 1f),
+            turbulence = obj.finiteFloat("turbulence", 1f),
+            lifetime = obj.finiteFloat("lifetime", 1f),
+            emitterRadius = obj.finiteFloat("emitterRadius", type.defaultEmitterRadius),
+            intensity = obj.finiteFloat("intensity", 1f),
+            timeOffsetMs = obj.long("timeOffsetMs", 0L).coerceIn(-MAX_PARTICLE_TIME_OFFSET_MS, MAX_PARTICLE_TIME_OFFSET_MS),
+            prewarm = obj.bool("prewarm", true),
+            light = light,
+            tracking = obj.obj("tracking")?.let(::decodeParticleTracking)
+        ).sanitized()
+    }
+
+    private fun decodeParticleTracking(obj: JsonObject): ParticleTrackData? {
+        val clipId = obj.str("targetClipId")
+        val uri = obj.strOrNull("targetUri")
+        if (clipId.isBlank() && uri == null) return null
+        val ts = obj.arr("t") ?: JsonArray(emptyList())
+        val xs = obj.arr("x")
+        val ys = obj.arr("y")
+        val ss = obj.arr("s")
+        val angles = obj.arr("a")
+        val confs = obj.arr("c")
+        val n = minOf(ts.size, xs?.size ?: 0, ys?.size ?: 0, MAX_PARTICLE_TRACK_POINTS)
+        val points = ArrayList<ParticleTrackPoint>(n)
+        for (i in 0 until n) {
+            val time = (ts[i] as? JsonPrimitive)?.longOrNull ?: continue
+            val x = xs?.finiteAt(i) ?: continue
+            val y = ys?.finiteAt(i) ?: continue
+            points.add(
+                ParticleTrackPoint(
+                    sourceTimeMs = time.coerceAtLeast(0L),
+                    x = x.coerceIn(-0.5f, 1.5f),
+                    y = y.coerceIn(-0.5f, 1.5f),
+                    size = (ss?.finiteAt(i) ?: 0.1f).coerceIn(1e-4f, 4f),
+                    angleDeg = wrapDegrees(angles?.finiteAt(i) ?: 0f),
+                    confidence = (confs?.finiteAt(i) ?: 1f).coerceIn(0f, 1f)
+                )
+            )
+        }
+        return ParticleTrackData(
+            targetClipId = clipId,
+            targetIsOverlay = obj.bool("targetIsOverlay", false),
+            targetUri = uri,
+            frameWidth = obj.int("frameWidth", 0).coerceIn(0, 65_536),
+            frameHeight = obj.int("frameHeight", 0).coerceIn(0, 65_536),
+            mode = enumOrDefault(obj.str("mode"), ParticleTrackMode.OBJECT),
+            anchor = enumOrDefault(obj.str("anchor"), ParticleAnchor.POINT),
+            referenceSize = obj.finiteFloat("referenceSize", 0.1f).coerceIn(1e-4f, 4f),
+            points = points.sortedBy { it.sourceTimeMs },
+            followScale = obj.bool("followScale", true),
+            followRotation = obj.bool("followRotation", false),
+            enabled = obj.bool("enabled", true)
+        )
+    }
+
+    private fun finiteOr(v: Float, fallback: Float): Float = if (v.isFinite()) v else fallback
+
+    private fun roundTo(v: Float, scale: Double): Double = (v.toDouble() * scale).roundToLong() / scale
+
+    private fun wrapDegrees(deg: Float): Float {
+        var d = deg % 360f
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        return d
+    }
+
+    private fun JsonObject.finiteFloat(key: String, default: Float): Float {
+        val v = (this[key] as? JsonPrimitive)?.doubleOrNull ?: return default
+        return if (v.isFinite()) v.toFloat() else default
+    }
+
+    private fun JsonArray.finiteAt(i: Int): Float? {
+        val v = (getOrNull(i) as? JsonPrimitive)?.doubleOrNull ?: return null
+        return if (v.isFinite()) v.toFloat() else null
     }
 
     private fun encodeColorManagement(cm: ColorManagementConfig): JsonObject = buildJsonObject {

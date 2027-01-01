@@ -1240,6 +1240,8 @@ class DesktopVideoExportEngine {
                         targetG.drawImage(working, -dw / 2, -dh / 2, dw, dh, null)
                         targetG.composite = oldComp
                     }
+                    // Particle emitters are not drawn through the transformed-content path.
+                    OverlayType.PARTICLES -> Unit
                 }
             } finally {
                 targetG.transform = savedTx

@@ -1031,6 +1031,7 @@ private fun LayerTrackRow(
                 OverlayType.TEXT -> Triple(Color(0xFF311F4A), EdiColors.AccentPurple, Icons.Default.Title)
                 OverlayType.IMAGE -> Triple(Color(0xFF19324A), EdiColors.AccentBlue, Icons.Default.Image)
                 OverlayType.VIDEO -> Triple(Color(0xFF1A2D4D), EdiColors.AccentCyan, Icons.Default.Videocam)
+                OverlayType.PARTICLES -> Triple(Color(0xFF3A2410), EdiColors.AccentAmber, Icons.Default.AutoAwesome)
             }
 
             Box(

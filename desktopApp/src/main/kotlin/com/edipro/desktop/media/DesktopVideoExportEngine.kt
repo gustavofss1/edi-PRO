@@ -4,6 +4,7 @@ import com.edipro.desktop.fonts.DesktopFontCatalog
 import com.edipro.videoeditor.ai.AutoReframeMath
 import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.VisualFxProcessor
+import com.edipro.videoeditor.model.ClipPlacement
 import com.edipro.videoeditor.model.ColorManagementConfig
 import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.CanvasBackgroundConfig
@@ -632,7 +633,37 @@ object DesktopFrameCompositor {
     }
 }
 
+/**
+ * One layer as the most recent preview render placed it on the canvas. The UI uses it to turn a click into a
+ * source point (pick to track), to draw emitter handles and tracked paths, and to place the Luz 3D bulbs.
+ *
+ * @property layerId [com.edipro.videoeditor.model.MainClip.id] or [com.edipro.videoeditor.model.OverlayItem.id].
+ * @property sourceW raw decoded (auto-rotated) frame width of that layer.
+ * @property sourceH raw decoded (auto-rotated) frame height of that layer.
+ * @property placement the exact forward/inverse mapping used for this frame.
+ */
+data class RenderedLayerPlacement(
+    val layerId: String,
+    val isOverlay: Boolean,
+    val uri: String?,
+    val sourceW: Int,
+    val sourceH: Int,
+    val placement: ClipPlacement
+)
+
 class DesktopVideoExportEngine {
+
+    @Volatile
+    private var lastPreviewPlacements: List<RenderedLayerPlacement> = emptyList()
+
+    @Volatile
+    private var lastPreviewCanvasSize: Pair<Int, Int> = 0 to 0
+
+    /** Placements of the layers drawn by the most recent [renderPreviewFrame] (an immutable snapshot, thread-safe). */
+    fun lastRenderedPlacements(): List<RenderedLayerPlacement> = lastPreviewPlacements
+
+    /** Canvas size (px) of the most recent [renderPreviewFrame]; (0, 0) before the first render. */
+    fun lastRenderedCanvasSize(): Pair<Int, Int> = lastPreviewCanvasSize
 
     suspend fun exportProjectToMp4(
         state: ProjectState,
@@ -797,6 +828,7 @@ class DesktopVideoExportEngine {
         val safeW = (w and 1.inv()).coerceAtLeast(64)
         val safeH = (h and 1.inv()).coerceAtLeast(64)
         val canvas = BufferedImage(safeW, safeH, BufferedImage.TYPE_INT_ARGB)
+        lastPreviewCanvasSize = safeW to safeH
         renderCompositeFrame(
             canvas = canvas,
             state = state,

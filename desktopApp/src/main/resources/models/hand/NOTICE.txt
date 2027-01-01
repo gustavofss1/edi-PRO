@@ -1,0 +1,19 @@
+Modelos de detecção de mãos usados pelo rastreamento de partículas ("Travar na mão").
+
+palm_detection_full.onnx e hand_landmark_full.onnx são conversões para ONNX dos modelos
+"palm_detection_full.tflite" e "hand_landmark_full.tflite" do MediaPipe Hand Landmarker
+(https://github.com/google-ai-edge/mediapipe), Copyright The MediaPipe Authors, distribuídos
+sob a Apache License 2.0 (texto completo em LICENSE-MediaPipe.txt).
+
+Origem: https://storage.googleapis.com/mediapipe-assets/palm_detection_full.tflite
+        https://storage.googleapis.com/mediapipe-assets/hand_landmark_full.tflite
+(idênticos aos modelos dentro de hand_landmarker.task). Alteração: apenas conversão de formato
+(TFLite -> ONNX, pesos float16 preservados) com tools/mediapipe/tflite_to_onnx.py; a saída foi
+comparada com o TFLite original (diferença máxima < 0,001).
+
+Contrato dos modelos:
+- palm_detection_full.onnx: entrada "input_1" [1,192,192,3] NHWC RGB 0..1 (letterbox);
+  saídas "Identity" [1,2016,18] (caixas + 7 pontos, em pixels 192) e "Identity_1" [1,2016,1] (logits).
+- hand_landmark_full.onnx: entrada [1,224,224,3] NHWC RGB 0..1 (recorte rotacionado da mão);
+  saídas "Identity" [1,63] (21 pontos x,y,z em pixels 224), "Identity_1" presença (0..1),
+  "Identity_2" mão direita/esquerda (0..1), "Identity_3" pontos 3D em metros.

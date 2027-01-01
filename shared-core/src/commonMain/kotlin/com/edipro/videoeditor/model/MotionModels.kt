@@ -1,6 +1,8 @@
 package com.edipro.videoeditor.model
 
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -72,7 +74,14 @@ enum class OverlayInOutAnimType(
     SLIDE_DOWN("Deslizar ↓"),
     SPIN("Girar"),
     ELASTIC("Elástico"),
-    TYPEWRITER("Máq. Escrever", textOnly = true)
+    TYPEWRITER("Máq. Escrever", textOnly = true),
+    BLUR("Desfoque"),
+    WIPE_REVEAL("Revelar →"),
+    DROP_BOUNCE("Cair & Quicar"),
+    FLIP_3D("Virar 3D"),
+    STRETCH("Esticar"),
+    RISE_FADE("Subir Suave"),
+    LETTER_POP("Letra a Letra", textOnly = true)
 }
 
 enum class OverlayLoopAnimType(val label: String) {
@@ -82,7 +91,13 @@ enum class OverlayLoopAnimType(val label: String) {
     SWING("Balançar"),
     SHAKE("Tremor"),
     SPIN_LOOP("Giro Contínuo"),
-    BLINK("Piscar")
+    BLINK("Piscar"),
+    HEARTBEAT("Batimento"),
+    WIGGLE("Sacudir"),
+    BREATHE("Respirar"),
+    HARD_SHAKE("Tremor Forte"),
+    GLITCH("Glitch"),
+    RAINBOW("Arco-íris")
 }
 
 data class OverlayAnimationConfig(
@@ -113,7 +128,20 @@ data class EvaluatedOverlayAnim(
     val scaleMul: Float = 1f,
     val rotationDeltaDeg: Float = 0f,
     val alphaMul: Float = 1f,
-    val textVisibleRatio: Float = 1f
+    val textVisibleRatio: Float = 1f,
+    /** Extra per-axis scale on top of [scaleMul] (3D flip, stretch, glitch squash). */
+    val scaleXMul: Float = 1f,
+    val scaleYMul: Float = 1f,
+    /** 0 = sharp .. 1 = strongest blur; renderers map it to a radius relative to the content size. */
+    val blurAmount: Float = 0f,
+    /** Visible fraction of the content measured from its left edge (wipe reveal). */
+    val revealFraction: Float = 1f,
+    /** Text only: 0 = no letter shown .. 1 = every letter popped in and settled. */
+    val letterPopRatio: Float = 1f,
+    /** Chromatic RGB split strength 0..1. */
+    val rgbSplit: Float = 0f,
+    /** Hue rotation in degrees for the rainbow cycle. */
+    val hueShiftDeg: Float = 0f
 )
 
 /**
@@ -182,6 +210,13 @@ object MotionMath {
         var rotDeg = 0f
         var alphaMul = 1f
         var visibleRatio = 1f
+        var scaleXMul = 1f
+        var scaleYMul = 1f
+        var blur = 0f
+        var reveal = 1f
+        var letterPop = 1f
+        var rgbSplit = 0f
+        var hueDeg = 0f
 
         // 1. Entrance phase
         if (effInDur > 0L && safeLocal < effInDur) {
@@ -193,6 +228,11 @@ object MotionMath {
             rotDeg += ev.rotationDeltaDeg
             alphaMul *= ev.alphaMul
             visibleRatio = minOf(visibleRatio, ev.textVisibleRatio)
+            scaleXMul *= ev.scaleXMul
+            scaleYMul *= ev.scaleYMul
+            blur = maxOf(blur, ev.blurAmount)
+            reveal = minOf(reveal, ev.revealFraction)
+            letterPop = minOf(letterPop, ev.letterPopRatio)
         }
 
         // 2. Exit phase
@@ -206,6 +246,11 @@ object MotionMath {
             rotDeg += ev.rotationDeltaDeg
             alphaMul *= ev.alphaMul
             visibleRatio = minOf(visibleRatio, ev.textVisibleRatio)
+            scaleXMul *= ev.scaleXMul
+            scaleYMul *= ev.scaleYMul
+            blur = maxOf(blur, ev.blurAmount)
+            reveal = minOf(reveal, ev.revealFraction)
+            letterPop = minOf(letterPop, ev.letterPopRatio)
         }
 
         // 3. Continuous Loop phase
@@ -234,6 +279,41 @@ object MotionMath {
                 OverlayLoopAnimType.BLINK -> {
                     alphaMul *= (0.6f + 0.4f * sin(phase)).coerceIn(0.15f, 1f)
                 }
+                OverlayLoopAnimType.HEARTBEAT -> {
+                    scaleMul *= 1f + 0.15f * OverlayAnimFxMath.heartbeat(OverlayAnimFxMath.cycle(safeLocal, spd * 1.1f))
+                }
+                OverlayLoopAnimType.WIGGLE -> {
+                    val w = OverlayAnimFxMath.wiggle(OverlayAnimFxMath.cycle(safeLocal, spd * 0.75f))
+                    rotDeg += 9f * w.first
+                    scaleMul *= 1f + 0.05f * w.second
+                }
+                OverlayLoopAnimType.BREATHE -> {
+                    val b = 0.5f + 0.5f * cos(phase * 0.5f)
+                    scaleMul *= 1f + 0.055f * b
+                    alphaMul *= 0.78f + 0.22f * b
+                }
+                OverlayLoopAnimType.HARD_SHAKE -> {
+                    val n = OverlayAnimFxMath.step(safeLocal, 24f * spd)
+                    offX += 0.03f * OverlayAnimFxMath.signedNoise(n)
+                    offY += 0.025f * OverlayAnimFxMath.signedNoise(n + 7919)
+                    rotDeg += 3.5f * OverlayAnimFxMath.signedNoise(n + 104729)
+                }
+                OverlayLoopAnimType.GLITCH -> {
+                    val n = OverlayAnimFxMath.step(safeLocal, 12f * spd)
+                    val h = OverlayAnimFxMath.hash01(n)
+                    if (h > 0.55f) {
+                        val k = (h - 0.55f) / 0.45f
+                        offX += 0.05f * OverlayAnimFxMath.signedNoise(n + 31) * (0.4f + 0.6f * k)
+                        rgbSplit = maxOf(rgbSplit, 0.45f + 0.55f * OverlayAnimFxMath.hash01(n + 57))
+                        scaleXMul *= 1f + 0.22f * (OverlayAnimFxMath.hash01(n + 83) - 0.5f)
+                        if (OverlayAnimFxMath.hash01(n + 101) > 0.8f) alphaMul *= 0.55f
+                    } else {
+                        rgbSplit = maxOf(rgbSplit, 0.12f)
+                    }
+                }
+                OverlayLoopAnimType.RAINBOW -> {
+                    hueDeg += ((safeLocal / 1000f) * spd * 120f) % 360f
+                }
             }
         }
 
@@ -243,7 +323,14 @@ object MotionMath {
             scaleMul = scaleMul.coerceIn(0.001f, 6f),
             rotationDeltaDeg = rotDeg,
             alphaMul = alphaMul.coerceIn(0f, 1f),
-            textVisibleRatio = visibleRatio.coerceIn(0f, 1f)
+            textVisibleRatio = visibleRatio.coerceIn(0f, 1f),
+            scaleXMul = scaleXMul.coerceIn(0.001f, 6f),
+            scaleYMul = scaleYMul.coerceIn(0.001f, 6f),
+            blurAmount = blur.coerceIn(0f, 1f),
+            revealFraction = reveal.coerceIn(0f, 1f),
+            letterPopRatio = letterPop.coerceIn(0f, 1f),
+            rgbSplit = rgbSplit.coerceIn(0f, 1f),
+            hueShiftDeg = hueDeg % 360f
         )
     }
 
@@ -298,6 +385,50 @@ object MotionMath {
             OverlayInOutAnimType.TYPEWRITER -> EvaluatedOverlayAnim(
                 textVisibleRatio = t.coerceIn(0f, 1f),
                 alphaMul = if (t <= 0.01f) 0f else 1f
+            )
+            OverlayInOutAnimType.BLUR -> EvaluatedOverlayAnim(
+                blurAmount = 1f - ec,
+                scaleMul = 1.06f - 0.06f * ec,
+                alphaMul = (t * 2f).coerceIn(0f, 1f)
+            )
+            // The quick fade keeps the entrance visible on renderers that cannot clip (Android preview).
+            OverlayInOutAnimType.WIPE_REVEAL -> EvaluatedOverlayAnim(
+                revealFraction = easeInOutCubic(t),
+                alphaMul = (t * 4f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.DROP_BOUNCE -> if (isOut) {
+                val fall = 1f - t
+                EvaluatedOverlayAnim(
+                    offsetYDelta = 0.9f * fall * fall,
+                    rotationDeltaDeg = 10f * fall * fall,
+                    alphaMul = (t * 3f).coerceIn(0f, 1f)
+                )
+            } else {
+                EvaluatedOverlayAnim(
+                    offsetYDelta = -0.6f * (1f - OverlayAnimFxMath.easeOutBounce(t)),
+                    alphaMul = (t * 5f).coerceIn(0f, 1f)
+                )
+            }
+            OverlayInOutAnimType.FLIP_3D -> EvaluatedOverlayAnim(
+                scaleXMul = abs(cos((1f - easeOutBack(t)) * (PI.toFloat() / 2f))).coerceAtLeast(0.001f),
+                alphaMul = (t * 3f).coerceIn(0f, 1f)
+            )
+            OverlayInOutAnimType.STRETCH -> {
+                val e = easeOutBack(t)
+                EvaluatedOverlayAnim(
+                    scaleXMul = (1f + 1.4f * (1f - e)).coerceAtLeast(0.05f),
+                    scaleYMul = (1f - 0.75f * (1f - e)).coerceAtLeast(0.05f),
+                    alphaMul = (t * 3f).coerceIn(0f, 1f)
+                )
+            }
+            OverlayInOutAnimType.RISE_FADE -> EvaluatedOverlayAnim(
+                offsetYDelta = (1f - ec) * (if (isOut) -0.14f else 0.14f),
+                blurAmount = 0.3f * (1f - ec),
+                alphaMul = ec
+            )
+            OverlayInOutAnimType.LETTER_POP -> EvaluatedOverlayAnim(
+                letterPopRatio = t.coerceIn(0f, 1f),
+                alphaMul = if (t <= 0.001f) 0f else 1f
             )
         }
     }

@@ -291,6 +291,8 @@ private fun TextInspector(controller: DesktopEditorController) {
     }
     var fontQuery by remember { mutableStateOf("") }
 
+    TextStylePresetsCard(controller)
+
     StudioSectionCard("Texto & 90 Fontes Google") {
         Button(
             onClick = { controller.addTextOverlay("Novo Título") },
@@ -408,6 +410,8 @@ private fun TextInspector(controller: DesktopEditorController) {
                 }
             }
         }
+
+        TextGlowCard(controller, style)
 
         StudioSectionCard("Escolher Fonte (${DesktopFontCatalog.allFonts.size})") {
             OutlinedTextField(

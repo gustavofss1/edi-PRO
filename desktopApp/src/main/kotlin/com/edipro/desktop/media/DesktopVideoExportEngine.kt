@@ -425,6 +425,11 @@ object DesktopFrameCompositor {
             strokeA
         )
 
+        if (((style.glowColorArgb ushr 24) and 0xFF) > 0L) {
+            val glowStrokePx = if (style.strokeWidthDp > 0.1f && strokeA > 0) style.strokeWidthDp * scaleFactor * 1.4f else 0f
+            DesktopOverlayFx.drawTextGlow(g, style, font, fm, lines, maxLineW, totalH, glowStrokePx)
+        }
+
         val frc = g.fontRenderContext
         lines.forEachIndexed { i, line ->
             val lw = fm.stringWidth(line)
@@ -1147,18 +1152,21 @@ class DesktopVideoExportEngine {
         val rotRad = Math.toRadians((totalRotDeg + anim.rotationDeltaDeg).toDouble())
         val sx = if (item.type == OverlayType.TEXT && pose.flipHorizontal) -effScale.toDouble() else effScale.toDouble()
         val sy = if (item.type == OverlayType.TEXT && pose.flipVertical) -effScale.toDouble() else effScale.toDouble()
+        val animSx = sx * anim.scaleXMul
+        val animSy = sy * anim.scaleYMul
+        if (DesktopOverlayFx.isCollapsed(animSx, animSy)) return
 
         fun drawTransformedContent(targetG: Graphics2D, drawAlpha: Float) {
             val savedTx = AffineTransform(targetG.transform)
             targetG.translate(cx, cy)
             targetG.rotate(rotRad)
-            targetG.scale(sx, sy)
+            targetG.scale(animSx, animSy)
             try {
                 when (item.type) {
                     OverlayType.TEXT -> {
                         val rawStyle = item.textStyle ?: TextStyleConfig()
                         val effStyle = rawStyle.copy(text = MotionMath.applyTypewriterText(rawStyle.text, anim.textVisibleRatio))
-                        DesktopFrameCompositor.drawStyledText(targetG, effStyle, canvasW, drawAlpha)
+                        DesktopOverlayFx.drawAnimatedText(targetG, effStyle, canvasW, drawAlpha, anim)
                     }
                     OverlayType.IMAGE, OverlayType.VIDEO -> {
                         val working = preloadedMedia ?: return
@@ -1167,6 +1175,11 @@ class DesktopVideoExportEngine {
                         val ratio = min(maxW / working.width.coerceAtLeast(1), maxH / working.height.coerceAtLeast(1))
                         val dw = (working.width * ratio).roundToInt().coerceAtLeast(1)
                         val dh = (working.height * ratio).roundToInt().coerceAtLeast(1)
+                        if (DesktopOverlayFx.mediaNeedsFx(anim)) {
+                            val displayScale = max(kotlin.math.abs(animSx), kotlin.math.abs(animSy)).toFloat()
+                            DesktopOverlayFx.drawAnimatedMedia(targetG, working, dw, dh, drawAlpha, anim, displayScale)
+                            return
+                        }
                         val oldComp = targetG.composite
                         targetG.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, drawAlpha)
                         targetG.drawImage(working, -dw / 2, -dh / 2, dw, dh, null)

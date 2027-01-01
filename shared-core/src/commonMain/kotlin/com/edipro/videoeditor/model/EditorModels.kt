@@ -71,7 +71,9 @@ data class TextStyleConfig(
     val letterSpacingSp: Float = 0.5f,
     val isBold: Boolean = false,
     val isItalic: Boolean = false,
-    val shadowEnabled: Boolean = true
+    val shadowEnabled: Boolean = true,
+    /** Neon glow around the letters; alpha 0 = no glow (alpha is the glow strength). */
+    val glowColorArgb: Long = 0x00000000
 )
 
 enum class VoiceEffectType(val label: String, val subtitle: String) {

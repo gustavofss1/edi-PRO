@@ -276,6 +276,8 @@ private fun EditInspector(controller: DesktopEditorController) {
             }
         }
     }
+
+    ClipPlaybackFunctionsSection(controller)
 }
 
 @Composable
@@ -496,6 +498,8 @@ private fun VolumeInspector(controller: DesktopEditorController) {
             }
         }
     }
+
+    AudioFadeSection(controller)
 }
 
 @Composable

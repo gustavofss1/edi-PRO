@@ -10,6 +10,7 @@ import com.edipro.videoeditor.model.CanvasBackgroundConfig
 import com.edipro.videoeditor.model.CanvasBackgroundMode
 import com.edipro.videoeditor.model.CanvasGradientPreset
 import com.edipro.videoeditor.model.ChromaKeyConfig
+import com.edipro.videoeditor.model.ClipFadeMath
 import com.edipro.videoeditor.model.ColorManagementConfig
 import com.edipro.videoeditor.model.LogProfile
 import com.edipro.videoeditor.model.ClipTransformData
@@ -560,6 +561,11 @@ object ProjectSerializer {
         put("trimEndMs", c.trimEndMs)
         put("volumeAutomation", encodeVolume(c.volumeAutomation))
         put("speedAutomation", encodeSpeed(c.speedAutomation))
+        if (c.reversed) put("reversed", true)
+        if (c.audioFadeInMs > 0L) put("audioFadeInMs", c.audioFadeInMs)
+        if (c.audioFadeOutMs > 0L) put("audioFadeOutMs", c.audioFadeOutMs)
+        if (c.videoFadeInMs > 0L) put("videoFadeInMs", c.videoFadeInMs)
+        if (c.videoFadeOutMs > 0L) put("videoFadeOutMs", c.videoFadeOutMs)
         c.rifeFrames?.let { put("rifeFrames", encodeRife(it)) }
         c.enhancedAudioPath?.let { put("enhancedAudioPath", it) }
         put("aiMixAmount", c.aiMixAmount.toDouble())
@@ -603,6 +609,11 @@ object ProjectSerializer {
             trimEndMs = safeEnd,
             volumeAutomation = obj.obj("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
             speedAutomation = obj.obj("speedAutomation")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            reversed = obj.bool("reversed", false),
+            audioFadeInMs = obj.long("audioFadeInMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            audioFadeOutMs = obj.long("audioFadeOutMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            videoFadeInMs = obj.long("videoFadeInMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            videoFadeOutMs = obj.long("videoFadeOutMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
             rifeFrames = obj.obj("rifeFrames")?.let(::decodeRife),
             enhancedAudioPath = obj.strOrNull("enhancedAudioPath"),
             aiMixAmount = obj.dbl("aiMixAmount", 1.0).toFloat(),
@@ -634,6 +645,8 @@ object ProjectSerializer {
         put("trimStartMs", c.trimStartMs)
         put("trimEndMs", c.trimEndMs)
         put("volumeAutomation", encodeVolume(c.volumeAutomation))
+        if (c.audioFadeInMs > 0L) put("audioFadeInMs", c.audioFadeInMs)
+        if (c.audioFadeOutMs > 0L) put("audioFadeOutMs", c.audioFadeOutMs)
         c.enhancedAudioPath?.let { put("enhancedAudioPath", it) }
         put("aiMixAmount", c.aiMixAmount.toDouble())
         put("aiSpeechBoost", c.aiSpeechBoost)
@@ -663,6 +676,8 @@ object ProjectSerializer {
             trimStartMs = safeStart,
             trimEndMs = safeEnd,
             volumeAutomation = obj.obj("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
+            audioFadeInMs = obj.long("audioFadeInMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            audioFadeOutMs = obj.long("audioFadeOutMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
             enhancedAudioPath = obj.strOrNull("enhancedAudioPath"),
             aiMixAmount = obj.dbl("aiMixAmount", 1.0).toFloat(),
             aiSpeechBoost = obj.bool("aiSpeechBoost", true),
@@ -710,6 +725,11 @@ object ProjectSerializer {
         item.textStyle?.let { put("textStyle", encodeTextStyle(it)) }
         put("volumeAutomation", encodeVolume(item.volumeAutomation))
         put("speedAutomation", encodeSpeed(item.speedAutomation))
+        if (item.reversed) put("reversed", true)
+        if (item.audioFadeInMs > 0L) put("audioFadeInMs", item.audioFadeInMs)
+        if (item.audioFadeOutMs > 0L) put("audioFadeOutMs", item.audioFadeOutMs)
+        if (item.videoFadeInMs > 0L) put("videoFadeInMs", item.videoFadeInMs)
+        if (item.videoFadeOutMs > 0L) put("videoFadeOutMs", item.videoFadeOutMs)
         item.rifeFrames?.let { put("rifeFrames", encodeRife(it)) }
         item.enhancedAudioPath?.let { put("enhancedAudioPath", it) }
         put("aiMixAmount", item.aiMixAmount.toDouble())
@@ -770,6 +790,11 @@ object ProjectSerializer {
             textStyle = obj.obj("textStyle")?.let(::decodeTextStyle),
             volumeAutomation = obj.obj("volumeAutomation")?.let(::decodeVolume) ?: VolumeAutomation(),
             speedAutomation = obj.obj("speedAutomation")?.let(::decodeSpeed) ?: SpeedAutomation(),
+            reversed = obj.bool("reversed", false),
+            audioFadeInMs = obj.long("audioFadeInMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            audioFadeOutMs = obj.long("audioFadeOutMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            videoFadeInMs = obj.long("videoFadeInMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
+            videoFadeOutMs = obj.long("videoFadeOutMs", 0L).coerceIn(0L, ClipFadeMath.MAX_FADE_MS),
             rifeFrames = obj.obj("rifeFrames")?.let(::decodeRife),
             enhancedAudioPath = obj.strOrNull("enhancedAudioPath"),
             aiMixAmount = obj.dbl("aiMixAmount", 1.0).toFloat(),

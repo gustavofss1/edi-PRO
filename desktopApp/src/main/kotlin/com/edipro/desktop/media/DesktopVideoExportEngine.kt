@@ -10,6 +10,7 @@ import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.CanvasBackgroundConfig
 import com.edipro.videoeditor.model.CanvasBackgroundMode
 import com.edipro.videoeditor.model.ChromaKeyConfig
+import com.edipro.videoeditor.model.ClipFadeMath
 import com.edipro.videoeditor.model.ClipTransitionType
 import com.edipro.videoeditor.model.CropRectConfig
 import com.edipro.videoeditor.model.CutoutBackgroundMode
@@ -23,6 +24,7 @@ import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.ReframeCameraPose
 import com.edipro.videoeditor.model.RelightData
+import com.edipro.videoeditor.model.ReversePlaybackMath
 import com.edipro.videoeditor.model.TextAlignOption
 import com.edipro.videoeditor.model.TextStyleConfig
 import com.edipro.videoeditor.model.VideoEffectConfig
@@ -905,7 +907,11 @@ class DesktopVideoExportEngine {
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
 
             val srcOffsetMs = if (clip.kind == MediaKind.VIDEO) {
-                state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs)
+                ReversePlaybackMath.sourceOffsetMs(
+                    state.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs),
+                    clip.rawTrimDurationMs,
+                    clip.reversed
+                )
             } else 0L
 
             val pose = clip.evaluateTransformAt(localMs)
@@ -936,11 +942,13 @@ class DesktopVideoExportEngine {
             } else {
                 when {
                     !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                    clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                    clip.rifeFrames != null -> clip.rifeFrames!!.resolveFramePath(
+                        ReversePlaybackMath.outputLookupMs(localMs, clip.rifeFrames!!.outputDurationMs, clip.reversed)
+                    )?.let(loadImage)
                     clip.kind == MediaKind.IMAGE -> loadImage(clip.uriString)
                     else -> {
-                        val exactMs = (clip.trimStartMs + srcOffsetMs).coerceIn(clip.trimStartMs, clip.trimEndMs)
-                        DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, max(w, h))
+                        val exactMs = ReversePlaybackMath.frameSampleTimeMs(clip.trimStartMs, clip.trimEndMs, srcOffsetMs, clip.reversed)
+                        DesktopClipPlaybackFx.extractClipFrame(DesktopMediaEngine.resolveLocalFile(clip.uriString), exactMs, clip.trimStartMs, max(w, h))
                     }
                 }
             }
@@ -955,7 +963,7 @@ class DesktopVideoExportEngine {
             }
 
             if (pose.opacity <= 0.005f || pose.scale <= 0.01f) {
-                return out
+                return DesktopClipPlaybackFx.applyMainClipVideoFade(out, clip, clipStartMs, localMs, state)
             }
 
             val contentTarget: BufferedImage
@@ -1064,7 +1072,7 @@ class DesktopVideoExportEngine {
         } finally {
             g.dispose()
         }
-        return out
+        return DesktopClipPlaybackFx.applyMainClipVideoFade(out, clip, clipStartMs, localMs, state)
     }
 
     private fun drawOverlay(
@@ -1081,12 +1089,17 @@ class DesktopVideoExportEngine {
         val effDurMs = state.effectiveDurationMs(item)
         val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, effDurMs)
         val pose = item.evaluateTransformAt(localMs)
-        val alpha = (pose.opacity * anim.alphaMul).coerceIn(0f, 1f)
+        val fadeAlpha = ClipFadeMath.videoFadeAlpha(localMs, effDurMs, item.videoFadeInMs, item.videoFadeOutMs)
+        val alpha = (pose.opacity * anim.alphaMul * fadeAlpha).coerceIn(0f, 1f)
         val effScale = (pose.scale * anim.scaleMul).coerceIn(0.01f, 8f)
         if (alpha <= 0.005f || effScale <= 0.015f) return
 
         val srcOff = if (item.type == OverlayType.VIDEO) {
-            state.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs)
+            ReversePlaybackMath.sourceOffsetMs(
+                state.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs),
+                item.rawTrimDurationMs,
+                item.reversed
+            )
         } else localMs
 
         val preloadedMedia: BufferedImage? = if (item.type == OverlayType.TEXT) {
@@ -1108,11 +1121,13 @@ class DesktopVideoExportEngine {
             val rawImg: BufferedImage? = when {
                 !cutoutPath.isNullOrBlank() -> loadImage(cutoutPath)
                 !upscalePath.isNullOrBlank() -> loadImage(upscalePath)
-                item.rifeFrames != null -> item.rifeFrames!!.resolveFramePath(localMs)?.let(loadImage)
+                item.rifeFrames != null -> item.rifeFrames!!.resolveFramePath(
+                    ReversePlaybackMath.outputLookupMs(localMs, item.rifeFrames!!.outputDurationMs, item.reversed)
+                )?.let(loadImage)
                 item.type == OverlayType.IMAGE -> item.uriString?.let(loadImage)
                 else -> item.uriString?.let { uri ->
-                    val exactMs = (item.trimStartMs + srcOff).coerceIn(item.trimStartMs, item.trimEndMs)
-                    DesktopMediaEngine.extractVideoFrame(DesktopMediaEngine.resolveLocalFile(uri), exactMs, max(canvasW, canvasH) / 2)
+                    val exactMs = ReversePlaybackMath.frameSampleTimeMs(item.trimStartMs, item.trimEndMs, srcOff, item.reversed)
+                    DesktopClipPlaybackFx.extractClipFrame(DesktopMediaEngine.resolveLocalFile(uri), exactMs, item.trimStartMs, max(canvasW, canvasH) / 2)
                 }
             }
 

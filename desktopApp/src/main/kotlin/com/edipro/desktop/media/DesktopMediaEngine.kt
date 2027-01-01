@@ -30,6 +30,8 @@ import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
 import com.edipro.videoeditor.model.LogProfile
+import com.edipro.videoeditor.model.ClipFadeMath
+import com.edipro.videoeditor.model.ReversePlaybackMath
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -415,6 +417,9 @@ object DesktopMediaEngine {
             trimStartMs: Long,
             trimEndMs: Long,
             outputDurationMs: Long,
+            reversed: Boolean = false,
+            fadeInMs: Long = 0L,
+            fadeOutMs: Long = 0L,
             gainAtLocalAndProject: (localMs: Long, projMs: Long) -> Float
         ) {
             if (!file.exists()) return
@@ -423,9 +428,14 @@ object DesktopMediaEngine {
 
             val pcm = extractAudioPcm(file, trimStartMs, trimEndMs, sampleRate = sr, channels = 2)
             if (pcm.size < 2) return
+            if (reversed) ReversePlaybackMath.reverseInterleavedFrames(pcm, 2)
             val srcFrames = pcm.size / 2
             val outFramesCount = ((outputDurationMs * sr) / 1000L).toInt().coerceAtLeast(1)
             val rateRatio = srcFrames.toDouble() / outFramesCount.toDouble()
+            val (fadeIn, fadeOut) = ClipFadeMath.effectiveFades(outputDurationMs, fadeInMs, fadeOutMs)
+            val fadeInFrames = ((fadeIn * sr) / 1000L).toInt()
+            val fadeOutFrames = ((fadeOut * sr) / 1000L).toInt()
+            val fadeOutStart = outFramesCount - fadeOutFrames
 
             val dstStartFrame = (((clipStartTimelineMs - safeStart) * sr) / 1000L).toInt()
             val fStart = max(0, -dstStartFrame)
@@ -441,10 +451,16 @@ object DesktopMediaEngine {
                     gain = gainAtLocalAndProject(localMs, projMs).coerceIn(0f, 3f)
                 }
                 if (gain <= 0.0005f) continue
+                // Fades are evaluated per sample (only inside the ramps) so short fades stay click-free.
+                val g = if (f < fadeInFrames || f >= fadeOutStart) {
+                    gain * ClipFadeMath.equalPowerGain(
+                        ClipFadeMath.envelope(f.toDouble(), outFramesCount.toDouble(), fadeInFrames.toDouble(), fadeOutFrames.toDouble())
+                    )
+                } else gain
                 val srcPos = (f * rateRatio).toInt().coerceIn(0, srcFrames - 1)
                 val dstIdx = dstStartFrame + f
-                mixL[dstIdx] += pcm[srcPos * 2] * gain
-                mixR[dstIdx] += pcm[srcPos * 2 + 1] * gain
+                mixL[dstIdx] += pcm[srcPos * 2] * g
+                mixR[dstIdx] += pcm[srcPos * 2 + 1] * g
             }
         }
 
@@ -461,7 +477,10 @@ object DesktopMediaEngine {
                     val file = customPath?.let(::File) ?: resolveLocalFile(clip.uriString)
                     val trimS = if (customPath != null) 0L else clip.trimStartMs
                     val trimE = if (customPath != null) clip.rawTrimDurationMs else clip.trimEndMs
-                    addAudioSource(file, mainCursor, trimS, trimE, dur) { localMs, projMs ->
+                    addAudioSource(
+                        file, mainCursor, trimS, trimE, dur,
+                        reversed = clip.reversed, fadeInMs = clip.audioFadeInMs, fadeOutMs = clip.audioFadeOutMs
+                    ) { localMs, projMs ->
                         state.masterVolume.evaluateGain(projMs) *
                             state.mainTrackVolume.evaluateGain(projMs) *
                             clip.volumeAutomation.evaluateGain(localMs)
@@ -472,7 +491,10 @@ object DesktopMediaEngine {
                         val stem = stems.stem(kind)
                         val f = File(stem.wavPath)
                         if (f.exists()) {
-                            addAudioSource(f, mainCursor, 0L, clip.rawTrimDurationMs, dur) { localMs, projMs ->
+                            addAudioSource(
+                                f, mainCursor, 0L, clip.rawTrimDurationMs, dur,
+                                reversed = clip.reversed, fadeInMs = clip.audioFadeInMs, fadeOutMs = clip.audioFadeOutMs
+                            ) { localMs, projMs ->
                                 state.masterVolume.evaluateGain(projMs) *
                                     state.mainTrackVolume.evaluateGain(projMs) *
                                     clip.volumeAutomation.evaluateGain(localMs) *
@@ -496,7 +518,10 @@ object DesktopMediaEngine {
                 val file = customPath?.let(::File) ?: resolveLocalFile(ac.uriString)
                 val trimS = if (customPath != null) 0L else ac.trimStartMs
                 val trimE = if (customPath != null) ac.durationMs else ac.trimEndMs
-                addAudioSource(file, ac.startMs, trimS, trimE, ac.durationMs) { localMs, projMs ->
+                addAudioSource(
+                    file, ac.startMs, trimS, trimE, ac.durationMs,
+                    fadeInMs = ac.audioFadeInMs, fadeOutMs = ac.audioFadeOutMs
+                ) { localMs, projMs ->
                     state.masterVolume.evaluateGain(projMs) *
                         state.audioTrackVolume.evaluateGain(projMs) *
                         ac.volumeAutomation.evaluateGain(localMs)
@@ -507,7 +532,10 @@ object DesktopMediaEngine {
                     val stem = stems.stem(kind)
                     val f = File(stem.wavPath)
                     if (f.exists()) {
-                        addAudioSource(f, ac.startMs, 0L, ac.durationMs, ac.durationMs) { localMs, projMs ->
+                        addAudioSource(
+                            f, ac.startMs, 0L, ac.durationMs, ac.durationMs,
+                            fadeInMs = ac.audioFadeInMs, fadeOutMs = ac.audioFadeOutMs
+                        ) { localMs, projMs ->
                             state.masterVolume.evaluateGain(projMs) *
                                 state.audioTrackVolume.evaluateGain(projMs) *
                                 ac.volumeAutomation.evaluateGain(localMs) *
@@ -530,7 +558,10 @@ object DesktopMediaEngine {
                 val file = customPath?.let(::File) ?: resolveLocalFile(item.uriString!!)
                 val trimS = if (customPath != null) 0L else item.trimStartMs
                 val trimE = if (customPath != null) item.rawTrimDurationMs else item.trimEndMs
-                addAudioSource(file, item.startMs, trimS, trimE, dur) { localMs, projMs ->
+                addAudioSource(
+                    file, item.startMs, trimS, trimE, dur,
+                    reversed = item.reversed, fadeInMs = item.audioFadeInMs, fadeOutMs = item.audioFadeOutMs
+                ) { localMs, projMs ->
                     state.masterVolume.evaluateGain(projMs) *
                         track.volumeAutomation.evaluateGain(projMs) *
                         item.volumeAutomation.evaluateGain(localMs)

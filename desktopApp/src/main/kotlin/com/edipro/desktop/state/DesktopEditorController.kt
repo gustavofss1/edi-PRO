@@ -5,6 +5,7 @@ import com.edipro.desktop.ai.DesktopAiWorkerClient
 import com.edipro.desktop.ai.DesktopAiWorkerMain
 import com.edipro.desktop.ai.DesktopModelManager
 import com.edipro.desktop.media.DesktopAudioPreviewPlayer
+import com.edipro.desktop.media.DesktopClipPlaybackFx
 import com.edipro.desktop.media.DesktopLutEntry
 import com.edipro.desktop.media.DesktopLutLibrary
 import com.edipro.desktop.media.MediaProbeResult
@@ -1169,10 +1170,15 @@ class DesktopEditorController(
                 val uri = item.uriString ?: return@launch
                 val localOut = (t - item.startMs).coerceAtLeast(0L)
                 val srcOff = if (item.type == OverlayType.VIDEO) {
-                    st.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localOut)
+                    ReversePlaybackMath.sourceOffsetMs(
+                        st.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localOut),
+                        item.rawTrimDurationMs,
+                        item.reversed
+                    )
                 } else 0L
                 val exactSrc = item.trimStartMs + srcOff
-                val frame = DesktopMediaEngine.extractVideoFrame(File(uri), exactSrc, maxDim = 1080)
+                val frameMs = ReversePlaybackMath.frameSampleTimeMs(item.trimStartMs, item.trimEndMs, srcOff, item.reversed && item.type == OverlayType.VIDEO)
+                val frame = DesktopClipPlaybackFx.extractClipFrame(File(uri), frameMs, item.trimStartMs, maxDim = 1080)
                     ?: run { notifyUser("Não foi possível capturar o quadro."); return@launch }
                 val pngFile = File(DesktopPaths.freezeDir, "freeze_${System.currentTimeMillis()}.png")
                 DesktopMediaEngine.savePng(frame, pngFile)
@@ -1197,10 +1203,15 @@ class DesktopEditorController(
             val (clip, clipStart) = active
             val localOut = (t - clipStart).coerceAtLeast(0L)
             val srcOff = if (clip.kind == MediaKind.VIDEO) {
-                st.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStart, localOut)
+                ReversePlaybackMath.sourceOffsetMs(
+                    st.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStart, localOut),
+                    clip.rawTrimDurationMs,
+                    clip.reversed
+                )
             } else 0L
             val exactSrc = clip.trimStartMs + srcOff
-            val frame = DesktopMediaEngine.extractVideoFrame(File(clip.uriString), exactSrc, maxDim = 1080)
+            val frameMs = ReversePlaybackMath.frameSampleTimeMs(clip.trimStartMs, clip.trimEndMs, srcOff, clip.reversed && clip.kind == MediaKind.VIDEO)
+            val frame = DesktopClipPlaybackFx.extractClipFrame(File(clip.uriString), frameMs, clip.trimStartMs, maxDim = 1080)
                 ?: run { notifyUser("Não foi possível capturar o quadro."); return@launch }
             val pngFile = File(DesktopPaths.freezeDir, "freeze_${System.currentTimeMillis()}.png")
             DesktopMediaEngine.savePng(frame, pngFile)
@@ -1547,6 +1558,170 @@ class DesktopEditorController(
                 }) else tr
             })
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Clip functions: reverse playback, audio fades and video fades (to/from black)
+    // -------------------------------------------------------------------------
+
+    enum class ClipFunctionsTargetKind { MAIN, AUDIO, OVERLAY }
+
+    data class DesktopClipFunctionsTarget(
+        val id: String,
+        val label: String,
+        val kind: ClipFunctionsTargetKind,
+        val canReverse: Boolean,
+        val hasAudio: Boolean,
+        val reversed: Boolean,
+        val audioFadeInMs: Long,
+        val audioFadeOutMs: Long,
+        val videoFadeInMs: Long,
+        val videoFadeOutMs: Long,
+        val durationMs: Long
+    )
+
+    private var lastClipFunctionsUndoKey: String? = null
+    private var lastClipFunctionsUndoAtMs = 0L
+
+    /** Slider drags arrive as many small edits; keep them as one undo step per target + field. */
+    private fun shouldRecordClipFunctionsUndo(key: String): Boolean {
+        val now = System.currentTimeMillis()
+        val record = key != lastClipFunctionsUndoKey || now - lastClipFunctionsUndoAtMs > 900L
+        lastClipFunctionsUndoKey = key
+        lastClipFunctionsUndoAtMs = now
+        return record
+    }
+
+    /**
+     * The selected clip/layer/audio. With [playheadFallback] (Volume panel) an unselected timeline falls
+     * back to the main clip under the playhead, like the volume controls do.
+     */
+    fun resolveClipFunctionsTarget(
+        st: ProjectState = _projectState.value,
+        playheadFallback: Boolean = false
+    ): DesktopClipFunctionsTarget? {
+        st.selectedOverlayItem()?.let { (_, item) ->
+            val isVideo = item.type == OverlayType.VIDEO
+            return DesktopClipFunctionsTarget(
+                id = item.id,
+                label = "Camada: ${item.displayName}",
+                kind = ClipFunctionsTargetKind.OVERLAY,
+                canReverse = isVideo,
+                hasAudio = isVideo,
+                reversed = item.reversed,
+                audioFadeInMs = item.audioFadeInMs,
+                audioFadeOutMs = item.audioFadeOutMs,
+                videoFadeInMs = item.videoFadeInMs,
+                videoFadeOutMs = item.videoFadeOutMs,
+                durationMs = st.effectiveDurationMs(item)
+            )
+        }
+        st.selectedAudioClip()?.let { ac ->
+            return DesktopClipFunctionsTarget(
+                id = ac.id,
+                label = "Áudio: ${ac.displayName}",
+                kind = ClipFunctionsTargetKind.AUDIO,
+                canReverse = false,
+                hasAudio = true,
+                reversed = false,
+                audioFadeInMs = ac.audioFadeInMs,
+                audioFadeOutMs = ac.audioFadeOutMs,
+                videoFadeInMs = 0L,
+                videoFadeOutMs = 0L,
+                durationMs = ac.durationMs
+            )
+        }
+        val clip = st.selectedMainClip()
+            ?: (if (playheadFallback) st.activeMainClipAt(st.playheadMs)?.first else null)
+            ?: return null
+        val isVideo = clip.kind == MediaKind.VIDEO
+        return DesktopClipFunctionsTarget(
+            id = clip.id,
+            label = "Principal: ${clip.displayName}",
+            kind = ClipFunctionsTargetKind.MAIN,
+            canReverse = isVideo,
+            hasAudio = isVideo,
+            reversed = clip.reversed,
+            audioFadeInMs = clip.audioFadeInMs,
+            audioFadeOutMs = clip.audioFadeOutMs,
+            videoFadeInMs = clip.videoFadeInMs,
+            videoFadeOutMs = clip.videoFadeOutMs,
+            durationMs = st.effectiveDurationMs(clip, st.mainClipStartMs(clip.id))
+        )
+    }
+
+    private fun mutateClipFunctionsTarget(
+        target: DesktopClipFunctionsTarget,
+        recordUndo: Boolean,
+        mainFn: (MainClip) -> MainClip,
+        audioFn: (AudioClip) -> AudioClip,
+        overlayFn: (OverlayItem) -> OverlayItem
+    ) {
+        commitMutation(recordUndo = recordUndo) { st ->
+            when (target.kind) {
+                ClipFunctionsTargetKind.MAIN -> st.copy(mainClips = st.mainClips.map { if (it.id == target.id) mainFn(it) else it })
+                ClipFunctionsTargetKind.AUDIO -> st.copy(audioClips = st.audioClips.map { if (it.id == target.id) audioFn(it) else it })
+                ClipFunctionsTargetKind.OVERLAY -> st.copy(overlayTracks = st.overlayTracks.map { tr ->
+                    tr.copy(items = tr.items.map { if (it.id == target.id) overlayFn(it) else it })
+                })
+            }
+        }
+    }
+
+    fun setSelectedClipReversed(reversed: Boolean) {
+        val target = resolveClipFunctionsTarget() ?: return
+        if (!target.canReverse) {
+            notifyUser("Só vídeos podem ser revertidos.")
+            return
+        }
+        if (target.reversed == reversed) return
+        stopPlayback()
+        mutateClipFunctionsTarget(
+            target,
+            recordUndo = true,
+            mainFn = { it.copy(reversed = reversed) },
+            audioFn = { it },
+            overlayFn = { it.copy(reversed = reversed) }
+        )
+        notifyUser(if (reversed) "Clipe revertido: agora toca de trás para frente." else "Clipe de volta à reprodução normal.")
+    }
+
+    fun setSelectedVideoFade(fadeInMs: Long? = null, fadeOutMs: Long? = null) {
+        val target = resolveClipFunctionsTarget() ?: return
+        if (target.kind == ClipFunctionsTargetKind.AUDIO) return
+        val fi = fadeInMs?.let(ClipFadeMath::sanitizeFadeMs)
+        val fo = fadeOutMs?.let(ClipFadeMath::sanitizeFadeMs)
+        val field = when {
+            fi != null && fo != null -> "both"
+            fi != null -> "in"
+            else -> "out"
+        }
+        mutateClipFunctionsTarget(
+            target,
+            recordUndo = shouldRecordClipFunctionsUndo("${target.id}:video:$field"),
+            mainFn = { it.copy(videoFadeInMs = fi ?: it.videoFadeInMs, videoFadeOutMs = fo ?: it.videoFadeOutMs) },
+            audioFn = { it },
+            overlayFn = { it.copy(videoFadeInMs = fi ?: it.videoFadeInMs, videoFadeOutMs = fo ?: it.videoFadeOutMs) }
+        )
+    }
+
+    fun setSelectedAudioFade(fadeInMs: Long? = null, fadeOutMs: Long? = null) {
+        val target = resolveClipFunctionsTarget(playheadFallback = true) ?: return
+        if (!target.hasAudio) return
+        val fi = fadeInMs?.let(ClipFadeMath::sanitizeFadeMs)
+        val fo = fadeOutMs?.let(ClipFadeMath::sanitizeFadeMs)
+        val field = when {
+            fi != null && fo != null -> "both"
+            fi != null -> "in"
+            else -> "out"
+        }
+        mutateClipFunctionsTarget(
+            target,
+            recordUndo = shouldRecordClipFunctionsUndo("${target.id}:audio:$field"),
+            mainFn = { it.copy(audioFadeInMs = fi ?: it.audioFadeInMs, audioFadeOutMs = fo ?: it.audioFadeOutMs) },
+            audioFn = { it.copy(audioFadeInMs = fi ?: it.audioFadeInMs, audioFadeOutMs = fo ?: it.audioFadeOutMs) },
+            overlayFn = { it.copy(audioFadeInMs = fi ?: it.audioFadeInMs, audioFadeOutMs = fo ?: it.audioFadeOutMs) }
+        )
     }
 
     // -------------------------------------------------------------------------

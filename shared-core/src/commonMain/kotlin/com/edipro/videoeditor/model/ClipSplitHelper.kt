@@ -119,32 +119,40 @@ object ClipSplitHelper {
             clip.speedAutomation
         }
 
+        // Reversed clips: the part that plays first holds the END of the source range.
+        val rev = clip.reversed && clip.kind == MediaKind.VIDEO
+        val trims = ReversePlaybackMath.splitTrims(safeTrimStart, safeTrimEnd, sourceSplitOffset, rev)
+
         val firstPart = clip.copy(
-            trimStartMs = safeTrimStart,
-            trimEndMs = splitSourceMs,
+            trimStartMs = trims.firstTrimStartMs,
+            trimEndMs = trims.firstTrimEndMs,
             speedAutomation = firstSpeed,
             volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = clip.stems?.sliceForClip(0L, splitOffsetOut),
-            rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
+            rifeFrames = clip.rifeFrames?.sliceForOutputRange(
+                ReversePlaybackMath.outputSliceStartMs(0L, splitOffsetOut, clipOutDur, rev), splitOffsetOut
+            ),
             relight = clip.relight?.sliceForClip(0L, splitOffsetOut),
             reframe = clip.reframe?.sliceForClip(0L, splitOffsetOut),
             transform = clip.transform.sliceForClip(0L, splitOffsetOut),
             transitionOut = null
-        )
+        ).withFadesForFirstPart(splitOffsetOut)
 
         val secondPart = clip.copy(
             id = newEdiId(),
-            trimStartMs = splitSourceMs,
-            trimEndMs = safeTrimEnd,
+            trimStartMs = trims.secondTrimStartMs,
+            trimEndMs = trims.secondTrimEndMs,
             speedAutomation = secondSpeed,
             volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = clip.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
-            rifeFrames = clip.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
+            rifeFrames = clip.rifeFrames?.sliceForOutputRange(
+                ReversePlaybackMath.outputSliceStartMs(splitOffsetOut, secondOutDuration, clipOutDur, rev), secondOutDuration
+            ),
             relight = clip.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
             reframe = clip.reframe?.sliceForClip(splitOffsetOut, secondOutDuration),
             transform = clip.transform.sliceForClip(splitOffsetOut, secondOutDuration),
             transitionOut = clip.transitionOut
-        )
+        ).withFadesForLastPart(secondOutDuration)
 
         val mutable = state.mainClips.toMutableList()
         mutable[idx] = firstPart
@@ -185,7 +193,7 @@ object ClipSplitHelper {
             trimEndMs = splitSourceMs,
             volumeAutomation = clip.volumeAutomation.sliceForClip(0L, splitOffset),
             stems = clip.stems?.sliceForClip(0L, splitOffset)
-        )
+        ).withFadesForFirstPart(splitOffset)
         val secondPart = clip.copy(
             id = newEdiId(),
             startMs = clip.startMs + splitOffset,
@@ -193,7 +201,7 @@ object ClipSplitHelper {
             trimEndMs = safeTrimEnd,
             volumeAutomation = clip.volumeAutomation.sliceForClip(splitOffset, secondDuration),
             stems = clip.stems?.sliceForClip(splitOffset, secondDuration)
-        )
+        ).withFadesForLastPart(secondDuration)
 
         val mutable = state.audioClips.toMutableList()
         mutable[idx] = firstPart
@@ -258,30 +266,37 @@ object ClipSplitHelper {
             item.speedAutomation
         }
 
+        val rev = item.reversed && item.type == OverlayType.VIDEO
+        val trims = ReversePlaybackMath.splitTrims(safeTrimStart, safeTrimEnd, sourceSplitOffset, rev)
+
         val firstPart = item.copy(
-            trimStartMs = safeTrimStart,
-            trimEndMs = splitSourceMs,
+            trimStartMs = trims.firstTrimStartMs,
+            trimEndMs = trims.firstTrimEndMs,
             speedAutomation = firstSpeed,
             volumeAutomation = item.volumeAutomation.sliceForClip(0L, splitOffsetOut),
             stems = item.stems?.sliceForClip(0L, splitOffsetOut),
-            rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, splitOffsetOut),
+            rifeFrames = item.rifeFrames?.sliceForOutputRange(
+                ReversePlaybackMath.outputSliceStartMs(0L, splitOffsetOut, itemOutDur, rev), splitOffsetOut
+            ),
             relight = item.relight?.sliceForClip(0L, splitOffsetOut),
             transform = item.resolvedTransform().sliceForClip(0L, splitOffsetOut),
             animation = item.animation.copy(outType = OverlayInOutAnimType.NONE)
-        )
+        ).withFadesForFirstPart(splitOffsetOut)
         val secondPart = item.copy(
             id = newEdiId(),
             startMs = item.startMs + splitOffsetOut,
-            trimStartMs = splitSourceMs,
-            trimEndMs = safeTrimEnd,
+            trimStartMs = trims.secondTrimStartMs,
+            trimEndMs = trims.secondTrimEndMs,
             speedAutomation = secondSpeed,
             volumeAutomation = item.volumeAutomation.sliceForClip(splitOffsetOut, secondOutDuration),
             stems = item.stems?.sliceForClip(splitOffsetOut, secondOutDuration),
-            rifeFrames = item.rifeFrames?.sliceForOutputRange(splitOffsetOut, secondOutDuration),
+            rifeFrames = item.rifeFrames?.sliceForOutputRange(
+                ReversePlaybackMath.outputSliceStartMs(splitOffsetOut, secondOutDuration, itemOutDur, rev), secondOutDuration
+            ),
             relight = item.relight?.sliceForClip(splitOffsetOut, secondOutDuration),
             transform = item.resolvedTransform().sliceForClip(splitOffsetOut, secondOutDuration),
             animation = item.animation.copy(inType = OverlayInOutAnimType.NONE)
-        )
+        ).withFadesForLastPart(secondOutDuration)
 
         val updatedTracks = state.overlayTracks.map { t ->
             if (t.id == track.id) {
@@ -372,6 +387,17 @@ object ClipSplitHelper {
         }
     }
 
+    /** Source-offset slices re-expressed in playback order (mirrored and re-sorted for reversed clips). */
+    private fun toPlaybackOrder(slices: List<SpeechInterval>, rawDuration: Long, reversed: Boolean): List<SpeechInterval> {
+        if (!reversed) return slices
+        return slices
+            .map { seg ->
+                val (s, e) = ReversePlaybackMath.mirrorRange(seg.startMs, seg.endMs, rawDuration, true)
+                SpeechInterval(s, e)
+            }
+            .sortedBy { it.startMs }
+    }
+
     private fun buildNormalizedSourceSlices(
         rawDuration: Long,
         keepSourceRanges: List<SpeechInterval>,
@@ -429,9 +455,13 @@ object ClipSplitHelper {
         }
 
         val projMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
-        val newParts = slices.mapIndexed { partIdx, seg ->
-            val partTrimStart = safeTrimStart + seg.startMs
-            val partTrimEnd = safeTrimStart + seg.endMs
+        val rev = clip.reversed && clip.kind == MediaKind.VIDEO
+        val playbackSlices = toPlaybackOrder(slices, rawDuration, rev)
+        val totalOut = if (rev) clip.speedAutomation.mapSourceToOutputMs(rawDuration, rawDuration, projMult) else 0L
+        val newParts = playbackSlices.mapIndexed { partIdx, seg ->
+            val (srcStart, srcEnd) = ReversePlaybackMath.mirrorRange(seg.startMs, seg.endMs, rawDuration, rev)
+            val partTrimStart = safeTrimStart + srcStart
+            val partTrimEnd = safeTrimStart + srcEnd
             val partSrcDur = (partTrimEnd - partTrimStart).coerceAtLeast(40L)
             val outStart = if (clip.kind == MediaKind.VIDEO) {
                 clip.speedAutomation.mapSourceToOutputMs(seg.startMs, rawDuration, projMult)
@@ -450,10 +480,12 @@ object ClipSplitHelper {
                 } else clip.speedAutomation,
                 volumeAutomation = clip.volumeAutomation.sliceForClip(outStart, outDur),
                 stems = clip.stems?.sliceForClip(outStart, outDur),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(outStart, outDur),
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(
+                    ReversePlaybackMath.outputSliceStartMs(outStart, outDur, totalOut, rev), outDur
+                ),
                 relight = clip.relight?.sliceForClip(outStart, outDur),
                 reframe = clip.reframe?.sliceForClip(outStart, outDur)
-            )
+            ).withFadesForPart(partIdx, playbackSlices.size, outDur)
         }
 
         val mutable = state.mainClips.toMutableList()
@@ -504,7 +536,7 @@ object ClipSplitHelper {
                 trimEndMs = safeTrimStart + seg.endMs,
                 volumeAutomation = clip.volumeAutomation.sliceForClip(seg.startMs, partDur),
                 stems = clip.stems?.sliceForClip(seg.startMs, partDur)
-            )
+            ).withFadesForPart(partIdx, slices.size, partDur)
         }
 
         val mutable = state.audioClips.toMutableList()
@@ -546,9 +578,13 @@ object ClipSplitHelper {
 
         val projMult = if (state.projectSpeed.isIdentity()) 1.0f else state.projectSpeed.baseSpeed
         var cursorTimelineMs = item.startMs
-        val newParts = slices.mapIndexed { partIdx, seg ->
-            val partTrimStart = safeTrimStart + seg.startMs
-            val partTrimEnd = safeTrimStart + seg.endMs
+        val rev = item.reversed && item.type == OverlayType.VIDEO
+        val playbackSlices = toPlaybackOrder(slices, rawDuration, rev)
+        val totalOut = if (rev) item.speedAutomation.mapSourceToOutputMs(rawDuration, rawDuration, projMult) else 0L
+        val newParts = playbackSlices.mapIndexed { partIdx, seg ->
+            val (srcStart, srcEnd) = ReversePlaybackMath.mirrorRange(seg.startMs, seg.endMs, rawDuration, rev)
+            val partTrimStart = safeTrimStart + srcStart
+            val partTrimEnd = safeTrimStart + srcEnd
             val partSrcDur = (partTrimEnd - partTrimStart).coerceAtLeast(40L)
             val outStart = if (item.type == OverlayType.VIDEO) {
                 item.speedAutomation.mapSourceToOutputMs(seg.startMs, rawDuration, projMult)
@@ -570,9 +606,11 @@ object ClipSplitHelper {
                 } else item.speedAutomation,
                 volumeAutomation = item.volumeAutomation.sliceForClip(outStart, outDur),
                 stems = item.stems?.sliceForClip(outStart, outDur),
-                rifeFrames = item.rifeFrames?.sliceForOutputRange(outStart, outDur),
+                rifeFrames = item.rifeFrames?.sliceForOutputRange(
+                    ReversePlaybackMath.outputSliceStartMs(outStart, outDur, totalOut, rev), outDur
+                ),
                 relight = item.relight?.sliceForClip(outStart, outDur)
-            )
+            ).withFadesForPart(partIdx, playbackSlices.size, outDur)
         }
 
         val updatedTracks = state.overlayTracks.map { t ->

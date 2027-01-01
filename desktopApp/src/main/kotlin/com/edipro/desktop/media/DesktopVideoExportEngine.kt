@@ -610,6 +610,23 @@ object DesktopFrameCompositor {
                         g.clip = oldClip
                     }
                 }
+                ClipTransitionType.LUMA_DISSOLVE,
+                ClipTransitionType.CROSS_ZOOM,
+                ClipTransitionType.WHIP_LEFT,
+                ClipTransitionType.WHIP_RIGHT,
+                ClipTransitionType.FLIP_3D,
+                ClipTransitionType.WIPE_DIAGONAL,
+                ClipTransitionType.CLOCK_WIPE,
+                ClipTransitionType.BLINDS,
+                ClipTransitionType.HEART_IRIS,
+                ClipTransitionType.SPLIT_REVEAL,
+                ClipTransitionType.FILM_BURN,
+                ClipTransitionType.LIGHT_LEAK,
+                ClipTransitionType.PIXELATE,
+                ClipTransitionType.BLUR_DISSOLVE,
+                ClipTransitionType.SHAKE_CUT -> {
+                    DesktopTransitionFx.draw(g, frameA, frameB, w, h, type, p)
+                }
             }
         } finally {
             g.clip = oldClip

@@ -8,7 +8,8 @@ import kotlin.math.sin
 enum class TransitionCategory(val label: String) {
     BASICAS("Básicas"),
     MOVIMENTO("Movimento"),
-    ESTILIZADAS("Estilizadas")
+    ESTILIZADAS("Estilizadas"),
+    LUZ_EFEITO("Luz & Efeito")
 }
 
 enum class ClipTransitionType(
@@ -30,7 +31,22 @@ enum class ClipTransitionType(
     FLASH("Flash", TransitionCategory.ESTILIZADAS),
     GLITCH_RGB("Glitch RGB", TransitionCategory.ESTILIZADAS),
     WIPE_LEFT("Cortina →", TransitionCategory.ESTILIZADAS),
-    WIPE_CIRCLE("Íris Circular", TransitionCategory.ESTILIZADAS)
+    WIPE_CIRCLE("Íris Circular", TransitionCategory.ESTILIZADAS),
+    LUMA_DISSOLVE("Dissolver Luma", TransitionCategory.BASICAS),
+    CROSS_ZOOM("Zoom Desfocado", TransitionCategory.MOVIMENTO),
+    WHIP_LEFT("Chicote ←", TransitionCategory.MOVIMENTO),
+    WHIP_RIGHT("Chicote →", TransitionCategory.MOVIMENTO),
+    FLIP_3D("Giro 3D", TransitionCategory.MOVIMENTO),
+    WIPE_DIAGONAL("Cortina Diagonal", TransitionCategory.ESTILIZADAS),
+    CLOCK_WIPE("Relógio", TransitionCategory.ESTILIZADAS),
+    BLINDS("Persianas", TransitionCategory.ESTILIZADAS),
+    HEART_IRIS("Íris Coração", TransitionCategory.ESTILIZADAS),
+    SPLIT_REVEAL("Abrir ao Meio", TransitionCategory.ESTILIZADAS),
+    FILM_BURN("Queima de Filme", TransitionCategory.LUZ_EFEITO),
+    LIGHT_LEAK("Vazamento de Luz", TransitionCategory.LUZ_EFEITO),
+    PIXELATE("Pixelizar", TransitionCategory.LUZ_EFEITO),
+    BLUR_DISSOLVE("Desfoque", TransitionCategory.LUZ_EFEITO),
+    SHAKE_CUT("Tremor", TransitionCategory.LUZ_EFEITO)
 }
 
 data class ClipTransition(

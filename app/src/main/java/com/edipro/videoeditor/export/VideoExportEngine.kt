@@ -572,6 +572,7 @@ private class TimelineCompositeBitmapOverlay(
     private val videoRetrievers = mutableMapOf<String, MediaMetadataRetriever>()
     private val reusableBitmap = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
     private val reusableCanvas = Canvas(reusableBitmap)
+    private val extendedTransitions by lazy { AndroidTransitionRenderer(canvasWidth, canvasHeight) }
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         val timeMs = presentationTimeUs / 1000L
@@ -954,6 +955,21 @@ private class TimelineCompositeBitmapOverlay(
                     canvas.restore()
                 }
             }
+            ClipTransitionType.LUMA_DISSOLVE,
+            ClipTransitionType.CROSS_ZOOM,
+            ClipTransitionType.WHIP_LEFT,
+            ClipTransitionType.WHIP_RIGHT,
+            ClipTransitionType.FLIP_3D,
+            ClipTransitionType.WIPE_DIAGONAL,
+            ClipTransitionType.CLOCK_WIPE,
+            ClipTransitionType.BLINDS,
+            ClipTransitionType.HEART_IRIS,
+            ClipTransitionType.SPLIT_REVEAL,
+            ClipTransitionType.FILM_BURN,
+            ClipTransitionType.LIGHT_LEAK,
+            ClipTransitionType.PIXELATE,
+            ClipTransitionType.BLUR_DISSOLVE,
+            ClipTransitionType.SHAKE_CUT -> extendedTransitions.draw(canvas, frameA, frameB, type, p)
         }
     }
 

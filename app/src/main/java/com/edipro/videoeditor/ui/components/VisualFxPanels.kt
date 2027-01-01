@@ -146,17 +146,19 @@ fun VideoEffectsToolPanel(
         val fx = target.videoEffect
         Text("Alvo: ${target.label}", color = EdiColors.AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             VideoEffectCategory.entries.forEach { cat ->
                 val isSel = selectedCategory == cat
                 Box(
                     modifier = Modifier
-                        .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSel) EdiColors.AccentCyan.copy(alpha = 0.22f) else EdiColors.BgCard)
                         .border(0.8.dp, if (isSel) EdiColors.AccentCyan else EdiColors.BorderSubtle, RoundedCornerShape(8.dp))
                         .clickable { selectedCategory = cat }
-                        .padding(vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(cat.label, color = if (isSel) EdiColors.AccentCyan else EdiColors.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)

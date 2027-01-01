@@ -655,6 +655,16 @@ object VisualFxProcessor {
                 }
                 out
             }
+
+            VideoEffectType.NOIR_BW, VideoEffectType.SEPIA_VINTAGE, VideoEffectType.DUOTONE,
+            VideoEffectType.POP_ART, VideoEffectType.NEGATIVE, VideoEffectType.THERMAL_VISION,
+            VideoEffectType.NIGHT_VISION, VideoEffectType.FISHEYE, VideoEffectType.SWIRL,
+            VideoEffectType.WAVE_RIPPLE, VideoEffectType.KALEIDOSCOPE, VideoEffectType.ZOOM_BLUR,
+            VideoEffectType.MOTION_BLUR, VideoEffectType.PENCIL_SKETCH, VideoEffectType.COMIC_HALFTONE,
+            VideoEffectType.EMBOSS_RELIEF, VideoEffectType.PIXEL_ART, VideoEffectType.LIGHT_LEAK,
+            VideoEffectType.RAIN, VideoEffectType.SNOW, VideoEffectType.BOKEH_LIGHTS,
+            VideoEffectType.CRT_SCREEN, VideoEffectType.TILT_SHIFT ->
+                VisualFxExtraEffects.apply(config.type, srcArgb, width, height, intensity, speed, localTimeMs)
         }
     }
 

@@ -57,6 +57,9 @@ data class TrackSmoothingParams(
  */
 object TrackSmoothing {
 
+    /** Highest confidence a track point other than the clicked (seed) one gets in [buildTrackData]. */
+    const val NON_SEED_MAX_CONFIDENCE = 0.999f
+
     /** A merged track: samples sorted by time and the index of the seed (clicked) sample. */
     class MergedTrack(val samples: List<RawTrackSample>, val seedIndex: Int)
 
@@ -174,8 +177,10 @@ object TrackSmoothing {
 
     /**
      * Whole pipeline of a tracking job: merge, smooth, normalise. The reference size is the smoothed seed sample's
-     * size, so the emitter keeps its size at the clicked frame and [ParticleTrackResolver.referenceSampleIndex]
-     * finds the seed again.
+     * size, so the emitter keeps its size at the clicked frame, and the seed is the only point with a confidence of
+     * exactly 1 (the others are capped at [NON_SEED_MAX_CONFIDENCE]): [ParticleTrackResolver.referenceSampleIndex]
+     * then finds the seed again even when other samples have the very same size (an object that keeps its size),
+     * so the emitter's turn is 0 on the clicked frame.
      */
     fun buildTrackData(
         seed: RawTrackSample,
@@ -194,7 +199,14 @@ object TrackSmoothing {
     ): ParticleTrackData {
         val merged = merge(seed, backward, forward)
         val smoothed = smooth(merged, frameW, frameH, params)
-        val points = toTrackPoints(smoothed, frameW, frameH)
+        val seedIndex = smoothed.seedIndex
+        val points = toTrackPoints(smoothed, frameW, frameH).mapIndexed { i, p ->
+            when {
+                i == seedIndex -> p.copy(confidence = 1f)
+                p.confidence > NON_SEED_MAX_CONFIDENCE -> p.copy(confidence = NON_SEED_MAX_CONFIDENCE)
+                else -> p
+            }
+        }
         val short = min(frameW, frameH).coerceAtLeast(1).toFloat()
         val refSize = smoothed.samples.getOrNull(smoothed.seedIndex)?.size?.div(short) ?: (seed.size / short)
         return ParticleTrackData(

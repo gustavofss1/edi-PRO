@@ -1,6 +1,7 @@
 package com.edipro.videoeditor.ai
 
 import com.edipro.videoeditor.model.Affine2D
+import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.ClipFadeMath
 import com.edipro.videoeditor.model.ClipPlacement
 import com.edipro.videoeditor.model.ClipPlacementMath
@@ -16,9 +17,23 @@ import com.edipro.videoeditor.model.ParticleEmitterPose
 import com.edipro.videoeditor.model.ParticleTrackData
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.ReversePlaybackMath
+import com.edipro.videoeditor.model.SpeedAutomation
+import com.edipro.videoeditor.model.TransitionFrame
+import com.edipro.videoeditor.model.TransitionFrames
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToLong
+import kotlin.math.sin
 
-/** Tracked object on the canvas at one instant: centre in canvas px, size factor, on-screen angle, confidence. */
+/**
+ * Tracked object on the canvas at one instant: centre in canvas px, on-screen size factor, on-screen angle, confidence.
+ *
+ * [scale] is how much bigger the object looks than on the reference (click) frame: the tracked size change times the
+ * zoom of the clip itself since then (pose and animation keyframes, Auto-Reframe, transition); 1 without
+ * [ParticleTrackData.followScale].
+ */
 data class TrackedAnchor(val x: Float, val y: Float, val scale: Float, val angleDeg: Float, val confidence: Float)
 
 /** Result of the click-to-track pick: the clip under the click and the clicked spot in its media. */
@@ -42,10 +57,16 @@ data class PickedTarget(
  * Timing is the desktop compositor's (`DesktopVideoExportEngine.renderCompositeFrame`, `renderMainClipBufferedImage`,
  * `drawOverlay`): the media time shown by a clip comes from its speed automation (with project speed), reverse and
  * trims; during a transition both clips use their clamped local times; Auto-Reframe is looked up at
- * [ReversePlaybackMath.reframeLookupMs]. Placement is [ClipPlacementMath] (crop/flip/turns → FILL/FIT/reframe → pose,
- * or the overlay 45 % box and animation), including the "Tremor Câmera" content motion.
+ * [ReversePlaybackMath.reframeLookupMs]. `honourReverse = false` gives the android export's timing instead, which
+ * plays every clip forwards (it defaults to `pixelSnap`, the flag that already tells the two renderers apart).
  *
- * Everything here is pure and thread-safe; a call costs a few microseconds.
+ * Placement is [ClipPlacementMath] (crop/flip/turns → FILL/FIT/reframe → pose, or the overlay 45 % box and animation,
+ * including the "Tremor Câmera" content motion) and, during a main-track transition, the move, zoom, spin, flip or
+ * slicing of the clip's whole frame by the transition ([ClipPlacementMath.transitionFrames]).
+ *
+ * Everything here is pure and thread-safe. The timeline of a project (clip starts, speed curves, transition windows)
+ * is indexed once per [ProjectState] instance, and emitter poses are memoised per emitter, so the particle
+ * simulation's per-particle callbacks cost well under a microsecond once warm.
  */
 object ParticleTrackResolver {
 
@@ -55,33 +76,75 @@ object ParticleTrackResolver {
     /** A masked-out spot (coverage below this) is not pickable: the click goes to what is visible there. */
     const val PICK_MIN_MASK_COVERAGE = 0.5f
 
+    /** A spot of the picture with less alpha than this (cutout, chroma key, transparent PNG) lets the click through. */
+    const val PICK_MIN_ALPHA = 0.5f
+
+    /**
+     * An overlay drawn with less opacity than this, or with a blend mode other than normal (a light leak, a texture,
+     * a glow), is picked only when there is nothing solid under the click.
+     */
+    const val PICK_MIN_OVERLAY_OPACITY = 0.35f
+
+    /** During a transition, a clip that makes up less than this share of the clicked pixel is not picked. */
+    const val PICK_MIN_TRANSITION_SHARE = 0.05f
+
+    /** The clip's own zoom since the reference frame is kept inside this range (a layer popping in from scale 0). */
+    private const val MIN_LAYER_ZOOM = 0.05
+    private const val MAX_LAYER_ZOOM = 20.0
+
     // ------------------------------------------------------------------------------------------------
     // Timing and placement of the clips on screen (public so renderers and the tracking job share them)
     // ------------------------------------------------------------------------------------------------
 
-    /** Media time (ms in the file) a main clip shows at [localMs] after its start, exactly as the desktop decodes it. */
-    fun mainClipSourceTimeMs(project: ProjectState, clip: MainClip, clipStartMs: Long, localMs: Long): Long {
+    /**
+     * Media time (ms in the file) a main clip shows at [localMs] after its start, exactly as the desktop decodes it;
+     * with [honourReverse] = false, as the android export decodes it (forwards, even for a reversed clip).
+     */
+    fun mainClipSourceTimeMs(
+        project: ProjectState,
+        clip: MainClip,
+        clipStartMs: Long,
+        localMs: Long,
+        honourReverse: Boolean = true
+    ): Long {
         if (clip.kind != MediaKind.VIDEO) return clip.trimStartMs
-        val srcOff = ReversePlaybackMath.sourceOffsetMs(
-            project.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs),
-            clip.rawTrimDurationMs,
-            clip.reversed
-        )
-        return ReversePlaybackMath.frameSampleTimeMs(clip.trimStartMs, clip.trimEndMs, srcOff, clip.reversed)
+        val progress = project.mapOutputToSourceOffsetMs(clip.speedAutomation, clip.rawTrimDurationMs, clipStartMs, localMs)
+        return shownSourceTimeMs(progress, clip.rawTrimDurationMs, clip.trimStartMs, clip.trimEndMs, clip.reversed, honourReverse)
     }
 
-    /** Media time an overlay video shows at [localMs] after the item start (an image returns its trim start). */
-    fun overlaySourceTimeMs(project: ProjectState, item: OverlayItem, localMs: Long): Long {
+    /**
+     * Media time an overlay video shows at [localMs] after the item start (an image returns its trim start); with
+     * [honourReverse] = false, as the android export decodes it (forwards).
+     */
+    fun overlaySourceTimeMs(project: ProjectState, item: OverlayItem, localMs: Long, honourReverse: Boolean = true): Long {
         if (item.type != OverlayType.VIDEO) return item.trimStartMs
-        val srcOff = ReversePlaybackMath.sourceOffsetMs(
-            project.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs),
-            item.rawTrimDurationMs,
-            item.reversed
-        )
-        return ReversePlaybackMath.frameSampleTimeMs(item.trimStartMs, item.trimEndMs, srcOff, item.reversed)
+        val progress = project.mapOutputToSourceOffsetMs(item.speedAutomation, item.rawTrimDurationMs, item.startMs, localMs)
+        return shownSourceTimeMs(progress, item.rawTrimDurationMs, item.trimStartMs, item.trimEndMs, item.reversed, honourReverse)
     }
 
-    /** Placement of a main clip at [localMs] (pose, Auto-Reframe at its lookup time, canvas fit, camera shake). */
+    /** Media time shown for playback progress [progressOffsetMs] (source ms from the trim start, in playback order). */
+    private fun shownSourceTimeMs(
+        progressOffsetMs: Long,
+        rawDurationMs: Long,
+        trimStartMs: Long,
+        trimEndMs: Long,
+        reversed: Boolean,
+        honourReverse: Boolean
+    ): Long {
+        if (honourReverse) {
+            val srcOff = ReversePlaybackMath.sourceOffsetMs(progressOffsetMs, rawDurationMs, reversed)
+            return ReversePlaybackMath.frameSampleTimeMs(trimStartMs, trimEndMs, srcOff, reversed)
+        }
+        // VideoExportEngine (android): `safeMin + srcOffsetMs` inside the trim, for every clip.
+        val safeMin = minOf(trimStartMs, trimEndMs).coerceAtLeast(0L)
+        val safeMax = maxOf(trimStartMs, trimEndMs).coerceAtLeast(safeMin)
+        return (safeMin + progressOffsetMs).coerceIn(safeMin, safeMax)
+    }
+
+    /**
+     * Placement of a main clip at [localMs] (pose, Auto-Reframe at its lookup time, canvas fit, camera shake). The
+     * android export ([honourReverse] = false) evaluates Auto-Reframe at [localMs] itself.
+     */
     fun mainClipPlacement(
         project: ProjectState,
         clip: MainClip,
@@ -91,12 +154,37 @@ object ParticleTrackResolver {
         sourceH: Int,
         canvasW: Int,
         canvasH: Int,
-        pixelSnap: Boolean
+        pixelSnap: Boolean,
+        honourReverse: Boolean = pixelSnap
+    ): ClipPlacement = mainPlacement(project, clip, clipStartMs, localMs, null, sourceW, sourceH, canvasW, canvasH, pixelSnap, honourReverse)
+
+    private fun mainPlacement(
+        project: ProjectState,
+        clip: MainClip,
+        clipStartMs: Long,
+        localMs: Long,
+        progressMap: SourceMap?,
+        sourceW: Int,
+        sourceH: Int,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        honourReverse: Boolean
     ): ClipPlacement {
         val pose = clip.evaluateTransformAt(localMs)
-        val reframe = clip.reframe?.takeIf { it.isMeaningful() }?.evaluateAt(
-            ReversePlaybackMath.reframeLookupMs(project, clip, clipStartMs, localMs)
-        )
+        val reframe = clip.reframe?.takeIf { it.isMeaningful() }?.let { rf ->
+            val lookup = when {
+                !honourReverse -> localMs
+                progressMap != null && clip.reversed && clip.kind == MediaKind.VIDEO -> {
+                    // ReversePlaybackMath.forwardLookupMs, with the indexed speed curve.
+                    val raw = clip.rawTrimDurationMs
+                    val src = ReversePlaybackMath.sourceOffsetMs(progressMap.offsetMs(localMs), raw, true)
+                    clip.speedAutomation.mapSourceToOutputMs(src, raw, project.projectSpeed.baseSpeed)
+                }
+                else -> ReversePlaybackMath.reframeLookupMs(project, clip, clipStartMs, localMs)
+            }
+            rf.evaluateAt(lookup)
+        }
         return ClipPlacementMath.mainClip(
             sourceW = sourceW,
             sourceH = sourceH,
@@ -121,11 +209,21 @@ object ParticleTrackResolver {
         canvasW: Int,
         canvasH: Int,
         pixelSnap: Boolean
+    ): ClipPlacement = overlayPlacement(item, project.effectiveDurationMs(item), localMs, sourceW, sourceH, canvasW, canvasH, pixelSnap)
+
+    private fun overlayPlacement(
+        item: OverlayItem,
+        effectiveDurationMs: Long,
+        localMs: Long,
+        sourceW: Int,
+        sourceH: Int,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean
     ): ClipPlacement {
-        val effDur = project.effectiveDurationMs(item)
-        val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, effDur)
+        val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, effectiveDurationMs)
         val pose = item.evaluateTransformAt(localMs)
-        val fade = ClipFadeMath.videoFadeAlpha(localMs, effDur, item.videoFadeInMs, item.videoFadeOutMs)
+        val fade = ClipFadeMath.videoFadeAlpha(localMs, effectiveDurationMs, item.videoFadeInMs, item.videoFadeOutMs)
         return ClipPlacementMath.overlayMedia(
             sourceW = sourceW,
             sourceH = sourceH,
@@ -139,116 +237,478 @@ object ParticleTrackResolver {
         )
     }
 
-    /** One video/image clip on screen at a project time. */
-    private class ActiveMedia(
-        val clipId: String,
-        val isOverlay: Boolean,
-        val uri: String?,
-        val isVideo: Boolean,
-        val localMs: Long,
-        val sourceTimeMs: Long,
-        val trimStartMs: Long,
-        val trimEndMs: Long,
-        val mask: MaskConfig,
-        val contentTransform: Affine2D?,
-        private val mainClip: MainClip?,
-        private val clipStartMs: Long,
-        private val overlay: OverlayItem?
+    // ------------------------------------------------------------------------------------------------
+    // Timeline index (one per ProjectState instance)
+    // ------------------------------------------------------------------------------------------------
+
+    /**
+     * `ProjectState.mapOutputToSourceOffsetMs` for one clip, bit for bit: the same integration steps, accumulated once
+     * (the function walks them from the start on every call).
+     */
+    private class SourceMap(
+        private val safeSrc: Long,
+        /** Constant speed (clip × project) when there is no curve to integrate. */
+        private val speed: Float,
+        private val stepSrc: Double,
+        /** Output ms before step i (`acc[0] = 0`), exactly as the loop accumulates them; null for a constant speed. */
+        private val acc: DoubleArray?,
+        private val seg: DoubleArray?
     ) {
-        fun placement(project: ProjectState, sourceW: Int, sourceH: Int, canvasW: Int, canvasH: Int, pixelSnap: Boolean): ClipPlacement =
-            if (overlay != null) {
-                overlayPlacement(project, overlay, localMs, sourceW, sourceH, canvasW, canvasH, pixelSnap)
-            } else {
-                mainClipPlacement(project, mainClip!!, clipStartMs, localMs, sourceW, sourceH, canvasW, canvasH, pixelSnap)
+        fun offsetMs(localOutputMs: Long): Long {
+            val safeOut = localOutputMs.coerceAtLeast(0L)
+            val acc = acc
+            val seg = seg
+            if (acc == null || seg == null) {
+                return (safeOut.toDouble() * speed.toDouble()).roundToLong().coerceIn(0L, safeSrc)
             }
+            val target = safeOut.toDouble()
+            val steps = seg.size
+            // The loop returns at the first step i with acc[i] + seg[i] (= acc[i + 1]) >= target.
+            if (acc[steps] < target) return safeSrc
+            var lo = 1
+            var hi = steps
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (acc[mid] >= target) hi = mid else lo = mid + 1
+            }
+            val i = lo - 1
+            val frac = ((target - acc[i]) / seg[i]).coerceIn(0.0, 1.0)
+            return ((i + frac) * stepSrc).roundToLong().coerceIn(0L, safeSrc)
+        }
+    }
+
+    private fun sourceMap(project: ProjectState, speed: SpeedAutomation, rawDurationMs: Long, clipStartMs: Long): SourceMap {
+        val safeSrc = rawDurationMs.coerceAtLeast(40L)
+        val projectSpeed = project.projectSpeed
+        val steps = 120
+        val stepSrc = safeSrc.toDouble() / steps.toDouble()
+        val acc = DoubleArray(steps + 1)
+        val seg = DoubleArray(steps)
+        var accOut = 0.0
+        if (projectSpeed.isIdentity() || projectSpeed.keyframes.isEmpty()) {
+            // SpeedAutomation.mapOutputToSourceMs with the project speed as multiplier.
+            val multiplier = if (projectSpeed.isIdentity()) 1.0f else projectSpeed.baseSpeed
+            val mult = multiplier.coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+            if (speed.keyframes.isEmpty()) {
+                val s = (speed.baseSpeed * mult).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+                return SourceMap(safeSrc, s, stepSrc, null, null)
+            }
+            for (i in 0 until steps) {
+                val midSrc = ((i + 0.5) * stepSrc).roundToLong()
+                val s = (speed.evaluateSpeedAtSource(midSrc) * mult).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+                val segOut = stepSrc / s.toDouble()
+                acc[i] = accOut
+                seg[i] = segOut
+                accOut += segOut
+            }
+        } else {
+            // The composite clip × project speed curve of ProjectState.mapOutputToSourceOffsetMs.
+            for (i in 0 until steps) {
+                val midSrc = ((i + 0.5) * stepSrc).toLong()
+                val cSpeed = speed.evaluateSpeedAtSource(midSrc)
+                val pSpeed = projectSpeed.evaluateSpeedAtSource(clipStartMs + accOut.toLong())
+                val s = (cSpeed * pSpeed).coerceIn(SpeedAutomation.MIN_SPEED, SpeedAutomation.MAX_SPEED)
+                val segOut = stepSrc / s.toDouble()
+                acc[i] = accOut
+                seg[i] = segOut
+                accOut += segOut
+            }
+        }
+        acc[steps] = accOut
+        return SourceMap(safeSrc, 1f, stepSrc, acc, seg)
+    }
+
+    /** What the reference (click) frame of a track looked like on screen, for one target clip and render setup. */
+    private class ReferenceData(
+        val target: Any,
+        val tracking: ParticleTrackData,
+        val canvasW: Int,
+        val canvasH: Int,
+        val pixelSnap: Boolean,
+        val honourReverse: Boolean,
+        val pxPerSourcePx: Double,
+        val canvasAngleDeg: Double
+    )
+
+    /**
+     * Clip starts and durations, transition windows and overlay intervals of one [ProjectState], computed with the
+     * same functions as `activeMainClipAt`, `activeTransitionAt` and `activeOverlaysAt` (the tests check every
+     * millisecond against them), plus the clips' speed curves.
+     */
+    private class TimelineIndex(val project: ProjectState) {
+        val clips: List<MainClip> = project.mainClips
+        val starts: LongArray
+        val durations: LongArray
+        private val sameAsLast: BooleanArray
+        private val trFrom: IntArray
+        private val trStart: LongArray
+        private val trEnd: LongArray
+        /** Running maximum of [trEnd]: sorted, so the first window still open at t is found by bisection. */
+        private val trMaxEnd: LongArray
+        /** Overlays of the visible tracks in draw order (bottom first). */
+        val overlays: Array<OverlayItem>
+        val overlayStarts: LongArray
+        val overlayDurations: LongArray
+        private val overlayEnds: LongArray
+        private val mainMaps: Array<SourceMap?>
+        private val overlayMaps: Array<SourceMap?>
+        val referenceSlots = arrayOfNulls<ReferenceData>(4)
+        var referenceNext = 0
+
+        init {
+            val n = clips.size
+            starts = LongArray(n)
+            durations = LongArray(n)
+            sameAsLast = BooleanArray(n)
+            val last = clips.lastOrNull()
+            var cursor = 0L
+            for (i in 0 until n) {
+                val d = project.effectiveDurationMs(clips[i], cursor)
+                starts[i] = cursor
+                durations[i] = d
+                sameAsLast[i] = clips[i] == last
+                cursor += d
+            }
+            val from = ArrayList<Int>()
+            val winStarts = ArrayList<Long>()
+            val winEnds = ArrayList<Long>()
+            for (i in 0 until n - 1) {
+                val tr = clips[i].transitionOut ?: continue
+                if (!tr.isActive()) continue
+                val fromDur = durations[i]
+                val cutMs = starts[i] + fromDur
+                val toDur = durations[i + 1]
+                val maxHalf = (minOf(fromDur, toDur) - 10L).coerceAtLeast(10L)
+                val half = (tr.durationMs / 2L).coerceAtMost(maxHalf).coerceAtLeast(10L)
+                val winStart = (cutMs - half).coerceAtLeast(0L)
+                val winEnd = cutMs + half
+                if (winEnd > winStart) {
+                    from.add(i)
+                    winStarts.add(winStart)
+                    winEnds.add(winEnd)
+                }
+            }
+            trFrom = IntArray(from.size) { from[it] }
+            trStart = LongArray(from.size) { winStarts[it] }
+            trEnd = LongArray(from.size) { winEnds[it] }
+            trMaxEnd = LongArray(from.size)
+            var maxEnd = Long.MIN_VALUE
+            for (k in trEnd.indices) {
+                maxEnd = maxOf(maxEnd, trEnd[k])
+                trMaxEnd[k] = maxEnd
+            }
+
+            val items = ArrayList<OverlayItem>()
+            for (track in project.overlayTracks) {
+                if (!track.isVisible) continue
+                items.addAll(track.items)
+            }
+            overlays = items.toTypedArray()
+            overlayStarts = LongArray(overlays.size) { overlays[it].startMs }
+            overlayDurations = LongArray(overlays.size) { project.effectiveDurationMs(overlays[it]) }
+            overlayEnds = LongArray(overlays.size) { overlayStarts[it] + overlayDurations[it] }
+            mainMaps = arrayOfNulls(n)
+            overlayMaps = arrayOfNulls(overlays.size)
+        }
+
+        /** Index of `activeMainClipAt(t)`, or -1. */
+        fun mainClipIndexAt(t: Long): Int {
+            val n = starts.size
+            if (n == 0) return -1
+            var lo = 0
+            var hi = n - 1
+            var found = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (starts[mid] <= t) {
+                    found = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (found >= 0 && t < starts[found] + durations[found]) {
+                // activeMainClipAt returns a clip equal to the last one at its end instant before the next clip.
+                val prev = found - 1
+                if (prev >= 0 && sameAsLast[prev] && t == starts[prev] + durations[prev]) return prev
+                return found
+            }
+            val lastEnd = starts[n - 1] + durations[n - 1]
+            return if (t == lastEnd && lastEnd > 0L) n - 1 else -1
+        }
+
+        /** Slot of `activeTransitionAt(t)` in the window arrays, or -1. */
+        fun transitionAt(t: Long): Int {
+            var lo = 0
+            var hi = trStart.size - 1
+            var k = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (trStart[mid] <= t) {
+                    k = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (k < 0) return -1
+            // activeTransitionAt returns the first window holding t: among those starting at or before t (0..k),
+            // the first one still open at t, i.e. the first whose running maximum end passes t.
+            lo = 0
+            hi = k
+            var first = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (trMaxEnd[mid] > t) {
+                    first = mid
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
+            }
+            return first
+        }
+
+        fun transitionFromIndex(slot: Int): Int = trFrom[slot]
+
+        fun transitionProgress(slot: Int, t: Long): Float =
+            ((t - trStart[slot]).toFloat() / (trEnd[slot] - trStart[slot]).toFloat()).coerceIn(0f, 1f)
+
+        fun overlayActiveAt(j: Int, t: Long): Boolean = t >= overlayStarts[j] && t < overlayEnds[j]
+
+        fun mainMap(i: Int): SourceMap = mainMaps[i] ?: sourceMap(
+            project, clips[i].speedAutomation, clips[i].rawTrimDurationMs, starts[i]
+        ).also { mainMaps[i] = it }
+
+        fun overlayMap(j: Int): SourceMap = overlayMaps[j] ?: sourceMap(
+            project, overlays[j].speedAutomation, overlays[j].rawTrimDurationMs, overlays[j].startMs
+        ).also { overlayMaps[j] = it }
+    }
+
+    // Test hooks: what the index answers, to check it against the ProjectState functions it replaces.
+
+    internal fun indexedMainClipAt(project: ProjectState, timeMs: Long): Pair<MainClip, Long>? {
+        val index = timelineIndex(project)
+        val i = index.mainClipIndexAt(timeMs)
+        return if (i < 0) null else index.clips[i] to index.starts[i]
+    }
+
+    /** (index of the outgoing clip, progress) of the transition at [timeMs], or null. */
+    internal fun indexedTransitionAt(project: ProjectState, timeMs: Long): Pair<Int, Float>? {
+        val index = timelineIndex(project)
+        val slot = index.transitionAt(timeMs)
+        return if (slot < 0) null else index.transitionFromIndex(slot) to index.transitionProgress(slot, timeMs)
+    }
+
+    internal fun indexedOverlaysAt(project: ProjectState, timeMs: Long): List<OverlayItem> {
+        val index = timelineIndex(project)
+        return index.overlays.indices.filter { index.overlayActiveAt(it, timeMs) }.map { index.overlays[it] }
+    }
+
+    internal fun indexedMainSourceOffsetMs(project: ProjectState, clipIndex: Int, localMs: Long): Long =
+        timelineIndex(project).mainMap(clipIndex).offsetMs(localMs)
+
+    internal fun indexedOverlaySourceOffsetMs(project: ProjectState, overlayIndex: Int, localMs: Long): Long =
+        timelineIndex(project).overlayMap(overlayIndex).offsetMs(localMs)
+
+    private val indexSlots = arrayOfNulls<TimelineIndex>(4)
+    private var indexNext = 0
+
+    /** The index of [project] (by identity: a ProjectState is immutable). Racy but safe: entries are immutable. */
+    private fun timelineIndex(project: ProjectState): TimelineIndex {
+        for (slot in indexSlots) {
+            if (slot != null && slot.project === project) return slot
+        }
+        val built = TimelineIndex(project)
+        indexSlots[indexNext and 3] = built
+        indexNext++
+        return built
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // Clips on screen
+    // ------------------------------------------------------------------------------------------------
+
+    /** One video/image clip on screen at a project time; [frame] is its transition frame during a transition. */
+    private class Media(
+        val index: TimelineIndex,
+        private val mainIndex: Int,
+        private val overlayIndex: Int,
+        val localMs: Long,
+        val frame: TransitionFrame?
+    ) {
+        val clip: MainClip? = if (mainIndex >= 0) index.clips[mainIndex] else null
+        val overlay: OverlayItem? = if (overlayIndex >= 0) index.overlays[overlayIndex] else null
+        val isOverlay: Boolean get() = overlay != null
+        val target: Any get() = overlay ?: clip!!
+        val clipId: String get() = overlay?.id ?: clip!!.id
+        val uri: String? get() = overlay?.uriString ?: clip?.uriString
+        val isVideo: Boolean get() = overlay?.let { it.type == OverlayType.VIDEO } ?: (clip!!.kind == MediaKind.VIDEO)
+        val reversed: Boolean get() = overlay?.reversed ?: clip!!.reversed
+        val trimStartMs: Long get() = overlay?.trimStartMs ?: clip!!.trimStartMs
+        val trimEndMs: Long get() = overlay?.trimEndMs ?: clip!!.trimEndMs
+        val mask: MaskConfig get() = overlay?.mask ?: clip!!.mask
+        val durationMs: Long get() = if (overlay != null) index.overlayDurations[overlayIndex] else index.durations[mainIndex]
+
+        fun contentTransform(): Affine2D? =
+            ClipPlacementMath.cameraShakeTransform(overlay?.videoEffect ?: clip!!.videoEffect, localMs)
+
+        fun sourceTimeAt(local: Long, honourReverse: Boolean): Long {
+            val o = overlay
+            if (o != null) {
+                if (o.type != OverlayType.VIDEO) return o.trimStartMs
+                val progress = index.overlayMap(overlayIndex).offsetMs(local)
+                return shownSourceTimeMs(progress, o.rawTrimDurationMs, o.trimStartMs, o.trimEndMs, o.reversed, honourReverse)
+            }
+            val c = clip!!
+            if (c.kind != MediaKind.VIDEO) return c.trimStartMs
+            val progress = index.mainMap(mainIndex).offsetMs(local)
+            return shownSourceTimeMs(progress, c.rawTrimDurationMs, c.trimStartMs, c.trimEndMs, c.reversed, honourReverse)
+        }
+
+        fun sourceTimeMs(honourReverse: Boolean): Long = sourceTimeAt(localMs, honourReverse)
+
+        /** The clip's own placement at [local] (before any transition move). */
+        fun placementAt(local: Long, sw: Int, sh: Int, canvasW: Int, canvasH: Int, pixelSnap: Boolean, honourReverse: Boolean): ClipPlacement {
+            val o = overlay
+            if (o != null) return overlayPlacement(o, index.overlayDurations[overlayIndex], local, sw, sh, canvasW, canvasH, pixelSnap)
+            val c = clip!!
+            val map = if (c.kind == MediaKind.VIDEO) index.mainMap(mainIndex) else null
+            return mainPlacement(index.project, c, index.starts[mainIndex], local, map, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
+        }
+
+        fun placement(sw: Int, sh: Int, canvasW: Int, canvasH: Int, pixelSnap: Boolean, honourReverse: Boolean): ClipPlacement =
+            placementAt(localMs, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
 
         /**
          * Whether the clip counts as on screen for tracking. A main clip: the renderer draws it (its pose neither
-         * hides nor shrinks it away). An overlay: its own pose neither hides nor shrinks it away. Its in/out
-         * animation and video fade only reveal or hide it for a moment (alpha or scale near 0 on its first and last
-         * frames, which the renderer skips), so the emitter keeps following the layer through them instead of
-         * jumping to its static pose for those frames.
+         * hides nor shrinks it away, and a transition shows its frame). An overlay: its own pose neither hides nor
+         * shrinks it away. Its in/out animation and video fade only reveal or hide it for a moment (alpha or scale
+         * near 0 on its first and last frames, which the renderer skips), so the emitter keeps following the layer
+         * through them instead of jumping to its static pose for those frames; a transition fading or revealing a
+         * main clip counts the same way.
          */
         fun onScreenForTracking(placement: ClipPlacement): Boolean {
-            val item = overlay ?: return placement.visible
+            val item = overlay ?: return placement.visible && (frame?.drawn ?: true)
             val pose = item.evaluateTransformAt(localMs)
             return pose.opacity > 0.005f && pose.scale > 0.015f
         }
+
+        /** Overlay drawn solid enough to take a click (opacity and blend mode); main clips always are. */
+        fun solidForPick(): Boolean {
+            val item = overlay ?: return true
+            if (item.blendMode != BlendModeType.NORMAL) return false
+            val dur = index.overlayDurations[overlayIndex]
+            val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, dur)
+            val fade = ClipFadeMath.videoFadeAlpha(localMs, dur, item.videoFadeInMs, item.videoFadeOutMs)
+            val alpha = item.evaluateTransformAt(localMs).opacity * anim.alphaMul * fade
+            return alpha >= PICK_MIN_OVERLAY_OPACITY
+        }
+
+        /** Largest shown u (0..1 across the picture) the overlay's wipe-in animation has revealed; 1 = all of it. */
+        fun revealedU(): Double {
+            val item = overlay ?: return 1.0
+            val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, index.overlayDurations[overlayIndex])
+            val f = anim.revealFraction
+            if (f >= 0.999f) return 1.0
+            // OverlayFxPixels.revealFromLeftPremultiplied: edge at f * (1 + feather), feather about 8 % of the width;
+            // a pixel is at least half revealed up to edge - feather / 2.
+            return f * 1.08 - 0.04
+        }
+
+        /**
+         * First local time this clip shows media time [sourceMs] (the shown time only moves one way: forwards, or
+         * backwards for a reversed clip); the nearest end when it never does. 0 for an image.
+         */
+        fun referenceLocalMs(sourceMs: Long, honourReverse: Boolean): Long {
+            if (!isVideo) return 0L
+            val last = (durationMs - 1L).coerceAtLeast(0L)
+            val backwards = honourReverse && reversed
+            fun reached(l: Long): Boolean {
+                val s = sourceTimeAt(l, honourReverse)
+                return if (backwards) s <= sourceMs else s >= sourceMs
+            }
+            if (!reached(last)) return last
+            var lo = 0L
+            var hi = last
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (reached(mid)) hi = mid else lo = mid + 1
+            }
+            return lo
+        }
     }
 
-    private fun mainMedia(project: ProjectState, clip: MainClip, clipStartMs: Long, localMs: Long): ActiveMedia =
-        ActiveMedia(
-            clipId = clip.id,
-            isOverlay = false,
-            uri = clip.uriString,
-            isVideo = clip.kind == MediaKind.VIDEO,
-            localMs = localMs,
-            sourceTimeMs = mainClipSourceTimeMs(project, clip, clipStartMs, localMs),
-            trimStartMs = clip.trimStartMs,
-            trimEndMs = clip.trimEndMs,
-            mask = clip.mask,
-            contentTransform = ClipPlacementMath.cameraShakeTransform(clip.videoEffect, localMs),
-            mainClip = clip,
-            clipStartMs = clipStartMs,
-            overlay = null
+    private fun isPickableOverlay(item: OverlayItem): Boolean =
+        (item.type == OverlayType.IMAGE || item.type == OverlayType.VIDEO) && !item.uriString.isNullOrBlank()
+
+    /** Both clips of the transition in window [slot] at [t], with their clamped local times and frames. */
+    private class TransitionMedia(val outgoing: Media, val incoming: Media, val frames: TransitionFrames, val progress: Float)
+
+    private fun transitionMedia(index: TimelineIndex, slot: Int, t: Long, canvasW: Int, canvasH: Int, pixelSnap: Boolean): TransitionMedia {
+        val i = index.transitionFromIndex(slot)
+        val progress = index.transitionProgress(slot, t)
+        val localA = (t - index.starts[i]).coerceIn(0L, (index.durations[i] - 1L).coerceAtLeast(0L))
+        val localB = (t - index.starts[i + 1]).coerceIn(0L, (index.durations[i + 1] - 1L).coerceAtLeast(0L))
+        val frames = ClipPlacementMath.transitionFrames(index.clips[i].transitionOut!!.type, progress, canvasW, canvasH, pixelSnap)
+        return TransitionMedia(
+            outgoing = Media(index, i, -1, localA, frames.outgoing),
+            incoming = Media(index, i + 1, -1, localB, frames.incoming),
+            frames = frames,
+            progress = progress
         )
-
-    /** Main clips on screen at [timeMs]: the dominant one first (during a transition, the other one second). */
-    private fun activeMainMedia(project: ProjectState, timeMs: Long): List<ActiveMedia> {
-        val tr = project.activeTransitionAt(timeMs)
-        if (tr != null) {
-            val localA = (timeMs - tr.fromClipStartMs).coerceIn(0L, (tr.fromClipDurationMs - 1L).coerceAtLeast(0L))
-            val localB = (timeMs - tr.toClipStartMs).coerceIn(0L, (tr.toClipDurationMs - 1L).coerceAtLeast(0L))
-            val a = mainMedia(project, tr.fromClip, tr.fromClipStartMs, localA)
-            val b = mainMedia(project, tr.toClip, tr.toClipStartMs, localB)
-            return if (tr.progress < 0.5f) listOf(a, b) else listOf(b, a)
-        }
-        val active = project.activeMainClipAt(timeMs) ?: return emptyList()
-        val localMs = (timeMs - active.second).coerceAtLeast(0L)
-        return listOf(mainMedia(project, active.first, active.second, localMs))
     }
 
-    /** Overlay media (IMAGE/VIDEO with a uri) on screen at [timeMs], topmost first. */
-    private fun activeOverlayMedia(project: ProjectState, timeMs: Long, excludeId: String?): List<ActiveMedia> {
-        val out = ArrayList<ActiveMedia>()
-        val active = project.activeOverlaysAt(timeMs)
-        for (i in active.indices.reversed()) {
-            val item = active[i].second
-            if (item.id == excludeId) continue
-            if (item.type != OverlayType.IMAGE && item.type != OverlayType.VIDEO) continue
-            val uri = item.uriString?.takeIf { it.isNotBlank() } ?: continue
-            val localMs = (timeMs - item.startMs).coerceAtLeast(0L)
-            out.add(
-                ActiveMedia(
-                    clipId = item.id,
-                    isOverlay = true,
-                    uri = uri,
-                    isVideo = item.type == OverlayType.VIDEO,
-                    localMs = localMs,
-                    sourceTimeMs = overlaySourceTimeMs(project, item, localMs),
-                    trimStartMs = item.trimStartMs,
-                    trimEndMs = item.trimEndMs,
-                    mask = item.mask,
-                    contentTransform = ClipPlacementMath.cameraShakeTransform(item.videoEffect, localMs),
-                    mainClip = null,
-                    clipStartMs = item.startMs,
-                    overlay = item
-                )
-            )
+    /** Main clips on screen at [t]: the dominant one first (during a transition, the other one second). */
+    private fun activeMainMedia(index: TimelineIndex, t: Long, canvasW: Int, canvasH: Int, pixelSnap: Boolean): List<Media> {
+        val slot = index.transitionAt(t)
+        if (slot >= 0) {
+            val tm = transitionMedia(index, slot, t, canvasW, canvasH, pixelSnap)
+            return if (tm.progress < 0.5f) listOf(tm.outgoing, tm.incoming) else listOf(tm.incoming, tm.outgoing)
         }
-        return out
+        val i = index.mainClipIndexAt(t)
+        if (i < 0) return emptyList()
+        return listOf(Media(index, i, -1, (t - index.starts[i]).coerceAtLeast(0L), null))
+    }
+
+    /** Canvas px of source uv ([u], [v]) of a clip with [placement], moved by its transition [frame]. */
+    private fun canvasPoint(placement: ClipPlacement, frame: TransitionFrame?, u: Double, v: Double): Pair<Double, Double> {
+        val p = placement.canvasPxOfSourceUv(u, v)
+        return frame?.map(p.first, p.second) ?: p
+    }
+
+    /** On-screen angle of a source-frame direction at source uv ([u], [v]), through the placement and the transition. */
+    private fun canvasAngleDeg(placement: ClipPlacement, frame: TransitionFrame?, u: Double, v: Double, sourceAngleDeg: Double): Double {
+        if (frame == null) return placement.canvasAngleDegOfSourceAngle(sourceAngleDeg)
+        val rad = sourceAngleDeg * PI / 180.0
+        val sw = placement.oriented.sourceW.coerceAtLeast(1).toDouble()
+        val sh = placement.oriented.sourceH.coerceAtLeast(1).toDouble()
+        val (vx, vy) = placement.sourceUvToCanvasPx.mapVector(cos(rad) / sw, sin(rad) / sh)
+        val (px, py) = placement.canvasPxOfSourceUv(u, v)
+        val (wx, wy) = frame.mapVector(px, py, vx, vy)
+        if (abs(wx) < 1e-15 && abs(wy) < 1e-15) return sourceAngleDeg
+        return atan2(wy, wx) * 180.0 / PI
+    }
+
+    /** Canvas px per source px at source uv ([u], [v]), through the placement and the transition. */
+    private fun canvasZoom(placement: ClipPlacement, frame: TransitionFrame?, u: Double, v: Double): Double {
+        val k = placement.canvasPxPerSourcePx()
+        if (frame == null) return k
+        val (px, py) = placement.canvasPxOfSourceUv(u, v)
+        return k * frame.localScale(px, py)
     }
 
     // ------------------------------------------------------------------------------------------------
     // Resolve
     // ------------------------------------------------------------------------------------------------
 
-    private class Resolved(val anchor: TrackedAnchor, val placement: ClipPlacement)
+    private class Resolved(val anchor: TrackedAnchor, val turnDeg: Float)
 
     /**
      * Canvas position of the object tracked by [tracking] for emitter [item] at [projectTimeMs]; null when the
-     * track is unusable or its target is not on screen (not found, or hidden by its own pose at that instant; an
-     * overlay that is just fading or animating in or out still counts as on screen, see `onScreenForTracking`).
+     * track is unusable or its target is not on screen (not found, hidden by its own pose, or not drawn by the
+     * transition at that instant; an overlay that is just fading or animating in or out still counts as on screen,
+     * and so does a clip a transition is fading, zooming or revealing, see `onScreenForTracking`).
      *
      * The target is the clip with id [ParticleTrackData.targetClipId] among the clips on screen (main clip or
      * overlay media, per [ParticleTrackData.targetIsOverlay]); failing that, a clip of the same kind showing
@@ -261,8 +721,9 @@ object ParticleTrackResolver {
         projectTimeMs: Long,
         canvasW: Int,
         canvasH: Int,
-        pixelSnap: Boolean
-    ): TrackedAnchor? = resolveDetailed(project, item, tracking, projectTimeMs, canvasW, canvasH, pixelSnap)?.anchor
+        pixelSnap: Boolean,
+        honourReverse: Boolean = pixelSnap
+    ): TrackedAnchor? = resolveDetailed(project, item, tracking, projectTimeMs, canvasW, canvasH, pixelSnap, honourReverse)?.anchor
 
     private fun resolveDetailed(
         project: ProjectState,
@@ -271,57 +732,181 @@ object ParticleTrackResolver {
         projectTimeMs: Long,
         canvasW: Int,
         canvasH: Int,
-        pixelSnap: Boolean
+        pixelSnap: Boolean,
+        honourReverse: Boolean
     ): Resolved? {
         if (!tracking.isUsable() || canvasW <= 0 || canvasH <= 0) return null
         val t = projectTimeMs.coerceAtLeast(0L)
-        val candidates = if (tracking.targetIsOverlay) {
-            activeOverlayMedia(project, t, excludeId = item.id)
-        } else {
-            activeMainMedia(project, t)
-        }
-        if (candidates.isEmpty()) return null
-        val target = candidates.firstOrNull { it.clipId == tracking.targetClipId }
-            ?: tracking.targetUri?.takeIf { it.isNotBlank() }?.let { uri ->
-                candidates.firstOrNull { it.uri == uri && coversTime(tracking, it) }
-            }
-            ?: return null
+        val index = timelineIndex(project)
+        val target = findTarget(index, item, tracking, t, canvasW, canvasH, pixelSnap, honourReverse) ?: return null
         val sw = if (tracking.frameWidth > 0 && tracking.frameHeight > 0) tracking.frameWidth else canvasW
         val sh = if (tracking.frameWidth > 0 && tracking.frameHeight > 0) tracking.frameHeight else canvasH
-        val placement = target.placement(project, sw, sh, canvasW, canvasH, pixelSnap)
+        val placement = target.placement(sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
         if (!target.onScreenForTracking(placement)) return null
-        val sample = tracking.sampleAt(target.sourceTimeMs) ?: return null
-        val (x, y) = placement.canvasPxOfSourceUv(sample.x.toDouble(), sample.y.toDouble())
+        val srcT = target.sourceTimeMs(honourReverse)
+        val sample = tracking.sampleAt(srcT) ?: return null
+        val u = sample.x.toDouble()
+        val v = sample.y.toDouble()
+        val (x, y) = canvasPoint(placement, target.frame, u, v)
         if (!x.isFinite() || !y.isFinite()) return null
-        val angle = placement.canvasAngleDegOfSourceAngle(sample.angleDeg.toDouble())
-        val anchor = TrackedAnchor(
-            x = x.toFloat(),
-            y = y.toFloat(),
-            scale = tracking.scaleAt(target.sourceTimeMs),
-            angleDeg = angle.toFloat(),
-            confidence = sample.confidence
-        )
-        return Resolved(anchor, placement)
+        val angle = canvasAngleDeg(placement, target.frame, u, v, sample.angleDeg.toDouble())
+        var scale = tracking.scaleAt(srcT)
+        var turn = 0f
+        if (tracking.followScale || tracking.followRotation) {
+            val ref = referenceData(target, tracking, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
+            if (tracking.followScale && ref.pxPerSourcePx > 1e-12) {
+                val zoom = canvasZoom(placement, target.frame, u, v) / ref.pxPerSourcePx
+                if (zoom.isFinite()) scale = (scale * zoom.coerceIn(MIN_LAYER_ZOOM, MAX_LAYER_ZOOM)).toFloat()
+            }
+            if (tracking.followRotation) turn = wrapDeg((angle - ref.canvasAngleDeg).toFloat())
+        }
+        val anchor = TrackedAnchor(x = x.toFloat(), y = y.toFloat(), scale = scale, angleDeg = angle.toFloat(), confidence = sample.confidence)
+        return Resolved(anchor, turn)
     }
 
-    private fun coversTime(tracking: ParticleTrackData, media: ActiveMedia): Boolean {
+    private fun findTarget(
+        index: TimelineIndex,
+        item: OverlayItem,
+        tracking: ParticleTrackData,
+        t: Long,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        honourReverse: Boolean
+    ): Media? {
+        val uri = tracking.targetUri?.takeIf { it.isNotBlank() }
+        if (tracking.targetIsOverlay) {
+            var byUri: Media? = null
+            for (j in index.overlays.indices.reversed()) {
+                val o = index.overlays[j]
+                if (o.id == item.id || !isPickableOverlay(o) || !index.overlayActiveAt(j, t)) continue
+                if (o.id == tracking.targetClipId) return Media(index, -1, j, (t - o.startMs).coerceAtLeast(0L), null)
+                if (byUri == null && uri != null && o.uriString == uri) {
+                    val m = Media(index, -1, j, (t - o.startMs).coerceAtLeast(0L), null)
+                    if (coversTime(tracking, m, honourReverse)) byUri = m
+                }
+            }
+            return byUri
+        }
+        val candidates = activeMainMedia(index, t, canvasW, canvasH, pixelSnap)
+        candidates.firstOrNull { it.clipId == tracking.targetClipId }?.let { return it }
+        if (uri == null) return null
+        return candidates.firstOrNull { it.uri == uri && (it.frame?.drawn ?: true) && coversTime(tracking, it, honourReverse) }
+    }
+
+    private fun coversTime(tracking: ParticleTrackData, media: Media, honourReverse: Boolean): Boolean {
         if (!media.isVideo) return true
         val first = tracking.points.first().sourceTimeMs
         val last = tracking.points.last().sourceTimeMs
-        return media.sourceTimeMs >= first - URI_FALLBACK_TOLERANCE_MS && media.sourceTimeMs <= last + URI_FALLBACK_TOLERANCE_MS
+        val s = media.sourceTimeMs(honourReverse)
+        return s >= first - URI_FALLBACK_TOLERANCE_MS && s <= last + URI_FALLBACK_TOLERANCE_MS
+    }
+
+    /**
+     * Zoom and on-screen angle of the reference (click) sample on the target clip, at the first instant the clip
+     * shows that sample's media time, with the clip's own placement there (cached per target, track and setup).
+     */
+    private fun referenceData(
+        target: Media,
+        tracking: ParticleTrackData,
+        sw: Int,
+        sh: Int,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        honourReverse: Boolean
+    ): ReferenceData {
+        val index = target.index
+        val key = target.target
+        for (r in index.referenceSlots) {
+            if (r != null && r.target === key && r.tracking === tracking && r.canvasW == canvasW && r.canvasH == canvasH &&
+                r.pixelSnap == pixelSnap && r.honourReverse == honourReverse
+            ) return r
+        }
+        val refIdx = referenceSampleIndex(tracking)
+        val refPoint = tracking.points[refIdx.coerceAtLeast(0)]
+        val refLocal = target.referenceLocalMs(refPoint.sourceTimeMs, honourReverse)
+        val placement = target.placementAt(refLocal, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
+        val data = ReferenceData(
+            target = key,
+            tracking = tracking,
+            canvasW = canvasW,
+            canvasH = canvasH,
+            pixelSnap = pixelSnap,
+            honourReverse = honourReverse,
+            pxPerSourcePx = placement.canvasPxPerSourcePx(),
+            canvasAngleDeg = placement.canvasAngleDegOfSourceAngle(refPoint.angleDeg.toDouble())
+        )
+        index.referenceSlots[index.referenceNext and 3] = data
+        index.referenceNext++
+        return data
     }
 
     // ------------------------------------------------------------------------------------------------
     // Emitter pose
     // ------------------------------------------------------------------------------------------------
 
+    private class PoseEntry(val localMs: Long, val pose: ParticleEmitterPose)
+
+    /** Memo of one emitter's tracked poses for one project, config and render setup (direct-mapped by time). */
+    private class PoseContext(
+        val project: ProjectState,
+        val item: OverlayItem,
+        val config: ParticleEmitterConfig,
+        val canvasW: Int,
+        val canvasH: Int,
+        val pixelSnap: Boolean,
+        val honourReverse: Boolean
+    ) {
+        private val entries = arrayOfNulls<PoseEntry>(POSE_MEMO_SIZE)
+
+        private fun slot(localMs: Long): Int = ((localMs * -7046029254386353131L) ushr (64 - POSE_MEMO_BITS)).toInt()
+
+        fun get(localMs: Long): ParticleEmitterPose? {
+            val e = entries[slot(localMs)] ?: return null
+            return if (e.localMs == localMs) e.pose else null
+        }
+
+        fun put(localMs: Long, pose: ParticleEmitterPose) {
+            entries[slot(localMs)] = PoseEntry(localMs, pose)
+        }
+    }
+
+    private const val POSE_MEMO_BITS = 10
+    private const val POSE_MEMO_SIZE = 1 shl POSE_MEMO_BITS
+
+    private val poseContexts = arrayOfNulls<PoseContext>(8)
+    private var poseContextNext = 0
+
+    private fun poseContext(
+        project: ProjectState,
+        item: OverlayItem,
+        config: ParticleEmitterConfig,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        honourReverse: Boolean
+    ): PoseContext {
+        for (c in poseContexts) {
+            if (c != null && c.project === project && c.item === item && c.config === config && c.canvasW == canvasW &&
+                c.canvasH == canvasH && c.pixelSnap == pixelSnap && c.honourReverse == honourReverse
+            ) return c
+        }
+        val built = PoseContext(project, item, config, canvasW, canvasH, pixelSnap, honourReverse)
+        poseContexts[poseContextNext and 7] = built
+        poseContextNext++
+        return built
+    }
+
     /**
      * Emitter pose at item-local [localMs] (the callback the renderers pass to the particle simulation).
      *
      * - Not tracked (or target off screen): the item's own pose, centre `(W*(0.5+0.5*offsetX), H*(0.5+0.5*offsetY))`.
      * - Tracked: the tracked object's canvas position plus the pose offset as a nudge (`offset*0.5*W|H`, offset 0 =
-     *   exactly on the object); scale = pose scale × tracked size factor; rotation = pose rotation plus, with
-     *   [ParticleTrackData.followRotation], how much the object turned since the reference (click) sample.
+     *   exactly on the object); scale = pose scale × how much bigger the object looks than on the reference (click)
+     *   frame ([TrackedAnchor.scale], with [ParticleTrackData.followScale]); rotation = pose rotation plus, with
+     *   [ParticleTrackData.followRotation], how much the object turned on screen since the reference frame (its own
+     *   turn and the clip's rotation, mirror or transition spin).
      *
      * Negative [localMs] (prewarm) follows the object where it was before the item started; when the target is not
      * on screen then, the pose at the item start is used.
@@ -333,33 +918,34 @@ object ParticleTrackResolver {
         localMs: Long,
         canvasW: Int,
         canvasH: Int,
-        pixelSnap: Boolean
+        pixelSnap: Boolean,
+        honourReverse: Boolean = pixelSnap
     ): ParticleEmitterPose {
         val w = canvasW.coerceAtLeast(1)
         val h = canvasH.coerceAtLeast(1)
-        val pose = item.evaluateTransformAt(localMs.coerceAtLeast(0L))
         val tracking = config.tracking
-        if (tracking != null && tracking.isUsable()) {
-            var r = resolveDetailed(project, item, tracking, item.startMs + localMs, w, h, pixelSnap)
-            if (r == null && localMs < 0L) {
-                r = resolveDetailed(project, item, tracking, item.startMs, w, h, pixelSnap)
-            }
-            if (r != null) {
-                val a = r.anchor
-                val turn = if (tracking.followRotation) {
-                    val refCanvas = r.placement.canvasAngleDegOfSourceAngle(referenceAngleDeg(tracking).toDouble())
-                    wrapDeg(a.angleDeg - refCanvas.toFloat())
-                } else 0f
-                return ParticleEmitterPose(
-                    x = a.x + pose.offsetX * 0.5f * w,
-                    y = a.y + pose.offsetY * 0.5f * h,
-                    scale = pose.scale * a.scale,
-                    rotationDeg = pose.rotationDeg + turn,
-                    opacity = pose.opacity
-                )
-            }
+        if (tracking == null || !tracking.isUsable()) return staticPose(item.evaluateTransformAt(localMs.coerceAtLeast(0L)), w, h)
+        val memo = poseContext(project, item, config, w, h, pixelSnap, honourReverse)
+        memo.get(localMs)?.let { return it }
+        val pose = item.evaluateTransformAt(localMs.coerceAtLeast(0L))
+        var r = resolveDetailed(project, item, tracking, item.startMs + localMs, w, h, pixelSnap, honourReverse)
+        if (r == null && localMs < 0L) {
+            r = resolveDetailed(project, item, tracking, item.startMs, w, h, pixelSnap, honourReverse)
         }
-        return staticPose(pose, w, h)
+        val result = if (r != null) {
+            val a = r.anchor
+            ParticleEmitterPose(
+                x = a.x + pose.offsetX * 0.5f * w,
+                y = a.y + pose.offsetY * 0.5f * h,
+                scale = pose.scale * a.scale,
+                rotationDeg = pose.rotationDeg + r.turnDeg,
+                opacity = pose.opacity
+            )
+        } else {
+            staticPose(pose, w, h)
+        }
+        memo.put(localMs, result)
+        return result
     }
 
     /** The untracked emitter pose for an evaluated item transform. */
@@ -375,7 +961,8 @@ object ParticleTrackResolver {
     /**
      * Index of the reference (click) sample: the one whose size is closest to [ParticleTrackData.referenceSize]
      * (the tracking job stores the clicked sample's size there), preferring higher confidence, then the earliest.
-     * -1 when there are no points.
+     * `TrackSmoothing.buildTrackData` gives the clicked sample the only confidence of 1, so it wins every tie (an
+     * object that keeps its size). -1 when there are no points.
      */
     fun referenceSampleIndex(tracking: ParticleTrackData): Int {
         val pts = tracking.points
@@ -419,8 +1006,9 @@ object ParticleTrackResolver {
 
     /**
      * The clip under canvas point ([canvasX], [canvasY]) at [projectTimeMs]: the topmost visible overlay video/image
-     * whose (unmasked) picture covers the point, else the main clip on screen (the dominant one during a transition).
-     * [sourceSize] gives the raw auto-rotated frame size of a clip id; null = assume the canvas aspect.
+     * whose (unmasked) picture covers the point, else the main clip shown there (during a transition, the one that
+     * makes up most of that pixel, through the transition's move or slicing). [sourceSize] gives the raw
+     * auto-rotated frame size of a clip id; null = assume the canvas aspect.
      */
     fun pickTarget(
         project: ProjectState,
@@ -431,36 +1019,95 @@ object ParticleTrackResolver {
         canvasH: Int,
         pixelSnap: Boolean,
         sourceSize: (String) -> Pair<Int, Int>?
+    ): PickedTarget? = pickTarget(project, projectTimeMs, canvasX, canvasY, canvasW, canvasH, pixelSnap, sourceSize, alphaAt = null)
+
+    /**
+     * [pickTarget] that also looks through the picture itself: [alphaAt] gives the alpha (0..1) of a clip's processed
+     * picture (cutout, chroma key, the transparency of a PNG frame) at raw source uv; a spot with less than
+     * [PICK_MIN_ALPHA] lets the click through to what is under it. An overlay drawn fainter than
+     * [PICK_MIN_OVERLAY_OPACITY] or with a blend mode is only picked when nothing solid is under the click.
+     */
+    fun pickTarget(
+        project: ProjectState,
+        projectTimeMs: Long,
+        canvasX: Float,
+        canvasY: Float,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        sourceSize: (String) -> Pair<Int, Int>?,
+        alphaAt: ((clipId: String, u: Float, v: Float) -> Float)?,
+        honourReverse: Boolean = pixelSnap
     ): PickedTarget? {
         if (canvasW <= 0 || canvasH <= 0) return null
         val t = projectTimeMs.coerceAtLeast(0L)
         val x = canvasX.toDouble()
         val y = canvasY.toDouble()
-        for (m in activeOverlayMedia(project, t, excludeId = null)) {
-            hit(project, m, x, y, canvasW, canvasH, pixelSnap, sourceSize)?.let { return it }
+        val index = timelineIndex(project)
+        var faint: PickedTarget? = null
+        for (j in index.overlays.indices.reversed()) {
+            val o = index.overlays[j]
+            if (!isPickableOverlay(o) || !index.overlayActiveAt(j, t)) continue
+            val m = Media(index, -1, j, (t - o.startMs).coerceAtLeast(0L), null)
+            val hit = hit(m, x, y, canvasW, canvasH, pixelSnap, honourReverse, sourceSize, alphaAt) ?: continue
+            if (m.solidForPick()) return hit
+            if (faint == null) faint = hit
         }
-        val main = activeMainMedia(project, t).firstOrNull() ?: return null
-        return hit(project, main, x, y, canvasW, canvasH, pixelSnap, sourceSize)
+        return pickMain(index, t, x, y, canvasW, canvasH, pixelSnap, honourReverse, sourceSize, alphaAt) ?: faint
     }
 
-    private fun hit(
-        project: ProjectState,
-        m: ActiveMedia,
+    private fun pickMain(
+        index: TimelineIndex,
+        t: Long,
         x: Double,
         y: Double,
         canvasW: Int,
         canvasH: Int,
         pixelSnap: Boolean,
-        sourceSize: (String) -> Pair<Int, Int>?
+        honourReverse: Boolean,
+        sourceSize: (String) -> Pair<Int, Int>?,
+        alphaAt: ((String, Float, Float) -> Float)?
+    ): PickedTarget? {
+        val slot = index.transitionAt(t)
+        if (slot < 0) {
+            val main = activeMainMedia(index, t, canvasW, canvasH, pixelSnap).firstOrNull() ?: return null
+            return hit(main, x, y, canvasW, canvasH, pixelSnap, honourReverse, sourceSize, alphaAt)
+        }
+        // The clip that makes up most of the clicked pixel first (a clip under a dissolve or a burn still counts
+        // while it is a fair part of the picture); the fade colour or backdrop of the transition is never picked.
+        val tm = transitionMedia(index, slot, t, canvasW, canvasH, pixelSnap)
+        val shareA = tm.frames.shareAt(x, y, incoming = false)
+        val shareB = tm.frames.shareAt(x, y, incoming = true)
+        val order = if (shareB > shareA) listOf(tm.incoming to shareB, tm.outgoing to shareA) else listOf(tm.outgoing to shareA, tm.incoming to shareB)
+        for ((m, share) in order) {
+            if (share < PICK_MIN_TRANSITION_SHARE) continue
+            hit(m, x, y, canvasW, canvasH, pixelSnap, honourReverse, sourceSize, alphaAt)?.let { return it }
+        }
+        return null
+    }
+
+    private fun hit(
+        m: Media,
+        x: Double,
+        y: Double,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        honourReverse: Boolean,
+        sourceSize: (String) -> Pair<Int, Int>?,
+        alphaAt: ((String, Float, Float) -> Float)?
     ): PickedTarget? {
         val uri = m.uri?.takeIf { it.isNotBlank() } ?: return null
         val dims = sourceSize(m.clipId)?.takeIf { it.first > 0 && it.second > 0 } ?: Pair(canvasW, canvasH)
-        val p = m.placement(project, dims.first, dims.second, canvasW, canvasH, pixelSnap)
+        val p = m.placement(dims.first, dims.second, canvasW, canvasH, pixelSnap, honourReverse)
         if (!p.visible) return null
-        val uvO = p.canvasPxToOrientedUvUnbounded(x, y) ?: return null
+        // During a transition the clip's frame is moved or sliced first: the frame pixel shown at (x, y).
+        val framePx = m.frame?.let { f -> f.unmap(x, y) ?: return null } ?: Pair(x, y)
+        val uvO = p.canvasPxToOrientedUvUnbounded(framePx.first, framePx.second) ?: return null
         // Shown uv: where the (camera-shaken) content is drawn; the picture only covers shown uv in [0, 1].
-        val shown = m.contentTransform?.map(uvO.first, uvO.second) ?: uvO
+        val shown = m.contentTransform()?.map(uvO.first, uvO.second) ?: uvO
         if (!inUnit(uvO.first, uvO.second) || !inUnit(shown.first, shown.second)) return null
+        if (shown.first > m.revealedU()) return null
         if (m.mask.isActive()) {
             val coverage = if (m.isOverlay) {
                 val wo = p.oriented.orientedW
@@ -472,10 +1119,10 @@ object ParticleTrackResolver {
                     mask = m.mask
                 )
             } else {
-                // The main clip's mask is applied to the posed canvas-size image.
+                // The main clip's mask is applied to the posed canvas-size frame (before the transition moves it).
                 VisualFxProcessor.evaluateMaskCoverage(
-                    nx = pixelIndexNorm(x / canvasW, canvasW),
-                    ny = pixelIndexNorm(y / canvasH, canvasH),
+                    nx = pixelIndexNorm(framePx.first / canvasW, canvasW),
+                    ny = pixelIndexNorm(framePx.second / canvasH, canvasH),
                     aspectRatio = canvasW.toFloat() / canvasH.toFloat(),
                     mask = m.mask
                 )
@@ -483,13 +1130,16 @@ object ParticleTrackResolver {
             if (coverage < PICK_MIN_MASK_COVERAGE) return null
         }
         val (u, v) = p.oriented.orientedUvToSourceUv(uvO.first, uvO.second)
+        val su = u.toFloat().coerceIn(0f, 1f)
+        val sv = v.toFloat().coerceIn(0f, 1f)
+        if (alphaAt != null && alphaAt(m.clipId, su, sv) < PICK_MIN_ALPHA) return null
         return PickedTarget(
             clipId = m.clipId,
             isOverlay = m.isOverlay,
             uri = uri,
-            sourceU = u.toFloat().coerceIn(0f, 1f),
-            sourceV = v.toFloat().coerceIn(0f, 1f),
-            sourceTimeMs = m.sourceTimeMs,
+            sourceU = su,
+            sourceV = sv,
+            sourceTimeMs = m.sourceTimeMs(honourReverse),
             trimStartMs = m.trimStartMs,
             trimEndMs = m.trimEndMs
         )

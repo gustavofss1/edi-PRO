@@ -213,6 +213,16 @@ data class ClipPlacement(
         if (abs(vx) < 1e-15 && abs(vy) < 1e-15) return sourceAngleDeg
         return kotlin.math.atan2(vy, vx) * 180.0 / PI
     }
+
+    /**
+     * This placement followed by a canvas-wide affine move (canvas px -> canvas px), such as a transition
+     * pushing, sliding, zooming or spinning the whole frame ([TransitionFrame.affine]). The draw rect is kept.
+     */
+    fun then(canvasTransform: Affine2D): ClipPlacement = copy(
+        orientedUvToCanvasPx = orientedUvToCanvasPx.then(canvasTransform),
+        sourceUvToCanvasPx = sourceUvToCanvasPx.then(canvasTransform),
+        visible = visible && canvasTransform.determinant != 0.0
+    )
 }
 
 /**
@@ -511,4 +521,23 @@ object ClipPlacementMath {
         // A feature at source u is shown at s*(u + dx - 0.5) + 0.5 (the renderer samples (x-c)/s + c - shift).
         return Affine2D(s, 0.0, 0.0, s, s * (dxNorm - 0.5) + 0.5, s * (dyNorm - 0.5) + 0.5)
     }
+
+    /**
+     * How the two main-clip frames of a transition are laid over the canvas at [progress] (0..1 across the
+     * transition window): which frame is drawn, how it is moved or sliced (frame px -> canvas px) and how much of
+     * it shows at each canvas point. Each frame is the clip rendered full-canvas by [mainClip]; a point of clip A
+     * lands at `outgoing.map(placementA.canvasPxOfSourceUv(u, v))`.
+     *
+     * Same geometry as the desktop compositor (`DesktopFrameCompositor.drawTransition`, `DesktopTransitionFx`)
+     * with [pixelSnap] = true and the android export (`drawAndroidTransition`, `AndroidTransitionRenderer`) with
+     * [pixelSnap] = false. Only the geometry: the colour looks (flash, glitch tint, light, burn) do not move
+     * pixels, while the glitch bands, the zoom blur and the shrunk-copy blur passes do (see [TransitionFrame]).
+     */
+    fun transitionFrames(
+        type: ClipTransitionType,
+        progress: Float,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean = true
+    ): TransitionFrames = TransitionFrameMath.frames(type, progress, canvasW, canvasH, pixelSnap)
 }

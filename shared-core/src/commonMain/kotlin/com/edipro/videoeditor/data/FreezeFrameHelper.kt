@@ -5,7 +5,10 @@ import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
+import com.edipro.videoeditor.model.ReversePlaybackMath
 import com.edipro.videoeditor.model.SelectionTarget
+import com.edipro.videoeditor.model.withFadesForFirstPart
+import com.edipro.videoeditor.model.withFadesForLastPart
 import com.edipro.videoeditor.platform.newEdiId
 
 /**
@@ -46,37 +49,46 @@ object FreezeFrameHelper {
         )
 
         val mutable = state.mainClips.toMutableList()
-        val canSplit = clampedSourceSplit > safeStart + 80L && clampedSourceSplit < safeEnd - 80L
+        // Work in playback order so reversed clips (which play trimEnd -> trimStart) split on the right side.
+        val rev = clip.reversed && clip.kind == MediaKind.VIDEO
+        val rawDur = safeEnd - safeStart
+        val progressSplit = ReversePlaybackMath.progressOffsetMs(clampedSourceSplit - safeStart, rawDur, rev)
+        val canSplit = progressSplit > 80L && progressSplit < rawDur - 80L
 
         if (canSplit) {
-            val firstSourceDur = clampedSourceSplit - safeStart
-            val secondSourceDur = safeEnd - clampedSourceSplit
+            val firstSourceDur = progressSplit
+            val secondSourceDur = rawDur - progressSplit
+            val trims = ReversePlaybackMath.splitTrims(safeStart, safeEnd, progressSplit, rev)
+            val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
             val firstPart = clip.copy(
-                trimStartMs = safeStart,
-                trimEndMs = clampedSourceSplit,
+                trimStartMs = trims.firstTrimStartMs,
+                trimEndMs = trims.firstTrimEndMs,
                 speedAutomation = clip.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                 volumeAutomation = clip.volumeAutomation.sliceForClip(0L, localOutOffset),
                 stems = clip.stems?.sliceForClip(0L, localOutOffset),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(0L, localOutOffset),
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(
+                    ReversePlaybackMath.outputSliceStartMs(0L, localOutOffset, effDur, rev), localOutOffset
+                ),
                 relight = clip.relight?.sliceForClip(0L, localOutOffset),
                 reframe = clip.reframe?.sliceForClip(0L, localOutOffset)
-            )
-            val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
+            ).withFadesForFirstPart(localOutOffset)
             val secondPart = clip.copy(
                 id = newEdiId(),
-                trimStartMs = clampedSourceSplit,
-                trimEndMs = safeEnd,
+                trimStartMs = trims.secondTrimStartMs,
+                trimEndMs = trims.secondTrimEndMs,
                 speedAutomation = clip.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                 volumeAutomation = clip.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                 stems = clip.stems?.sliceForClip(localOutOffset, secondDuration),
-                rifeFrames = clip.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration),
+                rifeFrames = clip.rifeFrames?.sliceForOutputRange(
+                    ReversePlaybackMath.outputSliceStartMs(localOutOffset, secondDuration, effDur, rev), secondDuration
+                ),
                 relight = clip.relight?.sliceForClip(localOutOffset, secondDuration),
                 reframe = clip.reframe?.sliceForClip(localOutOffset, secondDuration)
-            )
+            ).withFadesForLastPart(secondDuration)
             mutable[idx] = firstPart
             mutable.add(idx + 1, freezeClip)
             mutable.add(idx + 2, secondPart)
-        } else if (clampedSourceSplit <= safeStart + 80L) {
+        } else if (progressSplit <= 80L) {
             mutable.add(idx, freezeClip)
         } else {
             mutable.add(idx + 1, freezeClip)
@@ -107,11 +119,14 @@ object FreezeFrameHelper {
         val safeStart = minOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(0L)
         val safeEnd = maxOf(item.trimStartMs, item.trimEndMs).coerceAtLeast(safeStart)
         val clampedSourceSplit = exactSourceMs.coerceIn(safeStart, safeEnd)
-        val canSplit = clampedSourceSplit > safeStart + 80L && clampedSourceSplit < safeEnd - 80L
+        val rev = item.reversed && item.type == OverlayType.VIDEO
+        val rawDur = safeEnd - safeStart
+        val progressSplit = ReversePlaybackMath.progressOffsetMs(clampedSourceSplit - safeStart, rawDur, rev)
+        val canSplit = progressSplit > 80L && progressSplit < rawDur - 80L
 
         val insertStartMs = if (canSplit) {
             playheadMs.coerceIn(item.startMs, effEnd)
-        } else if (clampedSourceSplit <= safeStart + 80L) {
+        } else if (progressSplit <= 80L) {
             item.startMs
         } else {
             effEnd
@@ -138,33 +153,38 @@ object FreezeFrameHelper {
             } else {
                 val items = t.items.toMutableList()
                 if (canSplit) {
-                    val firstSourceDur = clampedSourceSplit - safeStart
-                    val secondSourceDur = safeEnd - clampedSourceSplit
+                    val firstSourceDur = progressSplit
+                    val secondSourceDur = rawDur - progressSplit
+                    val trims = ReversePlaybackMath.splitTrims(safeStart, safeEnd, progressSplit, rev)
+                    val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
                     val firstPart = item.copy(
-                        trimStartMs = safeStart,
-                        trimEndMs = clampedSourceSplit,
+                        trimStartMs = trims.firstTrimStartMs,
+                        trimEndMs = trims.firstTrimEndMs,
                         speedAutomation = item.speedAutomation.sliceForSourceRange(0L, firstSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(0L, localOutOffset),
                         stems = item.stems?.sliceForClip(0L, localOutOffset),
-                        rifeFrames = item.rifeFrames?.sliceForOutputRange(0L, localOutOffset),
+                        rifeFrames = item.rifeFrames?.sliceForOutputRange(
+                            ReversePlaybackMath.outputSliceStartMs(0L, localOutOffset, effDur, rev), localOutOffset
+                        ),
                         relight = item.relight?.sliceForClip(0L, localOutOffset)
-                    )
-                    val secondDuration = (effDur - localOutOffset).coerceAtLeast(40L)
+                    ).withFadesForFirstPart(localOutOffset)
                     val secondPart = item.copy(
                         id = newEdiId(),
                         startMs = insertStartMs + freezeDurationMs,
-                        trimStartMs = clampedSourceSplit,
-                        trimEndMs = safeEnd,
+                        trimStartMs = trims.secondTrimStartMs,
+                        trimEndMs = trims.secondTrimEndMs,
                         speedAutomation = item.speedAutomation.sliceForSourceRange(firstSourceDur, secondSourceDur),
                         volumeAutomation = item.volumeAutomation.sliceForClip(localOutOffset, secondDuration),
                         stems = item.stems?.sliceForClip(localOutOffset, secondDuration),
-                        rifeFrames = item.rifeFrames?.sliceForOutputRange(localOutOffset, secondDuration),
+                        rifeFrames = item.rifeFrames?.sliceForOutputRange(
+                            ReversePlaybackMath.outputSliceStartMs(localOutOffset, secondDuration, effDur, rev), secondDuration
+                        ),
                         relight = item.relight?.sliceForClip(localOutOffset, secondDuration)
-                    )
+                    ).withFadesForLastPart(secondDuration)
                     items[idx] = firstPart
                     items.add(idx + 1, freezeItem)
                     items.add(idx + 2, secondPart)
-                } else if (clampedSourceSplit <= safeStart + 80L) {
+                } else if (progressSplit <= 80L) {
                     items[idx] = item.copy(startMs = item.startMs + freezeDurationMs)
                     items.add(idx, freezeItem)
                 } else {

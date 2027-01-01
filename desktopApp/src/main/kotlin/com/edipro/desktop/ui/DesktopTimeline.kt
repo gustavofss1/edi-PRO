@@ -323,6 +323,7 @@ fun DesktopTimeline(
                                                     MiniBadge("⇄", ZorinColors.AccentAmber)
                                                 }
                                                 if (!clip.speedAutomation.isIdentity()) MiniBadge("${String.format(java.util.Locale.US, "%.1f", clip.speedAutomation.baseSpeed)}x", ZorinColors.AccentTeal)
+                                                if (clip.reversed && clip.kind == MediaKind.VIDEO) MiniBadge("REV", ZorinColors.AccentTeal)
                                                 clip.rifeFrames?.let { MiniBadge("RIFE ${it.outputFps}fps", Color.White) }
                                                 clip.cutout?.let { MiniBadge("Fundo", ZorinColors.AccentPink) }
                                                 if (clip.chromaKey.isActive()) MiniBadge("CK", ZorinColors.AccentEmerald)
@@ -519,6 +520,7 @@ fun DesktopTimeline(
                                                 if (effT.crop.isCropped()) append("✂ ")
                                                 if (effT.flipHorizontal || effT.flipVertical || effT.normalizedQuarterTurns() != 0) append("⇄ ")
                                                 if (item.animation.isActive()) append("✦ ")
+                                                if (item.reversed && item.type == OverlayType.VIDEO) append("REV ")
                                                 if (item.videoEffect.isActive()) append("FX ")
                                                 if (item.mask.isActive()) append("◐ ")
                                                 if (item.chromaKey.isActive()) append("CK ")

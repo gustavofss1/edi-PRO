@@ -1161,6 +1161,9 @@ private fun TransitionInspector(controller: DesktopEditorController) {
     val fromClip = state.mainClips[selIdx]
     val toClip = state.mainClips[selIdx + 1]
     val activeTrans = fromClip.transitionOut ?: ClipTransition()
+    LaunchedEffect(fromClip.id) {
+        if (activeTrans.isActive()) selectedCategory = activeTrans.type.category
+    }
 
     StudioSectionCard("Corte Selecionado (${selIdx + 1}/${state.mainClips.lastIndex})") {
         Text(
@@ -1192,25 +1195,30 @@ private fun TransitionInspector(controller: DesktopEditorController) {
     }
 
     StudioSectionCard("Estilo da Transição") {
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
             TransitionCategory.entries.forEach { cat ->
-                StudioChip(cat.label, selectedCategory == cat, ZorinColors.AccentCyan, { selectedCategory = cat }, Modifier.weight(1f))
+                StudioChip(label = cat.label, selected = selectedCategory == cat, onClick = { selectedCategory = cat })
             }
         }
 
         val presets = ClipTransitionType.entries.filter { it.category == selectedCategory && it != ClipTransitionType.NONE }
         val rows = presets.chunked(2)
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             rows.forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     pair.forEach { preset ->
                         val isSel = activeTrans.type == preset
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(if (isSel) ZorinColors.AccentCyan.copy(alpha = 0.22f) else ZorinColors.BgElevated)
-                                .border(1.dp, if (isSel) ZorinColors.AccentCyan else ZorinColors.Border, RoundedCornerShape(7.dp))
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSel) ZorinColors.Signal else ZorinColors.BgElevated)
                                 .clickable {
                                     val dur = activeTrans.durationMs.coerceIn(ClipTransition.MIN_DURATION_MS, ClipTransition.MAX_DURATION_MS)
                                     controller.setMainClipTransition(fromClip.id, ClipTransition(preset, dur))
@@ -1220,10 +1228,11 @@ private fun TransitionInspector(controller: DesktopEditorController) {
                         ) {
                             Text(
                                 preset.label,
-                                color = if (isSel) ZorinColors.AccentCyan else ZorinColors.TextPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1
+                                color = if (isSel) ZorinColors.OnSignal else ZorinColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                         }
                     }

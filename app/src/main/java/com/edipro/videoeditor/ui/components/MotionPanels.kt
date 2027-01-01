@@ -147,18 +147,20 @@ fun TransitionToolPanel(
             }
         }
 
-        // Category pills
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Category pills (scrollable: five categories do not fit side by side on narrow phones)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             TransitionCategory.entries.forEach { cat ->
                 val isSel = selectedCategory == cat
                 Box(
                     modifier = Modifier
-                        .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (isSel) EdiColors.AccentCyan.copy(alpha = 0.22f) else EdiColors.BgCard)
                         .border(0.8.dp, if (isSel) EdiColors.AccentCyan else EdiColors.BorderSubtle, RoundedCornerShape(8.dp))
                         .clickable { selectedCategory = cat }
-                        .padding(vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(cat.label, color = if (isSel) EdiColors.AccentCyan else EdiColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)

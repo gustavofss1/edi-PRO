@@ -1088,7 +1088,9 @@ fun PreviewViewport(
                                         alpha = t.coerceIn(0f, 1f)
                                     }
                                 }
-                                else -> Unit
+                                else -> applyExtendedTransitionLayer(
+                                    activeTrans.transition.type, transP, transEase, transOnOutgoing, canvasWidthPx, canvasHeightPx
+                                )
                             }
                         }
                     }
@@ -1487,7 +1489,7 @@ fun PreviewViewport(
                                 style = Stroke(width = 4f)
                             )
                         }
-                        else -> Unit
+                        else -> drawExtendedTransitionOverlay(tType, p, transOnOutgoing)
                     }
                 }
             }

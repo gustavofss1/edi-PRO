@@ -457,6 +457,7 @@ fun DesktopPreviewViewport(
             }
 
             Spacer(Modifier.weight(1f))
+            ExportTransportExtras(controller)
         }
     }
 }

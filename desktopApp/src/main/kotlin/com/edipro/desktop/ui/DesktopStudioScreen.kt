@@ -288,6 +288,8 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
         )
     }
 
+    DesktopExportOptionsDialog(controller)
+
     // Export MP4 Progress / Result Modal
     if (exportState.isExporting || exportState.exportedFilePath != null || exportState.errorMessage != null) {
         AlertDialog(
@@ -295,11 +297,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
             containerColor = ZorinColors.BgCard,
             title = {
                 Text(
-                    when {
-                        exportState.isExporting -> "Exportando Vídeo MP4..."
-                        exportState.errorMessage != null -> "Erro na Exportação"
-                        else -> "Vídeo Exportado!"
-                    },
+                    exportProgressTitle(controller, exportState),
                     color = ZorinColors.TextPrimary,
                     fontWeight = FontWeight.Bold
                 )
@@ -323,6 +321,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                             )
                         }
                         exportState.exportedFilePath != null -> {
+                            ExportResultNote(controller, exportState)
                             Text("Salvo em:", color = ZorinColors.TextSecondary, fontSize = 12.sp)
                             Text(
                                 exportState.exportedFilePath ?: "",

@@ -1,6 +1,7 @@
 package com.edipro.desktop
 
 import com.edipro.desktop.media.DesktopRelightDepth
+import com.edipro.desktop.ui.previewDetailTier
 import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.ai.RelightDepthCodec
 import com.edipro.videoeditor.model.CropRectConfig
@@ -129,5 +130,57 @@ class DesktopRelightDepthTest {
         assertArrayEquals(single, parallel)
         val codec = RelightDepthCodec.encodeArgbPixel(0.5f)
         assertEquals(0xFF, codec ushr 24)
+    }
+
+    @Test
+    fun previewDetailTierStartsAt560AtFullSize() {
+        assertEquals(420, previewDetailTier(isPlaying = true, zoom = 3f))
+        assertEquals(560, previewDetailTier(isPlaying = false, zoom = 1f))
+        assertEquals(560, previewDetailTier(isPlaying = false, zoom = 0.5f))
+        assertEquals(560, previewDetailTier(isPlaying = false, zoom = 1.0001f))
+        assertEquals(720, previewDetailTier(isPlaying = false, zoom = 1.2f))
+        assertEquals(880, previewDetailTier(isPlaying = false, zoom = 1.45f))
+        assertEquals(1200, previewDetailTier(isPlaying = false, zoom = 2f))
+        assertEquals(1920, previewDetailTier(isPlaying = false, zoom = 8f))
+        // The tier always covers the zoomed 560-px frame.
+        var z = 1f
+        while (z <= 3.4f) {
+            assertTrue("zoom $z", previewDetailTier(false, z) >= (560f * z - 0.5f).toInt())
+            z += 0.05f
+        }
+    }
+
+    @Test
+    fun analysisCacheSweepRemovesStaleAndLeastRecentlyUsedFolders() {
+        val root = tempDir()
+        try {
+            val day = 24L * 60 * 60 * 1000
+            val now = System.currentTimeMillis()
+            fun analysis(name: String, frames: Int, ageDays: Long, tmp: Boolean = false): File {
+                val dir = File(root, name).apply { mkdirs() }
+                repeat(frames) { File(dir, String.format("depth_%05d.png", it)).writeBytes(ByteArray(1000)) }
+                if (tmp) File(dir, "_tmp_src").apply { mkdirs() }.also { t ->
+                    File(t, "frame_00001.jpg").writeBytes(ByteArray(10))
+                    t.setLastModified(now - ageDays * day)
+                }
+                dir.setLastModified(now - ageDays * day)
+                return dir
+            }
+            val old = analysis("clip1_100", frames = 5, ageDays = 30, tmp = true)
+            val older = analysis("clip2_200", frames = 5, ageDays = 60)
+            val recent = analysis("clip3_300", frames = 5, ageDays = 0)
+            val crashed = analysis("clip4_400", frames = 0, ageDays = 2, tmp = true)
+            val current = analysis("clip5_500", frames = 0, ageDays = 0, tmp = true)
+            // Budget for about two folders: the crashed one and the least recently used one go.
+            val removed = DesktopRelightDepth.sweepAnalysisCache(root, setOf(current.name), budgetBytes = 11_000L, nowMs = now)
+            assertEquals(2, removed)
+            assertTrue(!crashed.exists())
+            assertTrue(!older.exists())
+            assertTrue(old.exists() && recent.exists() && current.exists())
+            assertTrue("stale scratch folder kept", !File(old, "_tmp_src").exists())
+            assertTrue("scratch folder of the running analysis removed", File(current, "_tmp_src").exists())
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

@@ -136,7 +136,53 @@ object AndroidRelightDepth {
         gridCache.get(key)?.let { return it }
         val grid = readDepthPng(key.path) ?: return null
         gridCache.put(key, grid)
+        markFolderUsed(File(key.path).parentFile)
         return grid
+    }
+
+    // ------------------------------------------------------------------ analysis cache housekeeping
+
+    private val usedFolders = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Refreshes the time of an analysis folder the first time it is read in this session (see [RelightCachePolicy]). */
+    private fun markFolderUsed(folder: File?) {
+        if (folder == null) return
+        if (usedFolders.add(folder.absolutePath)) runCatching { folder.setLastModified(System.currentTimeMillis()) }
+    }
+
+    /**
+     * Removes leftovers of interrupted analyses and, above [budgetBytes], the least recently used analysis folders under
+     * [root] (see [RelightCachePolicy]); [protectedNames] are never touched. Returns the number of folders removed.
+     */
+    fun sweepAnalysisCache(
+        root: File,
+        protectedNames: Set<String>,
+        budgetBytes: Long = RelightCachePolicy.ANDROID_BUDGET_BYTES,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        val folders = root.listFiles { f -> f.isDirectory } ?: return 0
+        val entries = ArrayList<RelightCachePolicy.Entry>(folders.size)
+        for (folder in folders) {
+            var size = 0L
+            var hasDepth = false
+            folder.walkTopDown().forEach { f ->
+                if (f.isFile) {
+                    size += f.length()
+                    if (!hasDepth && f.parentFile == folder && RelightCachePolicy.isDepthFrameName(f.name)) hasDepth = true
+                }
+            }
+            entries.add(RelightCachePolicy.Entry(folder.name, size, folder.lastModified(), hasDepth))
+        }
+        val doomed = RelightCachePolicy.selectForDeletion(entries, nowMs, budgetBytes, protectedNames)
+        var removed = 0
+        for (name in doomed) {
+            val f = File(root, name)
+            if (runCatching { f.deleteRecursively() }.getOrDefault(false)) {
+                removed++
+                usedFolders.remove(f.absolutePath)
+            }
+        }
+        return removed
     }
 
     /** Both frames of [request] decoded, blended in time and oriented like the picture. */
@@ -204,7 +250,8 @@ object AndroidRelightDepth {
                 val grid = resolveGrid(request)
                 if (grid != null) {
                     val field = Relight3DRenderer.prepareDepthField(
-                        grid.values, grid.width, grid.height, guidePixels, width, height, reliefStrength, maxWorkingLongSide
+                        grid.values, grid.width, grid.height, guidePixels, width, height, reliefStrength, maxWorkingLongSide,
+                        parallel = fieldParallel
                     )
                     fieldCache.put(key, field)
                     return field
@@ -219,7 +266,9 @@ object AndroidRelightDepth {
         val dh = max(8, (height * s).roundToInt())
         val smallPx = RelightDepthOps.grayThumbnail(guidePixels, width, height, dw, dh)
         val synth = Relight3DRenderer.synthesizeFallbackDepth(smallPx, dw, dh)
-        val field = Relight3DRenderer.prepareDepthField(synth, dw, dh, null, width, height, reliefStrength, maxWorkingLongSide)
+        val field = Relight3DRenderer.prepareDepthField(
+            synth, dw, dh, null, width, height, reliefStrength, maxWorkingLongSide, parallel = fieldParallel
+        )
         fieldCache.put(fbKey, field)
         return field
     }
@@ -251,11 +300,40 @@ object AndroidRelightDepth {
 
     // ------------------------------------------------------------------ parallel rendering
 
+    private const val POOL_THREAD_PREFIX = "edipro-relight-"
     private val threadIds = AtomicInteger()
     private val workers: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
     private val pool: ExecutorService by lazy {
         Executors.newFixedThreadPool(workers) { r ->
-            Thread(r, "edipro-relight-${threadIds.incrementAndGet()}").apply { isDaemon = true }
+            Thread(r, "$POOL_THREAD_PREFIX${threadIds.incrementAndGet()}").apply { isDaemon = true }
+        }
+    }
+
+    /**
+     * Runs the passes of [Relight3DRenderer.prepareDepthField] on the relight pool: the calling thread takes the first
+     * chunk and waits for the others. From a pool thread everything runs inline (no task ever waits on its own pool).
+     * The field is identical to a single-threaded one.
+     */
+    internal val fieldParallel = RelightParallelFor { tasks, body ->
+        if (tasks <= 1 || workers <= 1 || Thread.currentThread().name.startsWith(POOL_THREAD_PREFIX)) {
+            for (t in 0 until tasks) body(t)
+        } else {
+            val futures = ArrayList<Future<*>>(tasks - 1)
+            for (t in 1 until tasks) futures.add(pool.submit(Callable { body(t) }))
+            var failure: Throwable? = null
+            try {
+                body(0)
+            } catch (t: Throwable) {
+                failure = t
+            }
+            for (f in futures) {
+                try {
+                    f.get()
+                } catch (t: Throwable) {
+                    if (failure == null) failure = t.cause ?: t
+                }
+            }
+            failure?.let { throw it }
         }
     }
 

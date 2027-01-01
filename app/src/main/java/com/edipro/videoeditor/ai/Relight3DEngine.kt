@@ -181,6 +181,7 @@ class Relight3DEngine(
             val ortEnv = OrtEnvironment.getEnvironment()
             val opts = createSafeSessionOptions()
             val outDir = File(context.cacheDir, "ai_relight/${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
+            runCatching { AndroidRelightDepth.sweepAnalysisCache(outDir.parentFile ?: outDir, setOf(outDir.name)) }
             val depthFile = File(outDir, "depth_00000.png")
 
             ortEnv.createSession(modelManager.modelFile(variant).absolutePath, opts).use { session ->
@@ -233,6 +234,7 @@ class Relight3DEngine(
 
         val retriever = MediaMetadataRetriever()
         val seqDir = File(context.cacheDir, "ai_relight/${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
+        runCatching { AndroidRelightDepth.sweepAnalysisCache(seqDir.parentFile ?: seqDir, setOf(seqDir.name)) }
         try {
             retriever.setDataSource(context, sourceUri)
             val safeStart = minOf(trimStartMs, trimEndMs).coerceAtLeast(0L)

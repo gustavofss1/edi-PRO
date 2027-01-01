@@ -1,10 +1,12 @@
 package com.edipro.desktop.media
 
 import com.edipro.videoeditor.ai.Relight3DRenderer
+import com.edipro.videoeditor.ai.RelightCachePolicy
 import com.edipro.videoeditor.ai.RelightDepthCodec
 import com.edipro.videoeditor.ai.RelightDepthField
 import com.edipro.videoeditor.ai.RelightDepthGrid
 import com.edipro.videoeditor.ai.RelightDepthOps
+import com.edipro.videoeditor.ai.RelightParallelFor
 import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.RelightDepthRequest
 import java.awt.image.BufferedImage
@@ -181,7 +183,60 @@ object DesktopRelightDepth {
         gridCache.get(key)?.let { return it }
         val grid = readDepthPng(File(key.path)) ?: return null
         gridCache.put(key, grid)
+        markFolderUsed(File(key.path).parentFile)
         return grid
+    }
+
+    // ------------------------------------------------------------------ analysis cache housekeeping
+
+    private val usedFolders = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Refreshes the time of an analysis folder the first time it is read in this session (see [RelightCachePolicy]). */
+    private fun markFolderUsed(folder: File?) {
+        if (folder == null) return
+        if (usedFolders.add(folder.absolutePath)) runCatching { folder.setLastModified(System.currentTimeMillis()) }
+    }
+
+    /**
+     * Removes leftovers of interrupted analyses and, above [budgetBytes], the least recently used analysis folders under
+     * [root] (see [RelightCachePolicy]); [protectedNames] are never touched. Returns the number of folders removed.
+     */
+    fun sweepAnalysisCache(
+        root: File,
+        protectedNames: Set<String>,
+        budgetBytes: Long = RelightCachePolicy.DESKTOP_BUDGET_BYTES,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        val folders = root.listFiles { f -> f.isDirectory } ?: return 0
+        val entries = ArrayList<RelightCachePolicy.Entry>(folders.size)
+        for (folder in folders) {
+            var size = 0L
+            var hasDepth = false
+            folder.walkTopDown().forEach { f ->
+                if (f.isFile) {
+                    size += f.length()
+                    if (!hasDepth && f.parentFile == folder && RelightCachePolicy.isDepthFrameName(f.name)) hasDepth = true
+                }
+            }
+            entries.add(RelightCachePolicy.Entry(folder.name, size, folder.lastModified(), hasDepth))
+            // A scratch folder left inside a finished analysis (the process died before deleting it).
+            val tmp = File(folder, RelightCachePolicy.TEMP_FOLDER_NAME)
+            if (hasDepth && folder.name !in protectedNames && tmp.isDirectory &&
+                nowMs - tmp.lastModified() > RelightCachePolicy.STALE_INCOMPLETE_MS
+            ) {
+                runCatching { tmp.deleteRecursively() }
+            }
+        }
+        val doomed = RelightCachePolicy.selectForDeletion(entries, nowMs, budgetBytes, protectedNames)
+        var removed = 0
+        for (name in doomed) {
+            val f = File(root, name)
+            if (runCatching { f.deleteRecursively() }.getOrDefault(false)) {
+                removed++
+                usedFolders.remove(f.absolutePath)
+            }
+        }
+        return removed
     }
 
     /**
@@ -252,7 +307,8 @@ object DesktopRelightDepth {
                 val grid = resolveGrid(request)
                 if (grid != null) {
                     val field = Relight3DRenderer.prepareDepthField(
-                        grid.values, grid.width, grid.height, guidePixels, width, height, reliefStrength, maxWorkingLongSide
+                        grid.values, grid.width, grid.height, guidePixels, width, height, reliefStrength, maxWorkingLongSide,
+                        parallel = fieldParallel
                     )
                     fieldCache.put(key, field)
                     return field
@@ -280,7 +336,9 @@ object DesktopRelightDepth {
         val dh = max(8, (height * s).roundToInt())
         val smallPx = RelightDepthOps.grayThumbnail(guidePixels, width, height, dw, dh)
         val synth = Relight3DRenderer.synthesizeFallbackDepth(smallPx, dw, dh)
-        return Relight3DRenderer.prepareDepthField(synth, dw, dh, null, width, height, reliefStrength, maxWorkingLongSide)
+        return Relight3DRenderer.prepareDepthField(
+            synth, dw, dh, null, width, height, reliefStrength, maxWorkingLongSide, parallel = fieldParallel
+        )
     }
 
     /** Cheap content hash of ~1k pixels on a stride coprime with the width (cache key of prepared fields). */
@@ -311,14 +369,43 @@ object DesktopRelightDepth {
 
     // ------------------------------------------------------------------ parallel rendering
 
+    private const val POOL_THREAD_PREFIX = "edipro-relight-"
     private val threadIds = AtomicInteger()
     private val workers: Int = max(1, Runtime.getRuntime().availableProcessors())
     private val pool: ExecutorService = Executors.newFixedThreadPool(workers, ThreadFactory { r ->
-        Thread(r, "edipro-relight-${threadIds.incrementAndGet()}").apply {
+        Thread(r, "$POOL_THREAD_PREFIX${threadIds.incrementAndGet()}").apply {
             isDaemon = true
             priority = Thread.NORM_PRIORITY - 1
         }
     })
+
+    /**
+     * Runs the passes of [Relight3DRenderer.prepareDepthField] on the relight pool: the calling thread takes the first
+     * chunk and waits for the others. From a pool thread everything runs inline (no task ever waits on its own pool).
+     * The field is identical to a single-threaded one.
+     */
+    internal val fieldParallel = RelightParallelFor { tasks, body ->
+        if (tasks <= 1 || workers <= 1 || Thread.currentThread().name.startsWith(POOL_THREAD_PREFIX)) {
+            for (t in 0 until tasks) body(t)
+        } else {
+            val futures = ArrayList<Future<*>>(tasks - 1)
+            for (t in 1 until tasks) futures.add(pool.submit(Callable { body(t) }))
+            var failure: Throwable? = null
+            try {
+                body(0)
+            } catch (t: Throwable) {
+                failure = t
+            }
+            for (f in futures) {
+                try {
+                    f.get()
+                } catch (t: Throwable) {
+                    if (failure == null) failure = t.cause ?: t
+                }
+            }
+            failure?.let { throw it }
+        }
+    }
 
     /**
      * Relights [srcPixels] with [field] using every core: the frame is split in row bands rendered concurrently

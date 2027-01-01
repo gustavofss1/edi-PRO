@@ -4,6 +4,8 @@ import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.RelightLightType
 import com.edipro.videoeditor.model.RelightTargetZone
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -288,6 +290,8 @@ object Relight3DRenderer {
      * (silhouettes then follow the upsampled grid).
      *
      * The result is immutable: cache it per (depth frame, orientation, size, relief) and share it across threads.
+     * Pass a [parallel] runner (the platform's thread pool) to spread the work over several cores; the field is
+     * identical with or without it.
      */
     fun prepareDepthField(
         depth01: FloatArray,
@@ -297,7 +301,8 @@ object Relight3DRenderer {
         width: Int,
         height: Int,
         reliefStrength: Float,
-        maxWorkingLongSide: Int = DEFAULT_MAX_WORKING_LONG_SIDE
+        maxWorkingLongSide: Int = DEFAULT_MAX_WORKING_LONG_SIDE,
+        parallel: RelightParallelFor? = null
     ): RelightDepthField = RelightDepthFieldBuilder.build(
         depth01 = depth01,
         depthW = depthW,
@@ -306,7 +311,8 @@ object Relight3DRenderer {
         width = width,
         height = height,
         reliefStrength = reliefStrength,
-        maxWorkingLongSide = maxWorkingLongSide
+        maxWorkingLongSide = maxWorkingLongSide,
+        parallel = parallel
     )
 
     /**
@@ -377,6 +383,21 @@ object Relight3DRenderer {
         lightsOnly: Boolean = false,
         rowStart: Int = 0,
         rowEnd: Int = height
+    ) = relightRowsIntoImpl(dst, srcPixels, width, height, field, config, localOutputTimeMs, lightsOnly, rowStart, rowEnd, true)
+
+    /** [relightRowsInto] with the light-bounds culling switchable ([cullLights] = false shades every pixel). */
+    internal fun relightRowsIntoImpl(
+        dst: IntArray,
+        srcPixels: IntArray,
+        width: Int,
+        height: Int,
+        field: RelightDepthField,
+        config: RelightData,
+        localOutputTimeMs: Long,
+        lightsOnly: Boolean,
+        rowStart: Int,
+        rowEnd: Int,
+        cullLights: Boolean
     ) {
         val n = width * height
         if (width <= 0 || height <= 0 || srcPixels.size < n || dst.size < n) return
@@ -393,7 +414,9 @@ object Relight3DRenderer {
         val fDepth = field.depth
         val fNormals = field.normals
         if (fDepth.size < fw * fh || fNormals.size < fw * fh * 3) {
-            relightRowsInto(dst, srcPixels, width, height, flatDepthField(width, height), config, localOutputTimeMs, lightsOnly, rs, re)
+            relightRowsIntoImpl(
+                dst, srcPixels, width, height, flatDepthField(width, height), config, localOutputTimeMs, lightsOnly, rs, re, cullLights
+            )
             return
         }
 
@@ -431,6 +454,34 @@ object Relight3DRenderer {
             lG[i] = ((argb ushr 8) and 0xFF) / 255f
             lB[i] = (argb and 0xFF) / 255f
         }
+
+        // Light bounds: the pixel rectangle outside which a light adds exactly nothing (its attenuation or beam edge
+        // reaches zero at a 2D distance, and the 3D distance is never shorter). Pixels outside every rectangle skip the
+        // light loop; in lights-only mode they are a plain copy of the source. The output is identical either way.
+        val lX0 = IntArray(lightCount)
+        val lX1 = IntArray(lightCount)
+        val lY0 = IntArray(lightCount)
+        val lY1 = IntArray(lightCount)
+        val aspectForBounds = width.toFloat() / max(1, height).toFloat()
+        val spanX = max(1, width - 1).toFloat()
+        val spanY = max(1, height - 1).toFloat()
+        for (i in 0 until lightCount) {
+            val reach = if (cullLights) lightReach(lType[i], lRad[i]) else -1f
+            if (reach < 0f) {
+                lX0[i] = 0
+                lX1[i] = width
+                lY0[i] = 0
+                lY1[i] = height
+            } else {
+                // One pixel of margin on each side keeps the test conservative under float rounding.
+                val du = reach / aspectForBounds
+                lX0[i] = (floor((lX[i] - du) * spanX).toInt() - 1).coerceIn(0, width)
+                lX1[i] = (ceil((lX[i] + du) * spanX).toInt() + 2).coerceIn(0, width)
+                lY0[i] = (floor((lY[i] - reach) * spanY).toInt() - 1).coerceIn(0, height)
+                lY1[i] = (ceil((lY[i] + reach) * spanY).toInt() + 2).coerceIn(0, height)
+            }
+        }
+        val rowLights = IntArray(lightCount)
 
         // Centre-aligned bilinear mapping image pixel -> field texel, per column and per row.
         val colX0 = IntArray(width)
@@ -473,7 +524,26 @@ object Relight3DRenderer {
             val rowOff = y * width
             val blurRowOff = ri * width
 
+            // Lights whose rectangle covers this row, and the columns they cover together.
+            var rowLightCount = 0
+            var rowX0 = width
+            var rowX1 = 0
+            for (li in 0 until lightCount) {
+                if (y < lY0[li] || y >= lY1[li] || lX1[li] <= lX0[li]) continue
+                rowLights[rowLightCount++] = li
+                rowX0 = min(rowX0, lX0[li])
+                rowX1 = max(rowX1, lX1[li])
+            }
+            if (lightsOnly && rowLightCount == 0) {
+                srcPixels.copyInto(dst, rowOff, rowOff, rowOff + width)
+                continue
+            }
+
             for (x in 0 until width) {
+                if (lightsOnly && (x < rowX0 || x >= rowX1)) {
+                    dst[rowOff + x] = srcPixels[rowOff + x]
+                    continue
+                }
                 val u = x * invW
                 val fx0 = colX0[x]
                 val fx1 = colX1[x]
@@ -520,7 +590,9 @@ object Relight3DRenderer {
                 var addG = 0f
                 var addB = 0f
 
-                for (li in 0 until lightCount) {
+                for (k in 0 until rowLightCount) {
+                    val li = rowLights[k]
+                    if (x < lX0[li] || x >= lX1[li]) continue
                     val zoneMask = when (lZone[li]) {
                         zoneFg -> fgMask
                         zoneBg -> 1f - fgMask
@@ -752,6 +824,18 @@ object Relight3DRenderer {
         if (x <= 0.78f) return x
         val excess = x - 0.78f
         return (0.78f + 0.22f * (excess / (excess + 0.22f))).coerceAtMost(1f)
+    }
+
+    /**
+     * Image-height distance (2D, in the renderer's aspect-corrected uv) beyond which a light of [type] and [radius]
+     * adds exactly nothing, or -1 when it reaches the whole frame (directional light). Must match the shading models
+     * in [relightRowsInto]: point = attenuation radius, rim = 1.15x attenuation radius, spot = outer beam edge.
+     */
+    internal fun lightReach(type: Int, radius: Float): Float = when (type) {
+        RelightLightType.DIRECTIONAL.ordinal -> -1f
+        RelightLightType.RIM.ordinal -> (radius * 1.15f).coerceAtLeast(0.10f)
+        RelightLightType.SPOTLIGHT.ordinal -> radius * 1.05f
+        else -> radius.coerceAtLeast(0.10f)
     }
 
     private fun smoothAttenuation(dist: Float, radius: Float): Float {

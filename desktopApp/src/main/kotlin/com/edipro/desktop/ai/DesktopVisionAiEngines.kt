@@ -11,6 +11,7 @@ import com.edipro.videoeditor.ai.DetectedFaceBox
 import com.edipro.videoeditor.ai.EnhanceImageMath
 import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.ai.RelightAnalysisPlan
+import com.edipro.videoeditor.ai.RelightCachePolicy
 import com.edipro.videoeditor.ai.RelightDepthRangeStabilizer
 import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.BackgroundCutoutData
@@ -719,6 +720,12 @@ class DesktopRelightEngine(
         const val PHOTO_INFER_DIM = 518
         const val VIDEO_INFER_DIM = 518
 
+        /**
+         * Inference size for long clips (more frames than [RelightAnalysisPlan.TARGET_MAX_FRAMES] even at the minimum
+         * fps): ~1.7x faster and ~1.7x smaller depth files, the size Android uses for every video.
+         */
+        const val VIDEO_INFER_DIM_LONG = 392
+
         /** Long side of the frames FFmpeg extracts for the analysis (larger than the inference size). */
         const val VIDEO_FRAME_MAX_DIM = 720
 
@@ -731,6 +738,22 @@ class DesktopRelightEngine(
         /** Frames needed to cover the clip at [fps], capped at [HARD_MAX_FRAMES]. */
         fun analysisFrameBudget(fps: Int, durationMs: Long): Int =
             RelightAnalysisPlan.frameCount(fps, durationMs, HARD_MAX_FRAMES)
+
+        /** Inference size of a video analysis with [frameBudget] frames. */
+        fun videoInferDim(frameBudget: Int): Int =
+            if (frameBudget > RelightAnalysisPlan.TARGET_MAX_FRAMES) VIDEO_INFER_DIM_LONG else VIDEO_INFER_DIM
+
+        /** Short pt-BR estimate of the time left ("faltam ~3 min"), or "" before there is enough data. */
+        fun remainingLabel(done: Int, total: Int, elapsedMs: Long): String {
+            if (done < 2 || total <= done || elapsedMs <= 0L) return ""
+            val leftMs = elapsedMs.toDouble() / done * (total - done)
+            val sec = (leftMs / 1000.0).toLong()
+            return when {
+                sec < 60 -> " · faltam ~${maxOf(5L, (sec + 4) / 5 * 5)} s"
+                sec < 3600 -> " · faltam ~${(sec + 30) / 60} min"
+                else -> " · faltam ~${sec / 3600} h ${((sec % 3600) + 30) / 60} min"
+            }
+        }
     }
 
     suspend fun analyzePhotoDepth(
@@ -759,6 +782,7 @@ class DesktopRelightEngine(
 
             onProgress(0.85f, "Salvando mapa de profundidade 3D...")
             val outDir = File(cacheRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
+            runCatching { DesktopRelightDepth.sweepAnalysisCache(cacheRoot, setOf(outDir.name)) }
             val depthFile = File(outDir, "depth_photo.png")
             DesktopRelightDepth.writeDepthPng(depthGrid, dw, dh, depthFile)
 
@@ -802,7 +826,9 @@ class DesktopRelightEngine(
         val safeFps = analysisFps(fps, durationMs)
         val frameBudget = analysisFrameBudget(safeFps, durationMs)
         val seqDir = File(cacheRoot, "${clipId}_${System.currentTimeMillis()}").apply { mkdirs() }
-        val tmpDir = File(seqDir, "_tmp_src").apply { mkdirs() }
+        val tmpDir = File(seqDir, RelightCachePolicy.TEMP_FOLDER_NAME).apply { mkdirs() }
+        runCatching { DesktopRelightDepth.sweepAnalysisCache(cacheRoot, setOf(seqDir.name)) }
+        val inferDim = videoInferDim(frameBudget)
         try {
             onProgress(0.05f, "Extraindo quadros do vídeo (${safeFps} fps)...")
             val extraction = DesktopVisionHelpers.extractSequenceFramesDetailed(
@@ -830,17 +856,19 @@ class DesktopRelightEngine(
             }
 
             ortEnv.createSession(models.relightDepthFile(variant).absolutePath, opts).use { session ->
+                val loopStart = System.currentTimeMillis()
                 srcFiles.forEachIndexed { i, frameFile ->
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     val p = 0.12f + 0.86f * (i.toFloat() / srcFiles.size.toFloat())
-                    onProgress(p, "Mapeando profundidade 3D (${i + 1}/${srcFiles.size} a ${safeFps} fps)...")
+                    val eta = remainingLabel(i, srcFiles.size, System.currentTimeMillis() - loopStart)
+                    onProgress(p, "Mapeando profundidade 3D (${i + 1}/${srcFiles.size} a ${safeFps} fps)$eta")
                     val img = runCatching { ImageIO.read(frameFile) }.getOrNull()
                     if (img == null) {
                         // Keep indices aligned with time: repeat the previous depth (or the first good one later).
                         if (stabilizer.hasFrame) store(stabilizer.pushRepeat()) else pendingLeadingFailures++
                         return@forEachIndexed
                     }
-                    val (rawDepth, dw, dh) = inferRawDepth(ortEnv, session, DesktopMediaEngine.toArgb(img), maxInferDim = VIDEO_INFER_DIM)
+                    val (rawDepth, dw, dh) = inferRawDepth(ortEnv, session, DesktopMediaEngine.toArgb(img), maxInferDim = inferDim)
                     repeat(pendingLeadingFailures + 1) { store(stabilizer.push(rawDepth, dw, dh)) }
                     pendingLeadingFailures = 0
                     goodFrames++

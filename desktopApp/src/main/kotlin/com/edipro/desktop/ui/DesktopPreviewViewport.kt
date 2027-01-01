@@ -69,7 +69,7 @@ fun DesktopPreviewViewport(
     val activeRelight = controller.resolveActiveRelightData(state)
     val activeVisualLocalMs = controller.resolveActiveVisualLocalMs(state)
 
-    val zoomHiResTier = if (state.isPlaying) 420 else ((560f * previewZoom.coerceAtLeast(1f) / 160f + 0.5f).toInt() * 160).coerceIn(560, 1920)
+    val zoomHiResTier = previewDetailTier(state.isPlaying, previewZoom)
 
     // Render WYSIWYG preview frame asynchronously whenever visual state, playhead, or zoom detail tier changes
     val previewKey = remember(
@@ -480,3 +480,12 @@ private fun TransportIcon(icon: androidx.compose.ui.graphics.vector.ImageVector,
     }
 }
 
+/**
+ * Long side (px) the preview frame is rendered at: 420 px while playing; when paused 560 px at 100 % zoom (or less), then
+ * the next 160-px step that covers the zoomed size, up to 1920 px.
+ */
+internal fun previewDetailTier(isPlaying: Boolean, zoom: Float): Int {
+    if (isPlaying) return 420
+    val extraSteps = (560f * zoom.coerceAtLeast(1f) - 560f) / 160f
+    return (560 + kotlin.math.ceil(extraSteps - 0.001f).toInt().coerceAtLeast(0) * 160).coerceIn(560, 1920)
+}

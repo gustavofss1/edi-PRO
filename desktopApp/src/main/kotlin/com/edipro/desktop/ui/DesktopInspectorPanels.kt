@@ -793,15 +793,26 @@ private fun CutoutInspector(controller: DesktopEditorController) {
     }
 }
 
+/** How often the Luz 3D panel checks again that the analysed depth map is still on disk. */
+private const val DEPTH_RECHECK_MS = 2_000L
+
 @Composable
 private fun RelightInspector(controller: DesktopEditorController) {
     val state by controller.projectState.collectAsState()
     val ui by controller.relightState.collectAsState()
     val relight = controller.resolveActiveRelightData(state)
     val selectedLight = relight?.lights?.firstOrNull { it.id == ui.selectedLightId } ?: relight?.lights?.firstOrNull()
-    val depthMissing = remember(relight?.hasAiDepthMap, relight?.isVideoSequence, relight?.depthImagePath, relight?.frameDir, relight?.startFrameIndex, relight?.frameCount) {
-        DesktopRelightDepth.isAnalysedDepthMissing(relight)
+    // A file check, done again at once when the clip points at other files and every couple of seconds while the panel
+    // is open (the analysis folder can be deleted meanwhile).
+    val depthKeys = arrayOf<Any?>(relight?.hasAiDepthMap, relight?.isVideoSequence, relight?.depthImagePath, relight?.frameDir, relight?.startFrameIndex, relight?.frameCount)
+    val depthMissingState = remember(*depthKeys) { mutableStateOf(DesktopRelightDepth.isAnalysedDepthMissing(relight)) }
+    LaunchedEffect(*depthKeys) {
+        while (true) {
+            kotlinx.coroutines.delay(DEPTH_RECHECK_MS)
+            depthMissingState.value = DesktopRelightDepth.isAnalysedDepthMissing(relight)
+        }
     }
+    val depthMissing = depthMissingState.value
 
     StudioSectionCard("Presets de Iluminação 3D (Arraste as luzes no vídeo!)") {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -833,24 +844,18 @@ private fun RelightInspector(controller: DesktopEditorController) {
                         .clip(RoundedCornerShape(12.dp))
                         .background(ZorinColors.AccentAmber.copy(alpha = 0.12f))
                         .border(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                        .padding(start = 10.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(Icons.Default.Warning, null, tint = ZorinColors.AccentAmber, modifier = Modifier.size(16.dp))
+                    // The action is the button right below ("Recalcular Profundidade 3D").
                     Text(
-                        "Mapa de profundidade não encontrado. A luz usa um relevo aproximado.",
+                        "Mapa de profundidade não encontrado. A luz usa um relevo aproximado até você recalcular a profundidade.",
                         color = ZorinColors.AccentAmber,
                         fontSize = 11.sp,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(
-                        onClick = { controller.runRelightDepthAnalysis() },
-                        enabled = ui.currentModelStatus() is AiModelStatus.Ready,
-                        contentPadding = PaddingValues(horizontal = 8.dp)
-                    ) {
-                        Text("Recalcular", color = ZorinColors.AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
                 }
             }
             Button(

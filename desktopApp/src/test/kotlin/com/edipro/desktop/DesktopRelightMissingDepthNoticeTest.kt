@@ -33,7 +33,7 @@ import java.io.File
 import javax.imageio.ImageIO
 import kotlin.io.path.createTempDirectory
 
-/** The Luz 3D panel tells when a clip's analysed depth map is gone from the disk and offers to recalculate it. */
+/** The Luz 3D panel tells when a clip's analysed depth map is gone from the disk (recalculated with the button below). */
 class DesktopRelightMissingDepthNoticeTest {
 
     private var clock = 0L
@@ -141,6 +141,16 @@ class DesktopRelightMissingDepthNoticeTest {
                 val withNotice = amberPixels(missing)
                 val without = amberPixels(found)
                 assertTrue("aviso não apareceu ($withNotice px âmbar com o mapa ausente, $without com ele)", withNotice > without + 150)
+
+                // Deleting the analysis while the panel stays open brings the notice back within a few seconds.
+                assertTrue(present.delete())
+                val end = System.currentTimeMillis() + 10_000L
+                var back = amberPixels(scene.frame().png())
+                while (back <= without + 150 && System.currentTimeMillis() < end) {
+                    Thread.sleep(250L)
+                    back = amberPixels(scene.frame().png())
+                }
+                assertTrue("aviso não voltou depois de apagar o mapa ($back px âmbar, $without sem o aviso)", back > without + 150)
             } finally {
                 scene.close()
             }

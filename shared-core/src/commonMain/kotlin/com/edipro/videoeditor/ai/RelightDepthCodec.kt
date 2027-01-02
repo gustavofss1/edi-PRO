@@ -129,6 +129,25 @@ object RelightDepthCodec {
         require(width > 0 && height > 0 && samples.size >= n) { "Invalid depth grid" }
         return LegacyDepthReconstruction.reconstruct(FloatArray(n) { (samples[it] and 0xFF).toFloat() }, width, height)
     }
+
+    private const val VIDEO_FRAME_PREFIX = "depth_"
+    private const val VIDEO_FRAME_SUFFIX = ".png"
+
+    /**
+     * The map of the next analysed frame of a video (`.../depth_00041.png` -> `.../depth_00042.png`), or null for any
+     * other name (a photo's `depth_photo.png`) or when the number would need another digit. The platforms use it to
+     * rebuild legacy maps ahead while a video plays.
+     */
+    fun nextVideoFramePath(path: String): String? {
+        val slash = max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+        val name = path.substring(slash + 1)
+        if (!name.startsWith(VIDEO_FRAME_PREFIX) || !name.endsWith(VIDEO_FRAME_SUFFIX)) return null
+        val digits = name.substring(VIDEO_FRAME_PREFIX.length, name.length - VIDEO_FRAME_SUFFIX.length)
+        if (digits.isEmpty() || digits.length > 9 || digits.any { it !in '0'..'9' }) return null
+        val next = (digits.toInt() + 1).toString().padStart(digits.length, '0')
+        if (next.length != digits.length) return null
+        return path.substring(0, slash + 1) + VIDEO_FRAME_PREFIX + next + VIDEO_FRAME_SUFFIX
+    }
 }
 
 /**
@@ -137,27 +156,34 @@ object RelightDepthCodec {
  * The old analysis ran the depth model at a low resolution (322 px on the long side for video), box-blurred the
  * normalized depth with a 5x5 window and stored it in 8 bits. Both leave marks that the field builder turns into
  * visible faults up close:
+ * - the 8-bit steps leave terraces on smooth surfaces: flat facets and hard lines on the skin;
  * - the blur turned every silhouette into a linear ramp about 5 texels wide; the builder spreads its silhouette seeds
- *   over the whole ramp and misplaces the near-side relief and the bevel: flat facets on the skin and a dark line
- *   inside the outline. This is the main cause (the same map without the blur renders clean, at 8 or 16 bits);
- * - the 8-bit steps leave terraces on smooth surfaces.
+ *   over the whole ramp and misplaces the near-side relief and the bevel.
  *
  * Two steps, in 8-bit code units:
  * 1. Dequantization: edge-aware recursive smoothing (a domain-transform filter that only couples neighbours whose
  *    codes differ by less than 3) whose result is put back inside each pixel's quantization bin (±0.5 code) after
  *    every pass. Smooth surfaces become smooth ramps; no value moves by more than half a code.
- * 2. Ramp compression: a pixel on a blurred silhouette walks along its gradient in both directions until the slope
- *    falls away (a soft stop), which gives the plateau values on each side, and is remapped to a 1-texel antialiased
- *    step at the middle of the ramp, the position of the edge before the blur. Only ramps with the blur's signature are
- *    touched: a rise of 12..24 codes or more, 3..8.5 texels from plateau to plateau, and no step between 4-neighbours
- *    on the way above 28..35% of the rise (the 5x5 box bounds every such step to a fifth of the local range, so a
- *    larger one is a crisp edge). Long slopes, crisp steps and small relief are left alone.
+ * 2. Edge restoration, for large depth steps only (silhouettes). A pixel walks along its gradient in both directions
+ *    until the profile levels off (a soft stop where a step falls below 25..12% of the steepest one) and measures the
+ *    rise, the centroid and the variance of the gradient profile it crossed. A 5x5 box keeps the centroid of an edge
+ *    and adds exactly 2 texel² to that variance in any direction, so the edge before the blur is known: same centre,
+ *    variance minus 2. The profile is redrawn as a smoothstep of that variance plus the 0.5 texel² of the new
+ *    analysis' [1,2,1] denoise, so a rebuilt silhouette is as crisp as a new one, not a 1-texel cliff. It is only
+ *    done where the blur is the likely cause:
+ *    - rises from 45 codes (fully from 75): the silhouettes the old render already treated as depth edges. Smaller
+ *      steps (a thumb over the palm, folds) are left as they were, so no new outline appears inside the subject;
+ *    - profiles at least as wide as the box (variance 1.5..1.9 and up: a narrower one cannot come from it), and less
+ *      and less for wider ones (3..6: soft edges and rounded relief are not steepened);
+ *    - profiles that level off on both sides within 9..11 texels (long slopes are left alone) and whose steps between
+ *      4-neighbours all stay below 28..35% of the rise (a 5x5 box bounds every such step to a fifth of the local
+ *      range, so a larger one is a crisp edge, which is kept).
  *
  * Every decision is a smoothstep, so the result is continuous in the input: the frames of a video, analysed one by
  * one, do not shimmer. Flat maps and maps of flat areas with crisp steps (3 codes or more) between them come back
- * unchanged, bit for bit.
- * About 10 ms for a 182x322 video frame and 30-35 ms for a 392x518 photo on one core; each map is rebuilt once when
- * it is read and then cached with its grid.
+ * unchanged, bit for bit. About 6-12 ms for a 182x322 video frame and 20-35 ms for a photo map of 518 texels on one
+ * desktop core; each map is rebuilt once when it is read, then cached with its grid (the apps rebuild the next video
+ * frame ahead, off the render thread).
  */
 internal object LegacyDepthReconstruction {
 
@@ -168,20 +194,28 @@ internal object LegacyDepthReconstruction {
     private const val LINK_FULL = 1f
     private const val LINK_ZERO = 3f
 
-    // Ramp compression.
-    private const val SLOPE_MIN = 1f
+    // Edge restoration.
+    private const val SLOPE_MIN = 1f // codes per texel
     private const val SLOPE_FULL = 2f
     private const val WALK_STEPS = 7
-    private const val END_START = 0.45f
-    private const val END_FULL = 0.2f
-    private const val RISE_MIN = 12f
-    private const val RISE_FULL = 24f
-    private const val LENGTH_MIN = 3f
-    private const val LENGTH_FULL = 4f
-    private const val LENGTH_LONG = 6.5f
-    private const val LENGTH_MAX = 8.5f
-    private const val STEP_FULL = 0.28f
+    private const val TAIL_START = 0.25f // a walk ends where a step falls below 25..12% of the steepest one met
+    private const val TAIL_FULL = 0.12f
+    private const val TAIL_FLOOR = 0.3f // ... or below 0.4..0.3 codes
+    private const val RISE_MIN = 45f
+    private const val RISE_FULL = 75f
+    private const val BOX_VARIANCE = 2f // texel², added by the old 5x5 box to any edge profile
+    private const val TARGET_VARIANCE = 0.5f // texel², added by the new analysis' [1,2,1] denoise
+    private const val NARROW_MIN = 1.5f
+    private const val NARROW_FULL = 1.9f
+    private const val WIDE_FULL = 3f
+    private const val WIDE_MAX = 6f
+    private const val LENGTH_FULL = 9f
+    private const val LENGTH_MAX = 11f
+    private const val STEP_FULL = 0.28f // a 4-neighbour step above 28..35% of the rise cannot come from the box
     private const val STEP_MAX = 0.35f
+    private const val STRENGTH_FULL = 0.3f
+    private const val MIN_VARIANCE = 1f / 12f // a 1-texel antialiased step
+    private const val SMOOTHSTEP_VARIANCE = 20f // a smoothstep over width W has variance W² / 20
 
     /** [codes] are the 8-bit samples (0..255) of a `width x height` map; returns depth 0..1. */
     fun reconstruct(codes: FloatArray, width: Int, height: Int): FloatArray {
@@ -190,7 +224,7 @@ internal object LegacyDepthReconstruction {
         val out = if (width < 3 || height < 3) {
             codes.copyOf(n)
         } else {
-            compressRamps(dequantize(codes, width, height), width, height)
+            restoreEdges(dequantize(codes, width, height), width, height)
         }
         for (i in 0 until n) out[i] = (out[i] / 255f).coerceIn(0f, 1f)
         return out
@@ -255,11 +289,16 @@ internal object LegacyDepthReconstruction {
         }
     }
 
-    // ------------------------------------------------------------------ ramp compression
+    // ------------------------------------------------------------------ edge restoration
 
-    internal fun compressRamps(u: FloatArray, w: Int, h: Int): FloatArray {
+    internal fun restoreEdges(u: FloatArray, w: Int, h: Int, prune: Boolean = true): FloatArray {
         val n = w * h
         val out = u.copyOf(n)
+        // A walk only counts rising steps and stays within WALK_STEPS texels, so its rise is at most the span of the
+        // codes around the texel: where that span is below RISE_MIN the texel is left as it is, with no walk (the
+        // same result, fewer walks).
+        val spans = if (prune) blockSpans(u, w, h) else null
+        val blocksPerRow = (w + SPAN_BLOCK - 1) / SPAN_BLOCK
         // Largest step between each texel and its 4-neighbours.
         val step = FloatArray(n)
         for (y in 0 until h) {
@@ -274,10 +313,11 @@ internal object LegacyDepthReconstruction {
                 step[i] = s
             }
         }
-        val up = FloatArray(4)
-        val down = FloatArray(4)
+        val up = FloatArray(WALK_RESULTS)
+        val down = FloatArray(WALK_RESULTS)
         for (y in 0 until h) {
             for (x in 0 until w) {
+                if (spans != null && spans[(y / SPAN_BLOCK) * blocksPerRow + x / SPAN_BLOCK] < RISE_MIN - SPAN_MARGIN) continue
                 val i = y * w + x
                 val gx = when (x) {
                     0 -> u[i + 1] - u[i]
@@ -294,37 +334,87 @@ internal object LegacyDepthReconstruction {
                 val nx = gx / g
                 val ny = gy / g
                 walk(u, step, w, h, x, y, nx, ny, 1f, g, up)
-                if (up[1] >= LENGTH_MAX) continue // a slope, not a blurred step: the weight below would be 0
                 walk(u, step, w, h, x, y, nx, ny, -1f, g, down)
-                val high = up[0]
-                val low = down[0]
-                val rise = high - low
+                val rise = up[RISE] + down[RISE]
                 if (rise <= RISE_MIN) continue
-                val length = up[1] + down[1]
-                val steepest = max(up[2], down[2])
-                val crisp = max(step[i], max(up[3], down[3]))
+                // A walk that never levels off is on a long slope, not on a blurred edge.
+                val levelled = 1f - max(up[ALIVE], down[ALIVE])
+                if (levelled <= 0f) continue
+                val mean = (up[MOMENT1] + down[MOMENT1]) / rise
+                val variance = (up[MOMENT2] + down[MOMENT2]) / rise - mean * mean
+                val strength = smoothstep(RISE_MIN, RISE_FULL, rise) * smoothstep(WIDE_MAX, WIDE_FULL, variance)
+                val crisp = max(step[i], max(up[CRISP], down[CRISP]))
                 val weight = smoothstep(SLOPE_MIN, SLOPE_FULL, g) *
-                    smoothstep(RISE_MIN, RISE_FULL, rise) *
-                    smoothstep(LENGTH_MIN, LENGTH_FULL, length) *
-                    smoothstep(LENGTH_MAX, LENGTH_LONG, length) *
-                    smoothstep(STEP_MAX, STEP_FULL, crisp / rise)
+                    smoothstep(NARROW_MIN, NARROW_FULL, variance) *
+                    smoothstep(LENGTH_MAX, LENGTH_FULL, up[EXTENT] + down[EXTENT]) *
+                    smoothstep(STEP_MAX, STEP_FULL, crisp / rise) *
+                    smoothstep(0f, STRENGTH_FULL, strength) *
+                    levelled
                 if (weight <= 0f) continue
+                // The edge before the blur (variance minus the box's), drawn as the new analysis would have it.
+                val target = max(variance - (BOX_VARIANCE - TARGET_VARIANCE) * strength, MIN_VARIANCE)
+                val width = sqrt(SMOOTHSTEP_VARIANCE * target)
+                val t = (0.5f - mean / width).coerceIn(0f, 1f)
                 val v = u[i]
-                // Signed distance (texels) from the middle of the ramp, then the area of the pixel past the edge.
-                val t = (0.5f + (v - 0.5f * (low + high)) / steepest).coerceIn(0f, 1f)
-                val sharp = low + (high - low) * t
-                out[i] = v + weight * (sharp - v)
+                val profile = v - down[RISE] + rise * t * t * (3f - 2f * t)
+                out[i] = v + weight * (profile - v)
             }
         }
         return out
     }
 
+    private const val SPAN_BLOCK = WALK_STEPS + 1 // texels: a walk stays within this block and its 8 neighbours
+    private const val SPAN_MARGIN = 0.01f // codes, far above the rounding of a walk's sums
+
     /**
-     * Soft walk from (x, y) along `sign * n`, one texel per step. Each step may be where the ramp ends (its rise falls
-     * below 45..20% of the steepest step met so far); writes the expected plateau value past the end, the expected
-     * ramp extent in texels (a walk that never ends counts as [WALK_STEPS] + 2), the steepest step and the largest
-     * 4-neighbour [step] met before the end. The last two are weighted by the share of the walk still on the ramp, so
-     * that a walk that only just ends does not jump to a steeper step further on.
+     * For each block of `SPAN_BLOCK²` texels, max minus min of [u] over the block and its 8 neighbours: never below
+     * the span of the codes within SPAN_BLOCK texels of any texel of the block, where its walks sample.
+     */
+    private fun blockSpans(u: FloatArray, w: Int, h: Int): FloatArray {
+        val bw = (w + SPAN_BLOCK - 1) / SPAN_BLOCK
+        val bh = (h + SPAN_BLOCK - 1) / SPAN_BLOCK
+        val hi = FloatArray(bw * bh) { Float.NEGATIVE_INFINITY }
+        val lo = FloatArray(bw * bh) { Float.POSITIVE_INFINITY }
+        for (y in 0 until h) {
+            val row = (y / SPAN_BLOCK) * bw
+            for (x in 0 until w) {
+                val v = u[y * w + x]
+                val k = row + x / SPAN_BLOCK
+                if (v > hi[k]) hi[k] = v
+                if (v < lo[k]) lo[k] = v
+            }
+        }
+        val spans = FloatArray(bw * bh)
+        for (by in 0 until bh) {
+            for (bx in 0 until bw) {
+                var top = Float.NEGATIVE_INFINITY
+                var bottom = Float.POSITIVE_INFINITY
+                for (yy in max(by - 1, 0)..min(by + 1, bh - 1)) {
+                    for (xx in max(bx - 1, 0)..min(bx + 1, bw - 1)) {
+                        top = max(top, hi[yy * bw + xx])
+                        bottom = min(bottom, lo[yy * bw + xx])
+                    }
+                }
+                spans[by * bw + bx] = top - bottom
+            }
+        }
+        return spans
+    }
+
+    private const val RISE = 0
+    private const val EXTENT = 1
+    private const val MOMENT1 = 2
+    private const val MOMENT2 = 3
+    private const val ALIVE = 4
+    private const val CRISP = 5
+    private const val WALK_RESULTS = 6
+
+    /**
+     * Soft walk from (x, y) along `sign * n`, one texel per step, while the profile keeps rising: each step may be the
+     * end (its rise falls below 25..12% of the steepest step met so far). Writes the rise met before the end, the
+     * extent in texels, the first and second moments of the rise about (x, y) (each step counted at its middle,
+     * signed along the gradient), the share of the walk still going after [WALK_STEPS] steps and the largest
+     * 4-neighbour [step] met on the way (weighted by the share of the walk still going).
      */
     private fun walk(
         u: FloatArray, step: FloatArray, w: Int, h: Int, x: Int, y: Int, nx: Float, ny: Float, sign: Float, g: Float,
@@ -332,36 +422,37 @@ internal object LegacyDepthReconstruction {
     ) {
         var prev = u[y * w + x]
         var alive = 1f
-        var value = 0f
+        var rise = 0f
         var extent = 0f
-        var steepest = g // drives the end test
-        var reach = g // steepest step on the ramp
+        var m1 = 0f
+        var m2 = 0f
         var crisp = 0f
+        var steepest = g
         val sx = sign * nx
         val sy = sign * ny
         for (k in 1..WALK_STEPS) {
             val px = x + sx * k
             val py = y + sy * k
             val v = bilinear(u, w, h, px, py)
-            crisp = max(crisp, alive * bilinear(step, w, h, px, py))
             val d = sign * (v - prev)
             if (d > steepest) steepest = d
-            reach = max(reach, alive * d)
-            val p = alive * smoothstep(END_START * steepest, END_FULL * steepest, d)
-            value += p * v
-            extent += p * (k - 1)
-            alive -= p
-            prev = v
+            alive *= 1f - smoothstep(max(TAIL_START * steepest, TAIL_FLOOR + 0.1f), max(TAIL_FULL * steepest, TAIL_FLOOR), d)
             if (alive <= 0f) break
+            crisp = max(crisp, alive * bilinear(step, w, h, px, py))
+            val rising = alive * max(d, 0f)
+            val s = sign * (k - 0.5f)
+            rise += rising
+            m1 += rising * s
+            m2 += rising * s * s
+            extent += alive
+            prev = v
         }
-        if (alive > 0f) {
-            value += alive * prev
-            extent += alive * (WALK_STEPS + 2)
-        }
-        res[0] = value
-        res[1] = extent
-        res[2] = reach
-        res[3] = crisp
+        res[RISE] = rise
+        res[EXTENT] = extent
+        res[MOMENT1] = m1
+        res[MOMENT2] = m2
+        res[ALIVE] = max(alive, 0f)
+        res[CRISP] = crisp
     }
 
     private fun bilinear(u: FloatArray, w: Int, h: Int, fx: Float, fy: Float): Float {

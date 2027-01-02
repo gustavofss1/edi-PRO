@@ -13,9 +13,11 @@ import java.awt.image.BufferedImage
 import java.awt.image.IndexColorModel
 import java.io.File
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
@@ -60,23 +62,32 @@ object DesktopRelightDepth {
      * New maps decode exactly; legacy 8-bit gray maps (judged on the whole map) are rebuilt by the codec's whole-map
      * decoders so they do not render faceted up close (see `LegacyDepthReconstruction`).
      */
-    fun readDepthPng(file: File): RelightDepthGrid? {
+    fun readDepthPng(file: File): RelightDepthGrid? = readDepth(file)?.grid
+
+    private fun readDepth(file: File): DecodedDepth? {
         val img = runCatching { ImageIO.read(file) }.getOrNull() ?: return null
-        return decodeDepthImage(img)
+        return decodeDepth(img)
     }
 
     /** See [readDepthPng]. */
-    fun decodeDepthImage(img: BufferedImage): RelightDepthGrid? {
+    fun decodeDepthImage(img: BufferedImage): RelightDepthGrid? = decodeDepth(img)?.grid
+
+    /** A decoded map and whether it was a legacy 8-bit gray one (rebuilt, so worth reading ahead). */
+    private class DecodedDepth(val grid: RelightDepthGrid, val legacy: Boolean)
+
+    private fun decodeDepth(img: BufferedImage): DecodedDepth? {
         val w = img.width
         val h = img.height
         if (w <= 0 || h <= 0) return null
         val raster = img.raster
         val bands = raster.numBands
         val n = w * h
+        var legacy = false
         val values: FloatArray = when {
             img.colorModel is IndexColorModel -> {
                 val px = IntArray(n)
                 img.getRGB(0, 0, w, h, px, 0, w)
+                legacy = RelightDepthCodec.isLegacyGray(px, n)
                 RelightDepthCodec.decodeArgbGrid(px, w, h)
             }
             bands == 1 || bands == 2 -> {
@@ -87,6 +98,7 @@ object DesktopRelightDepth {
                 if (bits > 8) {
                     FloatArray(n) { RelightDepthCodec.decodeGray16(samples[it]) }
                 } else {
+                    legacy = true
                     RelightDepthCodec.decodeGray8Grid(samples, w, h)
                 }
             }
@@ -100,11 +112,12 @@ object DesktopRelightDepth {
                 } else {
                     val green = IntArray(n)
                     raster.getSamples(0, 0, w, h, 1, green)
+                    legacy = RelightDepthCodec.isLegacyGray(red, green, n)
                     RelightDepthCodec.decodePlanesGrid(red, green, w, h)
                 }
             }
         }
-        return RelightDepthGrid(w, h, values)
+        return DecodedDepth(RelightDepthGrid(w, h, values), legacy)
     }
 
     // ------------------------------------------------------------------ caches
@@ -194,11 +207,64 @@ object DesktopRelightDepth {
     /** Decoded depth grid of [path] (cached by path, modification time and size), or null when unreadable. */
     fun loadGrid(path: String): RelightDepthGrid? {
         val key = gridKey(path) ?: return null
-        gridCache.get(key)?.let { return it }
-        val grid = readDepthPng(File(key.path)) ?: return null
-        gridCache.put(key, grid)
-        markFolderUsed(File(key.path).parentFile)
+        val grid = gridCache.get(key) ?: awaitReadAhead(key) ?: decodeAndCache(key) ?: return null
+        File(key.path).parent?.let { if (it in legacyFolders) readAhead(key.path) }
         return grid
+    }
+
+    private fun decodeAndCache(key: GridKey): RelightDepthGrid? {
+        val decoded = readDepth(File(key.path)) ?: return null
+        gridCache.put(key, decoded.grid)
+        val folder = File(key.path).parentFile
+        markFolderUsed(folder)
+        if (decoded.legacy && folder != null) legacyFolders.add(folder.absolutePath)
+        return decoded.grid
+    }
+
+    // ------------------------------------------------------------------ legacy maps ahead of time
+
+    /**
+     * Folders of legacy 8-bit gray maps. Those are rebuilt when read (about 6-12 ms per video frame, see
+     * `LegacyDepthReconstruction`), so while a legacy video plays or exports, the next frame's map is rebuilt ahead on
+     * a background thread and the render thread finds it in the cache. New 16-bit maps are read as before.
+     */
+    private val legacyFolders = ConcurrentHashMap.newKeySet<String>()
+    private val readingAhead = ConcurrentHashMap<String, Future<*>>()
+    private val readAheadThread: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "edipro-depth-read-ahead").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        }
+    }
+
+    private fun readAhead(path: String) {
+        val next = RelightDepthCodec.nextVideoFramePath(path) ?: return
+        val key = gridKey(next) ?: return
+        if (readingAhead.containsKey(key.path) || gridCache.get(key) != null) return
+        val task = FutureTask<Unit> {
+            try {
+                if (gridCache.get(key) == null) decodeAndCache(key)
+            } finally {
+                readingAhead.remove(key.path)
+            }
+        }
+        if (readingAhead.putIfAbsent(key.path, task) == null) readAheadThread.execute(task)
+    }
+
+    /** A map being rebuilt ahead is waited for instead of being rebuilt a second time on the render thread. */
+    private fun awaitReadAhead(key: GridKey): RelightDepthGrid? {
+        val task = readingAhead[key.path] ?: return gridCache.get(key)
+        try {
+            task.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        } catch (e: Exception) {
+            // The render thread decodes the map itself.
+        }
+        return gridCache.get(key)
     }
 
     // ------------------------------------------------------------------ analysis cache housekeeping

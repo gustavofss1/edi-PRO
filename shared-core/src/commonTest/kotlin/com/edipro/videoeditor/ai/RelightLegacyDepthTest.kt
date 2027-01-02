@@ -41,6 +41,44 @@ class RelightLegacyDepthTest {
 
     private fun codes(values01: FloatArray): FloatArray = FloatArray(values01.size) { values01[it] * 255f }
 
+    private fun legacyCodes(legacy: IntArray): FloatArray = FloatArray(legacy.size) { ((legacy[it] ushr 16) and 0xFF).toFloat() }
+
+    /** What the new analysis does to its depth before storing it: separable [1,2,1] / 4, border `(3a + b) / 4`. */
+    private fun denoise121(v: FloatArray, w: Int, h: Int): FloatArray {
+        val tmp = FloatArray(w * h)
+        val out = FloatArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            tmp[i] = (v[y * w + (x - 1).coerceAtLeast(0)] + 2f * v[i] + v[y * w + (x + 1).coerceAtMost(w - 1)]) / 4f
+        }
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            out[i] = (tmp[(y - 1).coerceAtLeast(0) * w + x] + 2f * tmp[i] + tmp[(y + 1).coerceAtMost(h - 1) * w + x]) / 4f
+        }
+        return out
+    }
+
+    /** Largest step between 4-neighbours at least [margin] texels from the border. */
+    private fun maxStep(v: FloatArray, w: Int, h: Int, margin: Int = 4): Float {
+        var m = 0f
+        for (y in margin until h - margin) for (x in margin until w - margin) {
+            val i = y * w + x
+            m = maxOf(m, abs(v[i + 1] - v[i]), abs(v[i + w] - v[i]))
+        }
+        return m
+    }
+
+    private fun rms(a: FloatArray, b: FloatArray, w: Int, h: Int, margin: Int = 4): Double {
+        var s = 0.0
+        var c = 0
+        for (y in margin until h - margin) for (x in margin until w - margin) {
+            val d = (a[y * w + x] - b[y * w + x]).toDouble()
+            s += d * d
+            c++
+        }
+        return sqrt(s / c)
+    }
+
     /** Mean |4-neighbour Laplacian| over the interior (2-texel margin). */
     private fun meanLaplacian(v: FloatArray, w: Int, h: Int): Float {
         var s = 0.0
@@ -231,7 +269,7 @@ class RelightLegacyDepthTest {
     }
 
     @Test
-    fun blurredSilhouetteBecomesACrispEdgeAtTheSamePlace() {
+    fun blurredSilhouetteBecomesAsCrispAsANewAnalysisAtTheSamePlace() {
         val w = 72
         val h = 56
         val n = w * h
@@ -253,19 +291,28 @@ class RelightLegacyDepthTest {
             val plateau = if (dist < 0f) near else far
             // No halo, no overshoot.
             assertTrue(after[i] >= far - 1f && after[i] <= near + 1f, "($x, $y) out of range: ${after[i]}")
-            if (abs(dist) >= 1.5f) {
-                // Crisp: one texel and a half from the true outline every pixel sits on its plateau.
-                assertTrue(abs(after[i] - plateau) <= 2f, "($x, $y) at ${dist} texels still on the ramp: ${after[i]}")
-                if (abs(dist) <= 2.5f) {
-                    bandPixels++
-                    if (abs(before[i] - plateau) > 5f) rampBefore++
-                }
+            // Crisp: two texels from the true outline every pixel is (nearly) on its plateau, as in a new analysis.
+            if (abs(dist) >= 2f) assertTrue(abs(after[i] - plateau) <= 4f, "($x, $y) at $dist texels still on the ramp: ${after[i]}")
+            if (abs(dist) >= 2.5f) assertTrue(abs(after[i] - plateau) <= 3f, "($x, $y) at $dist texels still on the ramp: ${after[i]}")
+            if (abs(dist) >= 1.5f && abs(dist) <= 2.5f) {
+                bandPixels++
+                if (abs(before[i] - plateau) > 5f) rampBefore++
             }
             // In the right place: the near side is exactly the disc, give or take the texel the outline crosses.
             if ((after[i] > 0.5f * (near + far)) != (dist < 0f) && abs(dist) > 0.75f) misplaced++
         }
         assertTrue(rampBefore * 2 > bandPixels, "the legacy map had a wide ramp ($rampBefore of $bandPixels)")
         assertEquals(0, misplaced, "outline moved")
+        // The outline is drawn like the new analysis draws it ([1,2,1] over a crisp edge): about half the rise per
+        // texel at the steepest, not a 1-texel cliff and not the legacy 5-texel ramp.
+        val rise = near - far
+        val truthCodes = codes(truth)
+        val reference = denoise121(truthCodes, w, h)
+        val steepest = maxStep(after, w, h) / rise
+        assertTrue(steepest in 0.4f..0.6f, "steepest step ${steepest * 100}% of the rise (new analysis ${maxStep(reference, w, h) / rise * 100}%)")
+        val rmsAfter = rms(after, reference, w, h)
+        val rmsBefore = rms(before, reference, w, h)
+        assertTrue(rmsAfter < 0.25 * rmsBefore, "closer to a new analysis of the same depth: rms $rmsBefore -> $rmsAfter")
         // The area of the near side (edge position on average) is kept.
         var areaTruth = 0.0
         var areaAfter = 0.0
@@ -299,9 +346,9 @@ class RelightLegacyDepthTest {
             for (x in 0 until w) {
                 val v = out[y * w + x]
                 sum += (v - far) / (near - far)
-                if (abs(x - e) >= 1.5f) {
+                if (abs(x - e) >= 2f) {
                     val plateau = if (x < e) near else far
-                    assertTrue(abs(v - plateau) * 255f <= 2f, "edge $e: x=$x is not crisp: ${v * 255f} vs ${plateau * 255f}")
+                    assertTrue(abs(v - plateau) * 255f <= 3f, "edge $e: x=$x is not crisp: ${v * 255f} vs ${plateau * 255f}")
                 }
             }
             // The covered length of the row, minus the half pixel left of x = 0.
@@ -336,4 +383,172 @@ class RelightLegacyDepthTest {
         val outBump = codes(RelightDepthCodec.decodeArgbGrid(legacy, w, h))
         for (i in 0 until n) assertTrue(abs(outBump[i] - q[i]) <= 0.5f + 1e-3f, "bump sample $i moved: ${q[i]} -> ${outBump[i]}")
     }
+
+    // ---------------------------------------------------------------- relief is never steepened
+
+    @Test
+    fun reliefThroughTheOldPipelineIsNotSteepened() {
+        // Rounded relief (gaussian bumps) and short slopes, through the old pipeline: the rebuilt map is never steeper
+        // than the true surface by more than 20%, and never further from it than the dequantization alone.
+        val w = 96
+        val h = 96
+        val n = w * h
+        val cases = ArrayList<Pair<String, FloatArray>>()
+        for (amp in intArrayOf(30, 45, 60)) for (sigma in floatArrayOf(2f, 3f, 4.5f)) {
+            cases += "bump $amp codes, sigma $sigma" to FloatArray(n) { i ->
+                val dx = i % w - 48.3f
+                val dy = i / w - 47.6f
+                150f + amp * exp(-(dx * dx + dy * dy) / (2f * sigma * sigma))
+            }
+        }
+        for (rise in intArrayOf(30, 60)) for (length in intArrayOf(4, 6, 8)) {
+            cases += "slope $rise codes over $length texels" to FloatArray(n) { i ->
+                80f + rise * ((i % w - 44.3f + 0.2f * (i / w)) / length).coerceIn(0f, 1f)
+            }
+        }
+        for ((name, truth) in cases) {
+            val legacy = legacyPipeline(FloatArray(n) { truth[it] / 255f }, w, h)
+            val out = codes(RelightDepthCodec.decodeArgbGrid(legacy, w, h))
+            val dequantized = LegacyDepthReconstruction.dequantize(legacyCodes(legacy), w, h)
+            val gTruth = maxStep(truth, w, h)
+            val gOut = maxStep(out, w, h)
+            assertTrue(gOut <= 1.2f * gTruth, "$name: steepest step $gOut vs $gTruth in the true surface")
+            val rmsOut = rms(out, truth, w, h)
+            val rmsDequantized = rms(dequantized, truth, w, h)
+            assertTrue(rmsOut <= rmsDequantized + 1e-4, "$name: rms $rmsOut vs $rmsDequantized with the dequantization alone")
+        }
+    }
+
+    @Test
+    fun stepsInsideTheSubjectMakeNoPlateauOrBand() {
+        // A crisp depth step between two curved surfaces (a finger over the palm), through the old pipeline.
+        val w = 96
+        val h = 96
+        val n = w * h
+        val cos = kotlin.math.cos(0.21f)
+        val sin = kotlin.math.sin(0.21f)
+        fun s(i: Int) = (i % w - 48.2f) * cos + (i / w - 48f) * sin
+        fun surface(i: Int): Float {
+            val x = i % w
+            val y = i / w
+            return 110f + 14f * kotlin.math.cos(y / 9f) + 0.012f * (x - 48) * (x - 48)
+        }
+        for (rise in intArrayOf(30, 90)) {
+            val truth = FloatArray(n) { surface(it) + rise * (s(it) + 0.5f).coerceIn(0f, 1f) }
+            val legacy = legacyPipeline(FloatArray(n) { truth[it] / 255f }, w, h)
+            val out = codes(RelightDepthCodec.decodeArgbGrid(legacy, w, h))
+            val dequantized = LegacyDepthReconstruction.dequantize(legacyCodes(legacy), w, h)
+            if (rise < 45) {
+                // Small steps inside the subject are left as the old render had them: no new outline.
+                for (i in 0 until n) assertEquals(dequantized[i] / 255f, out[i] / 255f, 1e-6f, "$rise codes: sample $i was sharpened")
+                continue
+            }
+            var far = 0.0
+            var farDequantized = 0.0
+            var near = 0.0
+            var nearDequantized = 0.0
+            var cFar = 0
+            var cNear = 0
+            for (y in 6 until h - 6) for (x in 6 until w - 6) {
+                val i = y * w + x
+                // No band: nothing dips below the far surface or rises above the near one (beyond the 8-bit rounding).
+                assertTrue(out[i] >= surface(i) - 1.5f && out[i] <= surface(i) + rise + 1.5f, "$rise codes: ($x, $y) out of range: ${out[i]}")
+                // No plateau: 3 to 9 texels from the edge both surfaces keep their slope.
+                val d = s(i)
+                if (abs(d) < 3f || abs(d) > 9f) continue
+                val gxT = 0.5f * (truth[i + 1] - truth[i - 1])
+                val gyT = 0.5f * (truth[i + w] - truth[i - w])
+                val e = sq(0.5f * (out[i + 1] - out[i - 1]) - gxT) + sq(0.5f * (out[i + w] - out[i - w]) - gyT)
+                val eD = sq(0.5f * (dequantized[i + 1] - dequantized[i - 1]) - gxT) + sq(0.5f * (dequantized[i + w] - dequantized[i - w]) - gyT)
+                if (d < 0f) { far += e; farDequantized += eD; cFar++ } else { near += e; nearDequantized += eD; cNear++ }
+            }
+            assertTrue(far / cFar <= farDequantized / cFar, "$rise codes: far surface slope error ${sqrt(far / cFar)} vs ${sqrt(farDequantized / cFar)}")
+            assertTrue(near / cNear <= nearDequantized / cNear, "$rise codes: near surface slope error ${sqrt(near / cNear)} vs ${sqrt(nearDequantized / cNear)}")
+            // And the step itself is drawn like a new analysis would draw it.
+            val reference = denoise121(truth, w, h)
+            assertTrue(rms(out, reference, w, h, 6) < 0.3 * rms(dequantized, reference, w, h, 6), "$rise codes: not closer to a new analysis")
+        }
+    }
+
+    @Test
+    fun restorationFadesInWithTheRiseWithoutJumps() {
+        // The same silhouette, taller and taller: around the rise where restoration starts (45..75 codes) nothing
+        // jumps from one height to the next, so a video whose depth range breathes does not pop.
+        val w = 64
+        val h = 64
+        val n = w * h
+        var last: FloatArray? = null
+        var lastAmount = 0.0
+        for (rise in 36..86) {
+            val truth = FloatArray(n) { i ->
+                val s = (i % w - 32.2f) * 0.978f + (i / w - 32f) * 0.208f
+                (110f + 14f * kotlin.math.cos(i / w / 9f) + rise * (s + 0.5f).coerceIn(0f, 1f)) / 255f
+            }
+            val legacy = legacyPipeline(truth, w, h)
+            val out = codes(RelightDepthCodec.decodeArgbGrid(legacy, w, h))
+            val amount = rms(out, LegacyDepthReconstruction.dequantize(legacyCodes(legacy), w, h), w, h)
+            last?.let { prev ->
+                var m = 0f
+                for (i in 0 until n) m = maxOf(m, abs(out[i] - prev[i]))
+                // The 8-bit input itself changes by up to 2 codes from one height to the next.
+                assertTrue(m <= 6f, "rise $rise: a pixel moved by $m codes from rise ${rise - 1}")
+                assertTrue(abs(amount - lastAmount) <= 0.6, "rise $rise: restoration jumped from $lastAmount to $amount")
+            }
+            // (The comparison goes through depth 0..1 and back to codes: float rounding only.)
+            if (rise <= 38) assertEquals(0.0, amount, 1e-4, "rise $rise is below the restoration threshold")
+            if (rise <= 45) assertTrue(amount < 0.05, "rise $rise is barely touched (rms change $amount)")
+            last = out
+            lastAmount = amount
+        }
+        assertTrue(lastAmount > 2.0, "tall silhouettes are restored (rms change $lastAmount)")
+    }
+
+    @Test
+    fun skippingTexelsAwayFromLargeStepsChangesNothing() {
+        // Texels whose neighbourhood spans less than the smallest restored rise are skipped without a walk: the same
+        // result as walking them, bit for bit, on silhouettes, relief, slopes, noise and borders.
+        val rnd = Random(7)
+        val sizes = listOf(64 to 48, 17 to 90, 120 to 33, 5 to 5, 3 to 40)
+        var compared = 0
+        var restored = 0
+        for ((w, h) in sizes) for (trial in 0 until 24) {
+            val n = w * h
+            val cx = rnd.nextFloat() * w
+            val cy = rnd.nextFloat() * h
+            val r = 3f + rnd.nextFloat() * maxOf(w, h) * 0.5f
+            val rise = 20f + rnd.nextFloat() * 180f
+            val bump = rnd.nextFloat() * 60f
+            val slope = rnd.nextFloat() * 8f - 4f
+            val truth = FloatArray(n) { i ->
+                val x = i % w
+                val y = i / w
+                val d = sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy))
+                val v = 30f + slope * x + bump * exp(-d * d / 18f) + (if (d < r) rise else 0f) + rnd.nextFloat() * (trial % 3)
+                (v / 255f).coerceIn(0f, 1f)
+            }
+            val legacy = legacyPipeline(truth, w, h)
+            val u = LegacyDepthReconstruction.dequantize(legacyCodes(legacy), w, h)
+            val fast = LegacyDepthReconstruction.restoreEdges(u, w, h, prune = true)
+            val full = LegacyDepthReconstruction.restoreEdges(u, w, h, prune = false)
+            assertBitsEqual(full, fast, "${w}x$h trial $trial")
+            compared++
+            for (i in 0 until n) if (full[i] != u[i]) { restored++; break }
+        }
+        assertEquals(sizes.size * 24, compared)
+        assertTrue(restored > 20, "the maps include restored edges ($restored)")
+    }
+
+    @Test
+    fun nextVideoFrameFollowsTheAnalysisFrameNames() {
+        assertEquals("/a/relight/clip_1/depth_00042.png", RelightDepthCodec.nextVideoFramePath("/a/relight/clip_1/depth_00041.png"))
+        assertEquals("depth_00100.png", RelightDepthCodec.nextVideoFramePath("depth_00099.png"))
+        assertEquals("C:\\edipro\\depth_00008.png", RelightDepthCodec.nextVideoFramePath("C:\\edipro\\depth_00007.png"))
+        assertEquals(null, RelightDepthCodec.nextVideoFramePath("/a/depth_99999.png"), "the name would need another digit")
+        assertEquals(null, RelightDepthCodec.nextVideoFramePath("/a/depth_photo.png"))
+        assertEquals(null, RelightDepthCodec.nextVideoFramePath("/a/depth_.png"))
+        assertEquals(null, RelightDepthCodec.nextVideoFramePath("/a/frame_00001.jpg"))
+        assertEquals(null, RelightDepthCodec.nextVideoFramePath("/depth_00001.png/x"))
+    }
+
+    private fun sq(v: Float): Double = (v * v).toDouble()
 }

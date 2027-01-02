@@ -3,6 +3,7 @@ package com.edipro.videoeditor.ai
 import com.edipro.videoeditor.model.RelightData
 import com.edipro.videoeditor.model.RelightLightType
 import com.edipro.videoeditor.model.RelightTargetZone
+import com.edipro.videoeditor.model.VirtualLight3D
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -454,6 +455,9 @@ object Relight3DRenderer {
             lG[i] = ((argb ushr 8) and 0xFF) / 255f
             lB[i] = (argb and 0xFF) / 255f
         }
+        val near = NearFieldLights.unpack(
+            activeLights, lType, lX, lY, width, height, fw, fh, fDepth, config.depthSplit.coerceIn(0.10f, 0.90f)
+        )
 
         // Light bounds: the pixel rectangle outside which a light adds exactly nothing (its attenuation or beam edge
         // reaches zero at a 2D distance, and the 3D distance is never shorter). Pixels outside every rectangle skip the
@@ -475,10 +479,15 @@ object Relight3DRenderer {
             } else {
                 // One pixel of margin on each side keeps the test conservative under float rounding.
                 val du = reach / aspectForBounds
-                lX0[i] = (floor((lX[i] - du) * spanX).toInt() - 1).coerceIn(0, width)
-                lX1[i] = (ceil((lX[i] + du) * spanX).toInt() + 2).coerceIn(0, width)
-                lY0[i] = (floor((lY[i] - reach) * spanY).toInt() - 1).coerceIn(0, height)
-                lY1[i] = (ceil((lY[i] + reach) * spanY).toInt() + 2).coerceIn(0, height)
+                // A near-field light is a segment (its anchor to its position): the rectangle holds both ends.
+                val minX = if (near != null && near.on[i]) min(lX[i], near.anchorU[i]) else lX[i]
+                val maxX = if (near != null && near.on[i]) max(lX[i], near.anchorU[i]) else lX[i]
+                val minY = if (near != null && near.on[i]) min(lY[i], near.anchorV[i]) else lY[i]
+                val maxY = if (near != null && near.on[i]) max(lY[i], near.anchorV[i]) else lY[i]
+                lX0[i] = (floor((minX - du) * spanX).toInt() - 1).coerceIn(0, width)
+                lX1[i] = (ceil((maxX + du) * spanX).toInt() + 2).coerceIn(0, width)
+                lY0[i] = (floor((minY - reach) * spanY).toInt() - 1).coerceIn(0, height)
+                lY1[i] = (ceil((maxY + reach) * spanY).toInt() + 2).coerceIn(0, height)
             }
         }
         val rowLights = IntArray(lightCount)
@@ -514,6 +523,7 @@ object Relight3DRenderer {
         val typeRim = RelightLightType.RIM.ordinal
         val zoneFg = RelightTargetZone.FOREGROUND.ordinal
         val zoneBg = RelightTargetZone.BACKGROUND.ordinal
+        val zoneFull = RelightTargetZone.FULL_SCENE.ordinal
 
         for (y in rs until re) {
             val ri = y - rs
@@ -593,7 +603,12 @@ object Relight3DRenderer {
                 for (k in 0 until rowLightCount) {
                     val li = rowLights[k]
                     if (x < lX0[li] || x >= lX1[li]) continue
-                    val zoneMask = when (lZone[li]) {
+                    val zoneMask = if (near != null && near.on[li] && lZone[li] != zoneFull) {
+                        // A near-field light's subject starts at the surface it sits on when that surface is part of it.
+                        val split = near.subjectSplit[li]
+                        val fg = smoothstep(split - 0.11f, split + 0.11f, pz)
+                        if (lZone[li] == zoneFg) fg else 1f - fg
+                    } else when (lZone[li]) {
                         zoneFg -> fgMask
                         zoneBg -> 1f - fgMask
                         else -> 1f
@@ -611,7 +626,56 @@ object Relight3DRenderer {
                     val diffuseFactor: Float
                     val specRimFactor: Float
 
-                    when (lType[li]) {
+                    if (near != null && near.on[li]) {
+                        // Near field (a particle light, see RelightNearField): a small glowing body close to the
+                        // surface, lit from the nearest point of the body (a segment from its anchor to the light).
+                        val px = u * aspect
+                        val sx = near.segX[li]
+                        val sy = near.segY[li]
+                        val ax = near.anchorX[li]
+                        val ay = near.anchorY[li]
+                        val t = (((px - ax) * sx + (v - ay) * sy) * near.invLen2[li]).coerceIn(0f, 1f)
+                        val vx = ax + t * sx - px
+                        val vy = ay + t * sy - v
+                        // Height above the surface under the light; a surface farther back than that one (beyond the
+                        // softness of a depth map: rounded edges, thin fingers) is farther from the light, depth units
+                        // to image heights as for the other point lights.
+                        val vz = near.height[li] + max(0f, near.surfaceDepth[li] - pz - NearFieldLights.SURFACE_TOLERANCE) * 0.50f
+                        val flat2 = vx * vx + vy * vy
+                        val dist2 = flat2 + vz * vz
+                        // Beyond the light's end it adds exactly nothing (the pixels between the light bounds and its
+                        // round end skip the shading).
+                        if (dist2 >= radius * radius) continue
+                        val dist = sqrt(dist2).coerceAtLeast(0.001f)
+                        val invD = 1f / dist
+                        val dnx = vx * invD
+                        val dny = vy * invD
+                        val dnz = vz * invD
+
+                        // Full strength inside the body, about 1/d² beyond it, ending smoothly at the radius.
+                        val core2 = near.core2[li]
+                        val ratio = (dist / radius).coerceIn(0f, 1f)
+                        val window = 1f - ratio * ratio
+                        val atten = core2 / (dist2 + core2) * window * window
+                        // Relief: 3D shading close to the light, eased towards a flat surface with the same falloff.
+                        val relief = core2 / (flat2 + core2)
+                        val wrap = 0.18f + soft * 0.40f
+                        val flatL = ((dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
+                        val reliefL = ((nx * dnx + ny * dny + nz * dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
+                        val ndotl = flatL + (reliefL - flatL) * relief
+
+                        val hz = dnz + 1f
+                        val invHLen = 1f / sqrt(dnx * dnx + dny * dny + hz * hz)
+                        val flatH = hz * invHLen
+                        val reliefH = (nx * dnx + ny * dny + nz * hz).coerceAtLeast(0f) * invHLen
+                        val ndoth = flatH + (reliefH - flatH) * relief
+                        val h2 = ndoth * ndoth
+                        val spec = h2 * h2 * h2 * (0.28f * (1.1f - soft * 0.45f))
+
+                        val power = atten * intensity * zoneMask
+                        diffuseFactor = ndotl * power
+                        specRimFactor = spec * power
+                    } else when (lType[li]) {
                         typeDir -> {
                             // Directional studio/sun light pointing from handle toward scene center
                             val dirX = (lx - 0.5f) * aspect
@@ -920,5 +984,144 @@ object Relight3DRenderer {
             }
         }
         return out
+    }
+}
+
+/**
+ * Near-field data of the point lights of one render call that have a [com.edipro.videoeditor.model.RelightNearField]
+ * (particle lights), in the renderer's aspect-corrected image-height units. Everything is derived from the lights and
+ * the whole depth field only, never from the rows being rendered, so the bands of a frame stay identical to a full
+ * render.
+ */
+internal class NearFieldLights private constructor(n: Int) {
+    val on = BooleanArray(n)
+    /** Anchor in the light's x / y coordinates (0..1 across the picture), for the light bounds. */
+    val anchorU = FloatArray(n)
+    val anchorV = FloatArray(n)
+    /** Anchor, aspect-corrected (x times the aspect, y): image heights. */
+    val anchorX = FloatArray(n)
+    val anchorY = FloatArray(n)
+    /** Anchor to light, aspect-corrected, and 1 / its squared length (0 for a round body). */
+    val segX = FloatArray(n)
+    val segY = FloatArray(n)
+    val invLen2 = FloatArray(n)
+    val core2 = FloatArray(n)
+    val height = FloatArray(n)
+    /** Depth of the surface under the light: the closest surface around the body (both ends). */
+    val surfaceDepth = FloatArray(n)
+    /**
+     * Depth split of the light's foreground / background zones: the render's split, moved back to just behind the
+     * surface the light sits on when that surface is part of the subject. A thin part of the subject next to the
+     * effect (a finger under a flame) often has a softer, farther depth than the split in the depth map; it is still
+     * the subject for this light. An effect that floats over the far background keeps the render's split, so the
+     * person next to it takes the light and the far background only its share.
+     */
+    val subjectSplit = FloatArray(n)
+
+    companion object {
+        /** Body radius and height limits, image heights (a tiny body would only make a hot pixel). */
+        const val MIN_CORE = 0.004f
+        const val MAX_CORE = 0.6f
+        const val MIN_HEIGHT = 0.002f
+        const val MAX_HEIGHT = 0.6f
+
+        /**
+         * Depth differences from the surface under the light up to this much are the same surface: an analysed depth is
+         * soft (the rounded edges of a finger or an arm fall off towards the background over a few pixels, a thin part
+         * is farther than the rest of the hand), while a real gap (the wall behind the hand) is larger.
+         */
+        const val SURFACE_TOLERANCE = 0.25f
+
+        /** The subject of a light starts this far (depth) behind the surface it sits on, see [subjectSplit]. */
+        const val SUBJECT_MARGIN = 0.15f
+
+        /** The light's surface counts as part of the subject from this far (depth) in front of the split. */
+        const val SUBJECT_REACH = 0.22f
+
+        /** Grid around each end of the body where the surface depth is looked up: 5 x 5 points, core / 4 apart. */
+        private const val SURFACE_TAPS = 2
+        private const val SURFACE_STEP = 0.25f
+
+        /** Near-field data of [lights] (unpacked in the same order as [type] / [lx] / [ly]); null when none has one. */
+        fun unpack(
+            lights: List<VirtualLight3D>,
+            type: IntArray,
+            lx: FloatArray,
+            ly: FloatArray,
+            width: Int,
+            height: Int,
+            fw: Int,
+            fh: Int,
+            depth: FloatArray,
+            depthSplit: Float
+        ): NearFieldLights? {
+            var out: NearFieldLights? = null
+            val point = RelightLightType.POINT_3D.ordinal
+            val aspect = width.toFloat() / max(1, height).toFloat()
+            for (i in lights.indices) {
+                val nf = lights[i].nearField ?: continue
+                if (type[i] != point) continue
+                val o = out ?: NearFieldLights(lights.size).also { out = it }
+                val core = (if (nf.coreRadius.isFinite()) nf.coreRadius else MIN_CORE).coerceIn(MIN_CORE, MAX_CORE)
+                val h = (if (nf.height.isFinite()) nf.height else core).coerceIn(MIN_HEIGHT, MAX_HEIGHT)
+                val au = if (nf.anchorX.isFinite()) nf.anchorX.coerceIn(-2f, 3f) else lx[i]
+                val av = if (nf.anchorY.isFinite()) nf.anchorY.coerceIn(-2f, 3f) else ly[i]
+                o.on[i] = true
+                o.anchorU[i] = au
+                o.anchorV[i] = av
+                o.anchorX[i] = au * aspect
+                o.anchorY[i] = av
+                val sx = (lx[i] - au) * aspect
+                val sy = ly[i] - av
+                o.segX[i] = sx
+                o.segY[i] = sy
+                val len2 = sx * sx + sy * sy
+                o.invLen2[i] = if (len2 > 1e-10f) 1f / len2 else 0f
+                o.core2[i] = core * core
+                o.height[i] = h
+                val surface = max(
+                    closestDepth(au, av, core, aspect, width, height, fw, fh, depth),
+                    closestDepth(lx[i], ly[i], core, aspect, width, height, fw, fh, depth)
+                )
+                o.surfaceDepth[i] = surface
+                // 0 when the surface is clearly background (the effect floats over it), 1 from the split on.
+                val e = ((surface - (depthSplit - SUBJECT_REACH)) / SUBJECT_REACH).coerceIn(0f, 1f)
+                val onSubject = e * e * (3f - 2f * e)
+                o.subjectSplit[i] = depthSplit - onSubject * max(0f, depthSplit - (surface - SUBJECT_MARGIN))
+            }
+            return out
+        }
+
+        /** Largest depth (closest surface) on a small grid around ([u], [v]); points outside the picture use its edge. */
+        private fun closestDepth(
+            u: Float,
+            v: Float,
+            core: Float,
+            aspect: Float,
+            width: Int,
+            height: Int,
+            fw: Int,
+            fh: Int,
+            depth: FloatArray
+        ): Float {
+            val stepV = core * SURFACE_STEP
+            val stepU = stepV / aspect
+            val spanX = max(1, width - 1).toFloat()
+            val spanY = max(1, height - 1).toFloat()
+            val toFx = fw.toFloat() / max(1, width).toFloat()
+            val toFy = fh.toFloat() / max(1, height).toFloat()
+            var best = 0f
+            for (j in -SURFACE_TAPS..SURFACE_TAPS) {
+                val sv = (v + j * stepV).coerceIn(0f, 1f)
+                val fy = ((sv * spanY + 0.5f) * toFy - 0.5f).roundToInt().coerceIn(0, fh - 1)
+                for (k in -SURFACE_TAPS..SURFACE_TAPS) {
+                    val su = (u + k * stepU).coerceIn(0f, 1f)
+                    val fx = ((su * spanX + 0.5f) * toFx - 0.5f).roundToInt().coerceIn(0, fw - 1)
+                    val d = depth[fy * fw + fx]
+                    if (d > best) best = d
+                }
+            }
+            return best.coerceIn(0f, 1f)
+        }
     }
 }

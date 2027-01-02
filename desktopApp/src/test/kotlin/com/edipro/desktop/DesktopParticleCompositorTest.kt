@@ -4,6 +4,7 @@ import com.edipro.desktop.media.DesktopParticleCompositor
 import com.edipro.desktop.media.DesktopRelightDepth
 import com.edipro.desktop.media.DesktopVideoExportEngine
 import com.edipro.desktop.media.RenderedLayerPlacement
+import com.edipro.videoeditor.ai.ParticleSystem
 import com.edipro.videoeditor.ai.ParticleTrackResolver
 import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.model.AspectRatioPreset
@@ -299,12 +300,13 @@ class DesktopParticleCompositorTest {
         // Below the flame (the fire rises): the light on the clip, warm.
         val near = meanGain(onPx, offPx, w, px - r, py + (0.08 * h).toInt(), px + r, py + (0.25 * h).toInt())
         assertTrue("warm light near the emitter: ${near.toList()}", near[0] > 6.0 && near[0] > near[2])
-        // Far away (right edge, about one canvas height from the emitter): much less.
+        // Far away (right edge, about one canvas height from the emitter, beyond the reach): nothing at all.
         val far = meanGain(onPx, offPx, w, w - 40, 0, w, h)
-        assertTrue("falloff: near ${near[0]}, far ${far[0]}", far[0] < near[0] * 0.35)
-        // Smooth: no flat disc, the gain keeps falling with the distance.
-        val mid = meanGain(onPx, offPx, w, px + (0.45 * h).toInt(), py - 10, px + (0.55 * h).toInt(), py + 10)
-        assertTrue("falloff near ${near[0]} > mid ${mid[0]} > far ${far[0]}", near[0] > mid[0] && mid[0] > far[0])
+        assertEquals("nothing beyond the reach: ${far.toList()}", 0.0, far[0] + far[1] + far[2], 0.0)
+        // A small light source at the flame: a few flame widths to the side it is already much weaker, but smooth
+        // (no flat disc, no hard edge): still there, and falling with the distance.
+        val mid = meanGain(onPx, offPx, w, px + (0.2 * h).toInt(), py - 10, px + (0.3 * h).toInt(), py + 10)
+        assertTrue("falloff near ${near[0]} > mid ${mid[0]} > far ${far[0]}", near[0] > 1.5 * mid[0] && mid[0] > 1.0)
     }
 
     @Test
@@ -332,8 +334,16 @@ class DesktopParticleCompositorTest {
         val photoAbove = meanGain(aboveOn, aboveOff, w, box[0], box[1], box[2], box[3])
         assertTrue("photo below the emitter is lit: ${photoBelow.toList()}", photoBelow[2] > 3.0)
         assertEquals("photo above the emitter is not lit", 0.0, photoAbove[0] + photoAbove[1] + photoAbove[2], 0.0)
-        val clipLit = meanGain(aboveOn, aboveOff, w, (0.45 * w).toInt(), 0, (0.6 * w).toInt(), (0.2 * h).toInt())
-        assertTrue("main clip under both is lit: ${clipLit.toList()}", clipLit[2] > 1.0)
+        // The main clip under both is lit next to the emitter (the light stays near the effect), wherever the photo
+        // drawn above it leaves it visible.
+        val above = project(clip, on, photo)
+        val pose = ParticleTrackResolver.emitterPoseAt(above, above.overlayTracks[0].items[0], energy, t, w, h, true)
+        var clipLit = 0
+        for (y in 0 until h) for (x in 0 until w) {
+            val d = hypot(x + 0.5 - pose.x, y + 0.5 - pose.y) / h
+            if (d in 0.1..0.25 && channel(aboveOn[y * w + x], 0) - channel(aboveOff[y * w + x], 0) >= 3) clipLit++
+        }
+        assertTrue("main clip under both is lit next to the emitter ($clipLit px)", clipLit > 300)
         assertNeverDarker("photo below", belowOn, belowOff)
         assertNeverDarker("photo above", aboveOn, aboveOff)
     }
@@ -435,6 +445,58 @@ class DesktopParticleCompositorTest {
     }
 
     @Test
+    fun particleLightIsASmallSourceAtTheEffect() {
+        val placement = ClipPlacementMath.mainClip(
+            640, 360, 480, 270, ClipTransformData().evaluateAt(0L), null, MainClipFitMode.FILL, 0f, true, null
+        )
+        val pxPerHeight = placement.canvasPxPerOrientedHeight()
+        // A flame: its body from the root (120, 140) up to the light (120, 100), 20 px across.
+        val flame = DesktopParticleCompositor.CanvasLight(
+            0, "fx", 120.0, 100.0, 160.0, 0xFFFF8A1FL, 1.2f, coreRadiusPx = 20.0, anchorX = 120.0, anchorY = 140.0
+        )
+        val flat = DesktopParticleCompositor.layerLights(listOf(flame), placement, 640, 360)
+        assertEquals(1, flat.size)
+        val near = requireNotNull(flat[0].nearField) { "a particle light has a near field" }
+        assertEquals(20.0 / pxPerHeight, near.coreRadius.toDouble(), 1e-5)
+        assertEquals(DesktopParticleCompositor.NEAR_HEIGHT * near.coreRadius, near.height, 1e-6f)
+        val (ax, ay) = ClipPlacementMath.lightXYFromOrientedUv(120.0 / 480.0, 140.0 / 270.0, 640, 360)
+        assertEquals(ax, near.anchorX.toDouble(), 1e-4)
+        assertEquals(ay, near.anchorY.toDouble(), 1e-4)
+        // The light ends at its reach (the particle light's "alcance").
+        assertEquals(160.0 / pxPerHeight, flat[0].radius.toDouble(), 1e-4)
+        // With an analysed depth both the subject light and the soft scene light come from the same body.
+        val depth = DesktopParticleCompositor.layerLights(listOf(flame), placement, 640, 360, DesktopParticleCompositor.LightSurface.ANALYSED_DEPTH)
+        assertEquals(2, depth.size)
+        assertTrue(depth.all { it.nearField == near })
+        // A light made without a body size gets one from its reach.
+        val plain = DesktopParticleCompositor.CanvasLight(0, "fx", 120.0, 100.0, 160.0, 0xFFFF8A1FL, 1.2f)
+        val plainNear = requireNotNull(DesktopParticleCompositor.layerLights(listOf(plain), placement, 640, 360)[0].nearField)
+        assertEquals(160.0 * DesktopParticleCompositor.FALLBACK_CORE_SHARE / pxPerHeight, plainNear.coreRadius.toDouble(), 1e-5)
+        // A body that starts inside the picture lights it even when its light position is out of reach.
+        val tall = DesktopParticleCompositor.CanvasLight(
+            0, "fx", 240.0, -140.0, 100.0, 0xFFFF8A1FL, 1.2f, coreRadiusPx = 20.0, anchorX = 240.0, anchorY = 60.0
+        )
+        assertEquals(1, DesktopParticleCompositor.layerLights(listOf(tall), placement, 640, 360).size)
+
+        // From a project: the body of the emitter's light, anchored at the emitter, with the body gain in the intensity.
+        val clip = mainClip(flatSource(640, 360, 90, "near_bg"))
+        for (type in listOf(ParticleType.FIRE, ParticleType.ENERGY)) {
+            val cfg = ParticleEmitterConfig(type = type, seed = 7)
+            val st = project(clip, emitter(cfg, offsetX = -0.2f, offsetY = 0.1f))
+            val item = st.overlayTracks[0].items[0]
+            val lights = DesktopParticleCompositor.lightsAt(st, listOf(item), 1500L, 480, 270)
+            assertEquals(1, lights.size)
+            val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, 1500L, 480, 270, true)
+            val sample = requireNotNull(ParticleSystem.lightAt(cfg, 1500L, DesktopParticleCompositor.simOriginMs(item, cfg), pose, 480, 270))
+            val l = lights[0]
+            assertEquals(sample.coreRadiusPx.toDouble(), l.coreRadiusPx, 1e-4)
+            assertEquals(pose.x.toDouble(), l.anchorX, 1e-3)
+            assertEquals(pose.y.toDouble(), l.anchorY, 1e-3)
+            assertEquals(sample.intensity * sample.nearGain, l.intensity, 1e-5f)
+        }
+    }
+
+    @Test
     fun reducedLightOfALargePhotoMatchesTheFullResolutionLight() {
         val w = 1200
         val h = 800
@@ -505,7 +567,8 @@ class DesktopParticleCompositorTest {
 
     @Test
     fun particleLightKeepsABrightSkyAndLightsTheSubject() {
-        // Left half a bright sky, right half skin in shade; the emitter in the middle lights both at the same distance.
+        // Left half a bright sky, right half skin in shade; the emitter in the middle lights both at the same distance,
+        // just below the flame's root and a little to the side (the light stays near the effect).
         fun splitSource(w: Int, h: Int, name: String): File {
             val img = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
             val g = img.createGraphics()
@@ -528,8 +591,8 @@ class DesktopParticleCompositorTest {
             assertNeverDarker("sky and skin ($sw px)", on, off)
             val w = 480
             val h = 270
-            val y0 = (0.5 * h + 0.1 * h).toInt()
-            val dx = (0.3 * h).toInt()
+            val y0 = (0.5 * h + 0.04 * h).toInt()
+            val dx = (0.15 * h).toInt()
             val sky = meanGain(on, off, w, w / 2 - dx - 8, y0, w / 2 - dx + 8, y0 + 16)
             val skin = meanGain(on, off, w, w / 2 + dx - 8, y0, w / 2 + dx + 8, y0 + 16)
             assertTrue("the subject is lit ($sw px): ${skin.toList()}", skin[0] > 8.0 && skin[0] > skin[2])

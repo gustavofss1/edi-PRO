@@ -48,6 +48,7 @@ import com.edipro.desktop.state.MediaDropZoneKind
 import com.edipro.videoeditor.ai.HandTrackMath
 import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.ExportResolution
+import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.SelectionTarget
 import kotlinx.coroutines.Dispatchers
@@ -148,6 +149,7 @@ fun DesktopPreviewViewport(
     val geometry = remember(viewportSize, canvasW, canvasH) {
         PreviewFrameGeometry(viewportSize.width.toFloat(), viewportSize.height.toFloat(), canvasW, canvasH)
     }
+    val geometryNow by rememberUpdatedState(geometry)
     // Emitter handles follow the frame on screen, which trails the playhead by a render while playing or scrubbing.
     val frameTimeMs = frame?.timeMs
     val overlayState = remember(state, frameTimeMs) {
@@ -236,9 +238,42 @@ fun DesktopPreviewViewport(
                     )
                     .onSizeChanged { viewportSize = it }
                     .pointerInput(state.selection, viewportSize, previewZoom, activeTool) {
-                        detectDragGestures { change, dragAmount ->
+                        // A selected particle emitter dragged from anywhere on the frame moves as its handle does:
+                        // to where it was when the drag started plus the pointer's travel, through the frame geometry,
+                        // and the whole drag is one undo step (the layer move below records none).
+                        var particleSelected = false
+                        var emitterDrag: Pair<String, Offset>? = null
+                        var emitterTravel = Offset.Zero
+                        detectDragGestures(
+                            onDragStart = {
+                                emitterTravel = Offset.Zero
+                                emitterDrag = null
+                                val live = controller.projectState.value
+                                val item = live.selectedOverlayItem()?.second
+                                val g = geometryNow
+                                particleSelected = item?.type == OverlayType.PARTICLES && activeTool != DesktopToolTab.RELIGHT
+                                if (particleSelected && item != null && g.isUsable) {
+                                    emitterDrag = controller.particleEmitterHandles(g.canvasW, g.canvasH, live)
+                                        .firstOrNull { it.itemId == item.id }
+                                        ?.let { item.id to Offset(it.x, it.y) }
+                                    if (emitterDrag != null && live.isPlaying) controller.stopPlayback()
+                                }
+                            },
+                            onDragEnd = { emitterDrag = null },
+                            onDragCancel = { emitterDrag = null }
+                        ) { change, dragAmount ->
+                            val drag = emitterDrag
+                            if (drag != null) {
+                                change.consume()
+                                emitterTravel += dragAmount
+                                val g = geometryNow
+                                val target = drag.second + emitterTravel / g.scale
+                                controller.moveParticleEmitterTo(drag.first, target.x, target.y, g.canvasW, g.canvasH)
+                                return@detectDragGestures
+                            }
                             val sel = state.selection
-                            if (sel is SelectionTarget.OverlayItemTarget && activeTool != DesktopToolTab.RELIGHT) {
+                            // An emitter off screen at the playhead is not moved blind; the drag can still pan.
+                            if (sel is SelectionTarget.OverlayItemTarget && activeTool != DesktopToolTab.RELIGHT && !particleSelected) {
                                 val item = state.selectedOverlayItem()?.second ?: return@detectDragGestures
                                 change.consume()
                                 val localMs = (state.playheadMs - item.startMs).coerceIn(0L, state.effectiveDurationMs(item))

@@ -99,6 +99,11 @@ internal object ParticleRaster {
     /** Narrowest feature drawn, in buffer px; thinner ones are widened with their energy kept. */
     private const val MIN_W = 0.62f
 
+    /** Smoke lighting: how light the thinnest fringe gets, how much, and the cool tint of shadowed parts. */
+    private const val SMOKE_THIN_LIFT = 1.15f
+    private const val SMOKE_THIN_K = 0.35f
+    private const val SMOKE_SHADOW_COOL = 0.16f
+
     private const val COS_LUT = 1024
     private val cosTable: FloatArray = FloatArray(COS_LUT + 1) { cos(it * 2.0 * kotlin.math.PI / COS_LUT).toFloat() }
 
@@ -564,11 +569,15 @@ internal object ParticleRaster {
                     if (a > 1e-4f) {
                         // The shade maps are smooth: the nearest texel is enough.
                         val ks = k + (if (fy >= 0.5f) size else 0) + (if (fx >= 0.5f) 1 else 0)
-                        val sh = shadeY[ks] * wy + shadeX[ks] * wx
+                        // Thin smoke scatters light through: the fringes read lighter. Shadowed parts lean to
+                        // the cool ambient light of the sky.
+                        var sh = shadeY[ks] * wy + shadeX[ks] * wx
+                        sh += (SMOKE_THIN_LIFT - sh) * SMOKE_THIN_K * (1f - d)
+                        val cool = if (sh < 1f) (1f - sh) * SMOKE_SHADOW_COOL else 0f
                         val ia = 1f - a
-                        data[idx] = min(1f, cr * sh) * a + data[idx] * ia
+                        data[idx] = min(1f, cr * sh * (1f - cool)) * a + data[idx] * ia
                         data[idx + 1] = min(1f, cg * sh) * a + data[idx + 1] * ia
-                        data[idx + 2] = min(1f, cb * sh) * a + data[idx + 2] * ia
+                        data[idx + 2] = min(1f, cb * sh * (1f + cool)) * a + data[idx + 2] * ia
                         data[idx + 3] = a + data[idx + 3] * ia
                     }
                 }
@@ -594,8 +603,14 @@ internal object ParticleRaster {
         if (alpha <= 0f) return
         val cr = f[o + 8]; val cg = f[o + 9]; val cb = f[o + 10]
         val c = f[o + 12]; val s = f[o + 13]
-        val ex = abs(c) * hx + abs(s) * hy + 1f
-        val ey = abs(s) * hx + abs(c) * hy + 1f
+        val blx = f[o + 14] * sc
+        val bly = f[o + 15] * sc
+        // Motion blur as a box along the motion, separated onto the rectangle's axes: each axis gets a ramp of
+        // width 1 px (anti-aliasing) plus the motion's extent along it. The coverage integral (area) is kept.
+        val ru = 1f + abs(blx * c + bly * s)
+        val rv = 1f + abs(-blx * s + bly * c)
+        val ex = abs(c) * hx + abs(s) * hy + 0.5f * abs(blx) + 1f
+        val ey = abs(s) * hx + abs(c) * hy + 0.5f * abs(bly) + 1f
         val x0 = max(0, floor(x - ex).toInt())
         val x1 = min(t.w - 1, ceil(x + ex).toInt())
         val y0 = max(t.row0, floor(y - ey).toInt())
@@ -603,8 +618,13 @@ internal object ParticleRaster {
         if (x0 > x1 || y0 > y1) return
         val data = t.data
         val tw = t.w
-        val hx5 = hx + 0.5f
-        val hy5 = hy + 0.5f
+        // Coverage along an axis: min(1, (h + r/2 - |d|) / r), and at most the (blurred) 2h / r when h < r/2.
+        val au = hx + 0.5f * ru
+        val av = hy + 0.5f * rv
+        val invU = 1f / ru
+        val invV = 1f / rv
+        val capU = min(1f, 2f * hx * invU)
+        val capV = min(1f, 2f * hy * invV)
         t.work += (x1 - x0 + 1).toLong() * (y1 - y0 + 1)
         for (py in y0..y1) {
             val dy = py + 0.5f - y
@@ -613,11 +633,11 @@ internal object ParticleRaster {
                 val dx = px + 0.5f - x
                 val uu = abs(dx * c + dy * s)
                 val vv = abs(-dx * s + dy * c)
-                var cu = hx5 - uu
-                var cv = hy5 - vv
+                var cu = (au - uu) * invU
+                var cv = (av - vv) * invV
                 if (cu > 0f && cv > 0f) {
-                    if (cu > 1f) cu = 1f
-                    if (cv > 1f) cv = 1f
+                    if (cu > capU) cu = capU
+                    if (cv > capV) cv = capV
                     val a = alpha * cu * cv
                     val ia = 1f - a
                     data[idx] = cr * a + data[idx] * ia

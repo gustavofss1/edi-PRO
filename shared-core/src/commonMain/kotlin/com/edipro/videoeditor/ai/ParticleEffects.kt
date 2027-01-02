@@ -32,6 +32,7 @@ internal object ParticleEffects {
     const val S_BURST = 13
     const val S_ORBIT = 14
     const val S_ARC = 15
+    const val S_CRACKLE = 16
 
     fun emit(ctx: ParticleSimContext) {
         when (ctx.cfg.type) {
@@ -91,8 +92,9 @@ internal object ParticleEffects {
 
     // ---------------------------------------------------------------------------------------------
     // Lightning strike schedule (shared by the bolts and the light so both flash together).
-    // Time is split into epochs of the speed-scaled clock; each epoch holds bursts of 2..5 strikes,
-    // a new strike (new bolt shape) every 60..140 ms, then an idle gap.
+    // Time is split into epochs of the speed-scaled clock. Each epoch opens with a strike and holds
+    // bursts of 2..4 strikes, a new strike (new bolt shape) every 50..110 ms, with short idle gaps in
+    // between, so a new effect strikes at once and the next strike is never more than ~0.3 s away.
     // ---------------------------------------------------------------------------------------------
 
     fun strikeDurationSec(cfg: ParticleEmitterConfig): Double = 0.010 + 4.5 * strikeDecaySec(cfg)
@@ -107,38 +109,45 @@ internal object ParticleEffects {
         val speed = cfg.speed.toDouble().coerceAtLeast(0.05)
         val durSec = strikeDurationSec(cfg)
         val tau = t * speed
-        val reachBack = 1.0 + 0.75 + durSec * speed
+        val reachBack = 1.0 + durSec * speed
         val eFrom = floor(tau - reachBack).toLong()
         val eTo = floor(tau).toLong()
-        val gapScale = 1.0 / (0.6 + 0.4 * cfg.amount)
+        val gapScale = 1.0 / (0.6 + 0.4 * cfg.amount.toDouble().coerceIn(0.0, 10.0))
         var e = eFrom
         while (e <= eTo) {
             if (cfg.prewarm || e >= 0L) {
                 val he = ParticleNoise.hash(cfg.seed, S_EPOCH, e)
-                var cur = e + if (!cfg.prewarm && e == 0L) 0.02 else 0.04 + 0.42 * ParticleNoise.u01(he, 0)
+                var cur = e + STRIKE_OPEN_SEC * ParticleNoise.u01(he, 0)
                 var sIdx = 0
                 var burst = 0
                 while (cur < e + 1.0 && sIdx < 60) {
-                    val nStrikes = 2 + (ParticleNoise.u01(he, 1 + burst * 3) * 4f).toInt()
+                    val nStrikes = 2 + (ParticleNoise.u01(he, 1 + burst * 3) * 3f).toInt()
                     var j = 0
-                    while (j < nStrikes && sIdx < 60) {
+                    while (j < nStrikes && sIdx < 60 && cur < e + 1.0) {
                         val hs = ParticleNoise.hash(cfg.seed, S_STRIKE, e * 64L + sIdx)
                         val startSec = cur / speed
                         val age = t - startSec
                         if (age >= 0.0 && age < durSec && (cfg.prewarm || startSec >= 0.0)) {
                             body(startSec, hs, strikeEnvelope(cfg, age, hs))
                         }
-                        cur += 0.06 + 0.08 * ParticleNoise.u01(hs, 2)
+                        cur += 0.05 + 0.06 * ParticleNoise.u01(hs, 2)
                         sIdx++
                         j++
                     }
-                    cur += (0.12 + 0.55 * ParticleNoise.u01(he, 2 + burst * 3)) * gapScale
+                    cur += (0.04 + 0.16 * ParticleNoise.u01(he, 2 + burst * 3)) * gapScale
                     burst++
                 }
             }
             e++
         }
     }
+
+    /** Heading of a strike's main channel (uniform within the spread): shared by the bolts and their light. */
+    fun strikeHeading(cfg: ParticleEmitterConfig, dirRad: Float, hs: Int): Float =
+        dirRad + (ParticleNoise.u01(hs, 20) - 0.5f) * cfg.spreadDeg * DEG
+
+    /** The first strike of an epoch starts within this much of the epoch's start (speed-scaled seconds). */
+    const val STRIKE_OPEN_SEC = 0.012
 
     fun strikeEnvelope(cfg: ParticleEmitterConfig, ageSec: Double, hs: Int): Float {
         val attack = 0.010
@@ -214,8 +223,8 @@ internal object ParticleEffects {
                 val reach = 0.34f * unit * scale
                 forEachActiveStrike(cfg, t) { _, hs, env ->
                     sum += env
-                    // The light leans towards this strike's bolts (first bolt direction, a third of the way out).
-                    val a = dirRad + (ParticleNoise.u01(hs, 20) - 0.5f) * cfg.spreadDeg * DEG
+                    // The light leans towards this strike's bolts (main channel, a third of the way out).
+                    val a = strikeHeading(cfg, dirRad, hs)
                     cx += env * cos(a) * reach * 0.33f
                     cy += env * sin(a) * reach * 0.33f
                 }

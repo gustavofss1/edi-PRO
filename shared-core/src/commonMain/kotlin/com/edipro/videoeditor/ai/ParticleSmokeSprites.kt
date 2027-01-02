@@ -118,8 +118,9 @@ internal object ParticleSmokeSprites {
                         val px = (i + 0.5f) / SIZE * 2f - 1f
                         val py = (j + 0.5f) / SIZE * 2f - 1f
                         val away = -(px * sx + py * sy)
-                        val lit = 1.04f - 0.48f * occ - 0.08f * away
-                        s[j * SIZE + i] = max(0.45f, lit.coerceAtMost(1.15f))
+                        // A clear key: the side of each puff facing the light is bright, the far side in shade.
+                        val lit = 1.14f - 0.6f * occ - 0.18f * away
+                        s[j * SIZE + i] = max(0.42f, lit.coerceAtMost(1.3f))
                     }
                 }
             }

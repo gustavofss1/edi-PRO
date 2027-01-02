@@ -30,9 +30,12 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -541,8 +544,12 @@ fun DesktopTimeline(
                                                     if (item.particles?.light?.enabled == true) append("LUZ ")
                                                 }
                                             }
+                                            // Badges in a quieter ink, so "✺ ◎ LUZ" never reads as part of the name.
                                             Text(
-                                                text = "$prefix${item.displayName}",
+                                                text = buildAnnotatedString {
+                                                    withStyle(SpanStyle(color = ink.copy(alpha = 0.6f), fontWeight = FontWeight.SemiBold)) { append(prefix) }
+                                                    append(item.displayName)
+                                                },
                                                 color = ink,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,

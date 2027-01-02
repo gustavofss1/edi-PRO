@@ -289,8 +289,20 @@ class DesktopEditorController(
         const val PARTICLE_SOURCE_DURATION_MS = 600_000L
         const val PARTICLE_DEFAULT_DURATION_MS = 5_000L
         const val PARTICLE_MIN_DURATION_MS = 250L
-        private const val HAND_DETECT_DEBOUNCE_MS = 220L
+        /**
+         * Pick mode searches the frame on screen at once; after a playhead move it waits until the playhead has
+         * rested this long, so stepping or scrubbing through frames does not start (and kill) a worker per frame.
+         */
+        private const val HAND_DETECT_SETTLE_MS = 450L
+        /** Hands found per frame (clip file + source time): coming back to a frame shows them without a new search. */
+        private const val HAND_DETECT_CACHE_FRAMES = 48
         private const val MAX_HAND_DETECT_LAYERS = 3
+        /** Shown on an emitter whose tracking job was stopped because the emitter was deleted. */
+        const val TRACK_EMITTER_REMOVED = "O rastreamento parou porque a camada saiu do projeto."
+        private const val DETECT_FAILED_MESSAGE = "Não deu para procurar mãos agora. Clique na mão ou no objeto mesmo assim."
+        private const val DETECT_LOW_MEMORY_MESSAGE = "Pouca memória livre para procurar mãos. Clique na mão ou no objeto mesmo assim."
+        private const val TRACK_FAILED_MESSAGE = "O rastreamento falhou. Tente de novo ou clique em outro ponto."
+        private const val TRACK_LOW_MEMORY_MESSAGE = "Faltou memória para rastrear. Feche outros programas e tente de novo."
         /** Pointer within this share of the hand size from the palm centre = over the palm. */
         private const val PALM_HOVER_FRACTION = 0.3f
         /** A pick click within this share of the hand size from the palm centre is a click on the hand. */
@@ -457,6 +469,12 @@ class DesktopEditorController(
 
     /** Per-uri alpha grids of photos with transparency, for pick clicks ([pickAlphaAt]). */
     private val pickAlphaMaps = java.util.concurrent.ConcurrentHashMap<String, PickAlphaMap>()
+
+    /** Hands found per frame ([handDetectKey]), most recent last; only successful searches are kept. */
+    private val handDetectCache = object : LinkedHashMap<String, List<DetectedHand>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<DetectedHand>>?): Boolean =
+            size > HAND_DETECT_CACHE_FRAMES
+    }
 
     /** Uris whose frame size is being (or was) probed in the background for the preview helpers. */
     private val frameSizeProbes: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -909,6 +927,7 @@ class DesktopEditorController(
         redoStack.addLast(_projectState.value.copy(isPlaying = false))
         _projectState.value = undoStack.removeLast()
         updateUndoFlags()
+        if (cancelTrackOfRemovedEmitter()) notifyUser("Rastreamento cancelado: a camada de partículas saiu do projeto.")
         scheduleAutoSave()
     }
 
@@ -919,6 +938,7 @@ class DesktopEditorController(
         undoStack.addLast(_projectState.value.copy(isPlaying = false))
         _projectState.value = redoStack.removeLast()
         updateUndoFlags()
+        if (cancelTrackOfRemovedEmitter()) notifyUser("Rastreamento cancelado: a camada de partículas saiu do projeto.")
         scheduleAutoSave()
     }
 
@@ -1599,8 +1619,9 @@ class DesktopEditorController(
             }
         }
         revalidateParticlePick()
+        val trackStopped = cancelTrackOfRemovedEmitter()
         if (label != null) {
-            notifyUser(label)
+            notifyUser(if (trackStopped) "$label O rastreamento foi cancelado." else label)
         }
     }
 
@@ -1627,7 +1648,8 @@ class DesktopEditorController(
             st.copy(overlayTracks = updatedTracks, selection = clearedSel)
         }
         revalidateParticlePick()
-        notifyUser(deletedOverlayMessage(targetItem))
+        val trackStopped = cancelTrackOfRemovedEmitter()
+        notifyUser(deletedOverlayMessage(targetItem) + if (trackStopped) " O rastreamento foi cancelado." else "")
     }
 
     fun duplicateSelected() {
@@ -2798,7 +2820,8 @@ class DesktopEditorController(
         _reframeState.update { it.copy(isTracking = false, stageText = "Cancelado") }
         particleTrackSeq++
         particleTrackJob = null
-        _particleTrack.update { it.copy(isTracking = false, stage = "Cancelado") }
+        // Only a running track is marked cancelled: a finished one keeps its result and error.
+        _particleTrack.update { if (it.isTracking) it.copy(isTracking = false, stage = "Cancelado") else it }
         notifyUser("Processamento de IA cancelado.")
     }
 
@@ -4289,31 +4312,46 @@ class DesktopEditorController(
     }
 
     /**
-     * Drops the selected emitter's track. Without motion keys the emitter stays where it is on screen at the playhead
-     * (that spot becomes its fixed position).
+     * Drops the selected emitter's track; the emitter stays where it is on screen. Without motion keys, its spot at the
+     * playhead becomes its fixed position; with keys, each key keeps the spot it had on the track (the nudge offsets
+     * of a tracked emitter would otherwise turn into positions from the frame centre and make it jump).
      */
     fun removeParticleTracking() {
         val st = _projectState.value
         val (_, item) = selectedParticleEmitter(st) ?: return
         val cfg = item.particles ?: return
         if (cfg.tracking == null) return
-        if (_particleTrack.value.isTracking && _particleTrack.value.emitterId == item.id) cancelParticleTracking()
-        val keep: Pair<Float, Float>? = if (item.resolvedTransform().hasKeyframes()) null else {
-            val (w, h) = projectCanvasSize(st)
-            val end = st.effectiveEndMs(item)
-            val t = if (st.playheadMs in item.startMs until end) st.playheadMs else item.startMs
-            val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, t - item.startMs, w, h, pixelSnap = true)
-            ((pose.x / w - 0.5f) * 2f).coerceIn(-1f, 1f) to ((pose.y / h - 0.5f) * 2f).coerceIn(-1f, 1f)
+        if (_particleTrack.value.isTracking && _particleTrack.value.emitterId == item.id) cancelParticleTracking(notify = false)
+        val (w, h) = projectCanvasSize(st)
+        fun spotAt(localMs: Long): Pair<Float, Float> {
+            val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, localMs, w, h, pixelSnap = true)
+            return ((pose.x / w - 0.5f) * 2f).coerceIn(-1f, 1f) to ((pose.y / h - 0.5f) * 2f).coerceIn(-1f, 1f)
         }
+        val keyed = item.resolvedTransform().hasKeyframes()
+        val keep: Pair<Float, Float>? = if (keyed) null else {
+            val end = st.effectiveEndMs(item)
+            spotAt((if (st.playheadMs in item.startMs until end) st.playheadMs else item.startMs) - item.startMs)
+        }
+        val keySpots: Map<Long, Pair<Float, Float>> =
+            if (keyed) item.transform.keyframes.associate { it.timeMs to spotAt(it.timeMs) } else emptyMap()
         mutateParticleItem(item.id, recordUndo = true) { cur ->
             val c = cur.particles ?: return@mutateParticleItem cur
             val untracked = cur.copy(particles = c.copy(tracking = null))
-            if (keep == null) untracked
-            else untracked.copy(
-                offsetX = keep.first,
-                offsetY = keep.second,
-                transform = untracked.transform.copy(baseOffsetX = keep.first, baseOffsetY = keep.second)
-            )
+            when {
+                keep != null -> untracked.copy(
+                    offsetX = keep.first,
+                    offsetY = keep.second,
+                    transform = untracked.transform.copy(baseOffsetX = keep.first, baseOffsetY = keep.second)
+                )
+                keySpots.isNotEmpty() -> untracked.copy(
+                    transform = untracked.transform.copy(
+                        keyframes = untracked.transform.keyframes.map { k ->
+                            keySpots[k.timeMs]?.let { (x, y) -> k.copy(offsetX = x, offsetY = y) } ?: k
+                        }
+                    )
+                )
+                else -> untracked
+            }
         }
         _particleTrack.update { if (it.emitterId == item.id) ParticleTrackUiState() else it }
         notifyUser("Rastreamento removido.")
@@ -4376,9 +4414,10 @@ class DesktopEditorController(
     /** A different project: no pick mode, hand results or tracking job of the previous one may survive. */
     private fun resetParticleSession() {
         cancelParticleTargetPick()
-        cancelParticleTracking()
+        cancelParticleTracking(notify = false)
         particlePathCache = null
         pickAlphaMaps.clear()
+        synchronized(handDetectCache) { handDetectCache.clear() }
         _particleTrack.value = ParticleTrackUiState()
     }
 
@@ -4409,7 +4448,6 @@ class DesktopEditorController(
         val y = ny.coerceIn(0f, 1f) * h
         val t = st.playheadMs
         val hands = particleHandsOnCanvas(w, h, placements, st)
-        val onHand = particlePickOnHand(x, y, hands)
         _particlePick.value = pick.copy(resolving = true, missNote = null)
         pickResolveJob?.cancel()
         pickResolveJob = scope.launch {
@@ -4435,6 +4473,9 @@ class DesktopEditorController(
             handDetectJob = null
             _particlePick.value = ParticlePickUiState()
             _particleHands.value = ParticleHandDetectUiState()
+            // A hand track only for a hand of the clip that was hit: a hand of a clip under it (hidden by the clip
+            // on top) would send the tracker looking for a hand that clip does not have.
+            val onHand = particlePickOnHand(x, y, hands.filter { it.layerId == picked.clipId })
             startParticleTracking(emitterId, picked, if (onHand) ParticleTrackModeHint.HAND else ParticleTrackModeHint.AUTO, st)
         }
     }
@@ -4557,14 +4598,27 @@ class DesktopEditorController(
         handDetectJob?.cancel()
         _particleHands.value = ParticleHandDetectUiState(searching = true)
         handDetectJob = scope.launch {
+            var first = true
             _projectState
                 .map { st -> if (st.isPlaying) null else HandDetectRequest(st.playheadMs, visibleMediaAt(st, st.playheadMs).take(MAX_HAND_DETECT_LAYERS)) }
                 .distinctUntilChangedBy { it?.targets }
-                .collectLatest { req -> detectParticleHands(req) }
+                .collectLatest { req ->
+                    // The frame on screen when pick mode opens is searched at once; later frames once the playhead rests.
+                    val settleMs = if (first) 0L else HAND_DETECT_SETTLE_MS
+                    first = false
+                    detectParticleHands(req, settleMs)
+                }
         }
     }
 
-    private suspend fun detectParticleHands(req: HandDetectRequest?) {
+    private fun handDetectKey(m: VisibleMedia): String = "${m.uri}|${m.isVideo}|${m.sourceMs}"
+
+    /**
+     * Searches the hands of [req]'s frame. A frame searched before shows its hands at once, without a worker. Other
+     * frames wait [settleMs] first (a newer playhead move cancels the wait and the search), and wait for another AI
+     * tool's job to end, as the pill says, instead of competing with it for memory.
+     */
+    private suspend fun detectParticleHands(req: HandDetectRequest?, settleMs: Long) {
         if (req == null) {
             _particleHands.value = ParticleHandDetectUiState()
             return
@@ -4576,30 +4630,59 @@ class DesktopEditorController(
             )
             return
         }
-        val otherAi = activeAiJob
-        if (otherAi != null && otherAi.isActive && otherAi !== particleTrackJob) {
+        val cached = synchronized(handDetectCache) { req.targets.map { handDetectCache[handDetectKey(it)] } }
+        if (cached.none { it == null }) {
+            publishDetectedHands(req, cached.map { it.orEmpty() }, error = null)
+            return
+        }
+        _particleHands.value = ParticleHandDetectUiState(searching = true, projectTimeMs = req.projectTimeMs)
+        if (settleMs > 0L) delay(settleMs)
+        while (true) {
+            val otherAi = activeAiJob
+            if (otherAi == null || !otherAi.isActive || otherAi === particleTrackJob) break
             _particleHands.value = ParticleHandDetectUiState(
                 projectTimeMs = req.projectTimeMs,
                 message = "Outra IA está trabalhando. Clicar na mão ou no objeto vai interrompê-la."
             )
-            return
+            otherAi.join()
+            _particleHands.value = ParticleHandDetectUiState(searching = true, projectTimeMs = req.projectTimeMs)
         }
-        _particleHands.value = ParticleHandDetectUiState(searching = true, projectTimeMs = req.projectTimeMs)
-        delay(HAND_DETECT_DEBOUNCE_MS)
-        val found = ArrayList<ParticleLayerHands>()
+        val perTarget = ArrayList<List<DetectedHand>>(req.targets.size)
         var error: String? = null
-        for (m in req.targets) {
+        for ((i, m) in req.targets.withIndex()) {
+            val hit = cached[i]
+            if (hit != null) {
+                perTarget += hit
+                continue
+            }
             val file = DesktopMediaEngine.resolveLocalFile(m.uri)
-            if (!file.exists()) continue
+            if (!file.exists()) {
+                perTarget += emptyList<DetectedHand>()
+                continue
+            }
             withContext(Dispatchers.IO) { frameSizeOf(m.uri, m.isVideo, m.sourceMs) }
-            val res = particleTracker.detectHands(file.absolutePath, m.isVideo, m.sourceMs)
+            val res = try {
+                particleTracker.detectHands(file.absolutePath, m.isVideo, m.sourceMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
             res.exceptionOrNull()?.let { e ->
                 if (e is CancellationException) throw e
-                if (error == null) error = e.message?.takeIf { it.isNotBlank() } ?: "Não foi possível procurar mãos."
+                if (error == null) error = particleAiErrorText(e, detection = true)
             }
-            val hands = res.getOrNull().orEmpty().filter { it.landmarksUv.size >= HandTrackMath.LANDMARK_COUNT * 2 }
-            if (hands.isNotEmpty()) found += ParticleLayerHands(m.layerId, m.isOverlay, m.uri, m.sourceMs, hands)
+            val hands = res.getOrNull()?.filter { it.landmarksUv.size >= HandTrackMath.LANDMARK_COUNT * 2 }
+            if (hands != null) synchronized(handDetectCache) { handDetectCache[handDetectKey(m)] = hands }
+            perTarget += hands.orEmpty()
         }
+        publishDetectedHands(req, perTarget, error)
+    }
+
+    private fun publishDetectedHands(req: HandDetectRequest, perTarget: List<List<DetectedHand>>, error: String?) {
+        val found = req.targets.zip(perTarget)
+            .filter { (_, hands) -> hands.isNotEmpty() }
+            .map { (m, hands) -> ParticleLayerHands(m.layerId, m.isOverlay, m.uri, m.sourceMs, hands) }
         _particleHands.value = ParticleHandDetectUiState(
             searching = false,
             projectTimeMs = req.projectTimeMs,
@@ -4610,6 +4693,24 @@ class DesktopEditorController(
                 else -> "Nenhuma mão neste quadro. Clique no objeto que a partícula vai seguir."
             }
         )
+    }
+
+    /**
+     * What the user reads when the hand search ([detection]) or the tracking job fails. The worker's own pt-BR
+     * messages pass through; a crash report (the last stderr lines of the worker JVM) is replaced by a plain
+     * sentence and logged.
+     */
+    private fun particleAiErrorText(e: Throwable, detection: Boolean): String {
+        val raw = e.message?.trim().orEmpty()
+        val lowMemory = raw.contains("falta de memória") || raw.contains("OutOfMemoryError")
+        val technical = raw.isEmpty() || raw.startsWith("Falha ao executar processo isolado") ||
+            raw.contains("Exception") || raw.contains("Error:") || raw.contains("\tat ") || raw.length > 160
+        if (lowMemory || technical) System.err.println("EdiPRO: ${if (detection) "busca de mãos" else "rastreamento"} falhou: $raw")
+        return when {
+            lowMemory -> if (detection) DETECT_LOW_MEMORY_MESSAGE else TRACK_LOW_MEMORY_MESSAGE
+            technical -> if (detection) DETECT_FAILED_MESSAGE else TRACK_FAILED_MESSAGE
+            else -> raw
+        }
     }
 
     /**
@@ -4711,8 +4812,15 @@ class DesktopEditorController(
         val job = scope.launch {
             var settled = false
             try {
-                val res = particleTracker.track(req) { p, stage ->
-                    if (seq == particleTrackSeq) _particleTrack.update { it.copy(progress = p.coerceIn(0f, 1f), stage = stage) }
+                val res = try {
+                    particleTracker.track(req) { p, stage ->
+                        if (seq == particleTrackSeq) _particleTrack.update { it.copy(progress = p.coerceIn(0f, 1f), stage = stage) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A tracker that throws instead of returning a failure still ends with a message, not "Cancelado".
+                    Result.failure(e)
                 }
                 if (seq == particleTrackSeq) {
                     res.fold(
@@ -4721,7 +4829,7 @@ class DesktopEditorController(
                             if (e is CancellationException) throw e
                             _particleTrack.value = ParticleTrackUiState(
                                 emitterId = emitterId,
-                                lastError = e.message?.takeIf { it.isNotBlank() } ?: "Não foi possível rastrear este ponto."
+                                lastError = particleAiErrorText(e, detection = false)
                             )
                         }
                     )
@@ -4778,8 +4886,8 @@ class DesktopEditorController(
         )
     }
 
-    /** Stops the tracking job, if one is running. */
-    fun cancelParticleTracking() {
+    /** Stops the tracking job, if one is running ([notify]: say so in the status bar). */
+    fun cancelParticleTracking(notify: Boolean = true) {
         particleTrackSeq++
         val job = particleTrackJob
         particleTrackJob = null
@@ -4787,7 +4895,23 @@ class DesktopEditorController(
             job.cancel()
             if (activeAiJob === job) activeAiJob = null
         }
+        val wasTracking = _particleTrack.value.isTracking
         _particleTrack.update { if (it.isTracking) it.copy(isTracking = false, stage = "Cancelado") else it }
+        if (notify && wasTracking) notifyUser("Rastreamento cancelado.")
+    }
+
+    /**
+     * A tracking job whose emitter was deleted (or undone away) stops at once: it would keep a worker busy to the end
+     * only to be thrown away. If the emitter comes back (undo), its panel says why it is not tracked. True when a job
+     * was stopped (the caller says so in its own message).
+     */
+    private fun cancelTrackOfRemovedEmitter(): Boolean {
+        val job = _particleTrack.value
+        val id = job.emitterId ?: return false
+        if (!job.isTracking || findOverlay(_projectState.value, id)?.second?.type == OverlayType.PARTICLES) return false
+        cancelParticleTracking(notify = false)
+        _particleTrack.value = ParticleTrackUiState(emitterId = id, lastError = TRACK_EMITTER_REMOVED)
+        return true
     }
 
     // ---- Emitters on the preview

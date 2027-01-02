@@ -50,6 +50,9 @@ class DesktopParticleControllerTest {
         @Volatile var hands: List<DetectedHand> = emptyList()
         @Volatile var gate: CompletableDeferred<Unit>? = null
         @Volatile var failWith: String? = null
+        /** Hands per clip file (absolute path); files not listed get [hands]. */
+        @Volatile var handsByFile: Map<String, List<DetectedHand>> = emptyMap()
+        @Volatile var detectFailWith: String? = null
         val requests = CopyOnWriteArrayList<ParticleTrackRequest>()
         val detectCalls = CopyOnWriteArrayList<String>()
 
@@ -63,7 +66,8 @@ class DesktopParticleControllerTest {
 
         override suspend fun detectHands(sourceFilePath: String, isVideo: Boolean, sourceMs: Long): Result<List<DetectedHand>> {
             detectCalls += sourceFilePath
-            return Result.success(hands)
+            detectFailWith?.let { return Result.failure(IllegalStateException(it)) }
+            return Result.success(handsByFile[sourceFilePath] ?: hands)
         }
     }
 
@@ -411,6 +415,11 @@ class DesktopParticleControllerTest {
             waitUntil("rastreamento terminar") { fake.requests.isNotEmpty() && c.particleTrack.value.lastResult != null }
             assertEquals(ParticleTrackModeHint.HAND, fake.requests.single().modeHint)
             assertEquals("Preso na mão · ponta do indicador", c.particleTrack.value.lastResult)
+
+            // Cancelling some other AI job leaves the finished track as it is.
+            c.cancelActiveAiJob()
+            assertEquals("Preso na mão · ponta do indicador", c.particleTrack.value.lastResult)
+            assertNotEquals("Cancelado", c.particleTrack.value.stage)
         }
     }
 
@@ -427,9 +436,14 @@ class DesktopParticleControllerTest {
             c.completeParticleTargetPick(0.5f, 0.5f)
             waitUntil("rastreamento começar") { c.particleTrack.value.isTracking }
             c.deleteSelected()
+            // The job stops at once (no worker kept busy for a result nobody can use).
+            assertFalse(c.particleTrack.value.isTracking)
+            assertEquals(DesktopEditorController.TRACK_EMITTER_REMOVED, c.particleTrack.value.lastError)
+            assertEquals(id, c.particleTrack.value.emitterId)
+            assertEquals("Partícula excluída. O rastreamento foi cancelado.", c.statusBanner.value)
             fake.gate!!.complete(Unit)
-            waitUntil("rastreamento terminar") { !c.particleTrack.value.isTracking }
-            assertEquals("A camada de partículas foi removida antes do fim do rastreamento.", c.particleTrack.value.lastError)
+            Thread.sleep(200L)
+            assertEquals(DesktopEditorController.TRACK_EMITTER_REMOVED, c.particleTrack.value.lastError)
             assertTrue(c.particleItems().isEmpty())
 
             // Cancel while the job runs: a late result is ignored.
@@ -566,5 +580,212 @@ class DesktopParticleControllerTest {
         val h = c.particleEmitterHandles(1280, 720).single()
         assertEquals(pose.x, h.x, 1e-3f)
         assertEquals(pose.y, h.y, 1e-3f)
+    }
+
+    /** A [w]×[h] opaque PNG in [dir]. */
+    private fun photo(dir: File, name: String, w: Int = 320, h: Int = 180, rgb: Color = Color(40, 60, 90)): File {
+        val f = File(dir, name)
+        val img = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        g.color = rgb
+        g.fillRect(0, 0, w, h)
+        g.dispose()
+        ImageIO.write(img, "png", f)
+        return f
+    }
+
+    private fun DesktopEditorController.openWith(st: ProjectState) {
+        repository.saveProject(st)
+        openProject(st.projectId)
+        waitUntil("projeto aberto") {
+            val now = projectState.value
+            now.projectId == st.projectId && now.mainClips.map { it.id } == st.mainClips.map { it.id } &&
+                now.overlayTracks.map { it.id } == st.overlayTracks.map { it.id }
+        }
+    }
+
+    @Test
+    fun undoingTheEmitterAwayStopsItsTrackingJob() {
+        val fake = FakeTracking()
+        withController(fake, withImage = true) { c, _, _ ->
+            c.addParticleOverlay(ParticleType.FIRE)
+            val id = c.particleItems().single().id
+            fake.gate = CompletableDeferred()
+            c.beginParticleTargetPick()
+            waitUntil("busca de mãos terminar") { !c.particleHands.value.searching && c.particleHands.value.projectTimeMs >= 0 }
+            c.completeParticleTargetPick(0.5f, 0.5f)
+            waitUntil("rastreamento começar") { c.particleTrack.value.isTracking && fake.requests.isNotEmpty() }
+
+            c.undo() // takes the emitter away
+            assertTrue(c.particleItems().isEmpty())
+            assertFalse(c.particleTrack.value.isTracking)
+            assertEquals(DesktopEditorController.TRACK_EMITTER_REMOVED, c.particleTrack.value.lastError)
+            assertEquals("Rastreamento cancelado: a camada de partículas saiu do projeto.", c.statusBanner.value)
+
+            // Back with redo: untracked, and its panel can say why.
+            c.redo()
+            assertNull(c.item(id).particles?.tracking)
+            fake.gate!!.complete(Unit)
+            Thread.sleep(200L)
+            assertNull("The stopped job never lands", c.item(id).particles?.tracking)
+            assertEquals(id, c.particleTrack.value.emitterId)
+        }
+    }
+
+    @Test
+    fun aHandOfAClipHiddenUnderAnotherAsksForAnObjectTrackOnTheClipOnTop() {
+        val fake = FakeTracking()
+        withController(fake, withImage = true) { c, dir, clip ->
+            val cover = photo(dir, "cobre.png", rgb = Color(200, 40, 40))
+            // The hand is in the main clip only; an opaque photo covers the whole frame above it.
+            fake.handsByFile = mapOf(File(clip!!.uriString).absolutePath to listOf(syntheticHand()))
+            val st = c.projectState.value
+            c.openWith(
+                st.copy(
+                    overlayTracks = listOf(
+                        OverlayTrack(
+                            id = "capa", name = "Camada 1",
+                            items = listOf(
+                                OverlayItem(
+                                    id = "foto", type = OverlayType.IMAGE, uriString = cover.absolutePath, displayName = "Capa",
+                                    startMs = 0L, sourceDurationMs = 6_000L, trimStartMs = 0L, trimEndMs = 6_000L, scale = 1f
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            c.addParticleOverlay(ParticleType.ENERGY)
+            c.beginParticleTargetPick()
+            waitUntil("mão encontrada") { c.particleHands.value.handCount == 1 && !c.particleHands.value.searching }
+            val hand = c.particleHandsOnCanvas(1920, 1080).single()
+            assertEquals(clip.id, hand.layerId)
+            assertTrue("The pointer is on that hand", c.particlePickOnHand(hand.palmX, hand.palmY, listOf(hand)))
+
+            c.completeParticleTargetPick(hand.palmX / 1920f, hand.palmY / 1080f, canvasW = 1920, canvasH = 1080)
+            waitUntil("rastreamento terminar") { fake.requests.isNotEmpty() && !c.particleTrack.value.isTracking }
+            val req = fake.requests.single()
+            assertEquals("foto", req.targetClipId)
+            assertTrue(req.targetIsOverlay)
+            assertEquals(ParticleTrackModeHint.AUTO, req.modeHint)
+        }
+    }
+
+    @Test
+    fun steppingThroughFramesInPickModeDoesNotStartAWorkerPerFrameAndSearchedFramesComeBackAtOnce() {
+        val fake = FakeTracking().apply { hands = listOf(syntheticHand()) }
+        withController(fake) { c, dir, _ ->
+            val clips = listOf("a", "b", "c").map { n ->
+                MainClip(
+                    id = n, uriString = photo(dir, "$n.png").absolutePath, displayName = n, kind = MediaKind.IMAGE,
+                    sourceDurationMs = 2_000L, trimStartMs = 0L, trimEndMs = 2_000L
+                )
+            }
+            c.openWith(ProjectState(projectName = "Quadros", aspectRatio = AspectRatioPreset.LANDSCAPE_16_9, mainClips = clips, playheadMs = 500L))
+            c.addParticleOverlay(ParticleType.SPARKS)
+            c.beginParticleTargetPick()
+            waitUntil("primeira busca") { c.particleHands.value.handCount == 1 && !c.particleHands.value.searching }
+            assertEquals("The frame on screen is searched at once", 1, fake.detectCalls.size)
+
+            // Quick steps between the clips (about 4 a second): nothing is searched until the playhead rests.
+            for (t in listOf(2_500L, 4_500L, 2_600L, 4_600L, 2_700L)) {
+                c.seekTo(t)
+                Thread.sleep(250L)
+            }
+            waitUntil("busca no quadro final") { fake.detectCalls.size >= 2 && !c.particleHands.value.searching }
+            Thread.sleep(600L)
+            assertEquals(listOf(clips[0].uriString, clips[1].uriString).map { File(it).absolutePath }, fake.detectCalls.toList())
+            assertEquals(1, c.particleHands.value.handCount)
+
+            // A frame searched before shows its hands without a new search.
+            c.seekTo(600L)
+            waitUntil("mãos do primeiro quadro") { c.particleHands.value.projectTimeMs == 600L && !c.particleHands.value.searching }
+            assertEquals(1, c.particleHands.value.handCount)
+            assertEquals(2, fake.detectCalls.size)
+        }
+    }
+
+    @Test
+    fun workerCrashReportsReachTheUserAsPlainPortuguese() {
+        val crash = "Falha ao executar processo isolado de IA (Exception in thread \"main\" java.lang.IllegalStateException: x | \tat a.B.c(B.kt:1))."
+        val fake = FakeTracking().apply { detectFailWith = crash }
+        withController(fake, withImage = true) { c, _, _ ->
+            c.addParticleOverlay(ParticleType.FIRE)
+            c.beginParticleTargetPick()
+            waitUntil("busca de mãos falhar") { !c.particleHands.value.searching && c.particleHands.value.message != null }
+            assertEquals("Não deu para procurar mãos agora. Clique na mão ou no objeto mesmo assim.", c.particleHands.value.message)
+
+            fake.failWith = crash
+            c.completeParticleTargetPick(0.5f, 0.5f)
+            waitUntil("erro") { c.particleTrack.value.lastError != null && !c.particleTrack.value.isTracking }
+            assertEquals("O rastreamento falhou. Tente de novo ou clique em outro ponto.", c.particleTrack.value.lastError)
+
+            fake.failWith = "O sistema interrompeu o processo da IA por falta de memória RAM livre (código 137). " +
+                "Feche abas do navegador ou use um modelo mais leve — seu projeto continua intacto!"
+            c.beginParticleTargetPick()
+            waitUntil("busca de mãos falhar") { !c.particleHands.value.searching && c.particleHands.value.message != null }
+            c.completeParticleTargetPick(0.5f, 0.5f)
+            waitUntil("erro de memória") { c.particleTrack.value.lastError?.startsWith("Faltou memória") == true }
+            assertEquals("Faltou memória para rastrear. Feche outros programas e tente de novo.", c.particleTrack.value.lastError)
+
+            // The tracker's own sentences pass through.
+            fake.detectFailWith = "Os modelos de mãos não foram encontrados nesta instalação. Reinstale o EdiPRO Studio."
+            c.beginParticleTargetPick()
+            waitUntil("aviso dos modelos") { c.particleHands.value.message?.startsWith("Os modelos") == true }
+        }
+    }
+
+    @Test
+    fun removingTheTrackOfAKeyedEmitterKeepsEveryKeyWhereItWas() {
+        val fake = FakeTracking()
+        withController(fake, withImage = true) { c, _, _ ->
+            c.addParticleOverlay(ParticleType.ENERGY)
+            val id = c.particleItems().single().id
+            c.beginParticleTargetPick()
+            waitUntil("busca de mãos terminar") { !c.particleHands.value.searching && c.particleHands.value.projectTimeMs >= 0 }
+            c.completeParticleTargetPick(0.25f, 0.5f)
+            waitUntil("rastreamento terminar") { c.particleTrack.value.lastResult != null }
+            val start = c.item(id).startMs
+            val (w, h) = c.projectCanvasSize()
+
+            // Keys at 1 s (no nudge) and 3 s (nudged 60 px to the right of the tracked object).
+            c.seekTo(start + 1_000L)
+            c.toggleTransformKeyframeAtPlayhead()
+            c.seekTo(start + 3_000L)
+            c.toggleTransformKeyframeAtPlayhead()
+            val at3 = c.particleEmitterHandles(w, h).single()
+            c.moveParticleEmitterTo(id, at3.x + 60f, at3.y, w, h)
+            assertEquals(2, c.item(id).transform.keyframes.size)
+
+            fun spotAt(t: Long): Pair<Float, Float> {
+                c.seekTo(start + t)
+                return c.particleEmitterHandles(w, h).single().let { it.x to it.y }
+            }
+            val before = listOf(1_000L, 3_000L).map { spotAt(it) }
+            c.selectParticleEmitter(id)
+            c.removeParticleTracking()
+            assertNull(c.item(id).particles?.tracking)
+            val after = listOf(1_000L, 3_000L).map { spotAt(it) }
+            for (i in before.indices) {
+                assertEquals(before[i].first, after[i].first, 1.5f)
+                assertEquals(before[i].second, after[i].second, 1.5f)
+            }
+        }
+    }
+
+    @Test
+    fun theDurationSliderCoversEveryLengthTheLayerAccepts() {
+        val min = DesktopEditorController.PARTICLE_MIN_DURATION_MS
+        val max = DesktopEditorController.PARTICLE_SOURCE_DURATION_MS
+        assertEquals(min, com.edipro.desktop.ui.sliderToDuration(0f))
+        assertEquals(max, com.edipro.desktop.ui.sliderToDuration(1f))
+        // A long layer (3 min) is not cut when the slider is touched where it stands.
+        val long = 180_000L
+        assertEquals(long, com.edipro.desktop.ui.sliderToDuration(com.edipro.desktop.ui.durationToSlider(long)))
+        assertEquals(5_000L, com.edipro.desktop.ui.sliderToDuration(com.edipro.desktop.ui.durationToSlider(5_000L)))
+        assertTrue("Short effects get most of the travel", com.edipro.desktop.ui.durationToSlider(5_000L) in 0.3f..0.5f)
+        assertEquals("4,5 s", com.edipro.desktop.ui.formatLayerLength(4_500L))
+        assertEquals("2 min 30 s", com.edipro.desktop.ui.formatLayerLength(150_000L))
+        assertEquals("10 min", com.edipro.desktop.ui.formatLayerLength(600_000L))
     }
 }

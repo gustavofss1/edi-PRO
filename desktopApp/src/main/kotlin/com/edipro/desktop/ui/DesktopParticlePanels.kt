@@ -6,6 +6,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,7 +59,8 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
-import kotlin.math.sqrt
+import kotlin.math.exp
+import kotlin.math.ln
 
 /*
  * Efeitos especiais · Partículas: the inspector panel, and the controller entry points the preview uses.
@@ -92,19 +96,35 @@ private val PtBr: Locale = Locale.forLanguageTag("pt-BR")
 /** The same light colours the Luz 3D panel offers. */
 private val LightSwatches = listOf(0xFFFFE5C8L, 0xFFFFA53BL, 0xFF00E5FFL, 0xFF3898FFL, 0xFF8B3DFFL, 0xFFFF2EA8L, 0xFF00E676L)
 
-private const val DURATION_MIN_MS = 500L
-private const val DURATION_MAX_MS = 120_000L
+/** The layer lengths the controller accepts: the slider covers all of them, so touching it never cuts a long layer. */
+private const val DURATION_MIN_MS = DesktopEditorController.PARTICLE_MIN_DURATION_MS
+private const val DURATION_MAX_MS = DesktopEditorController.PARTICLE_SOURCE_DURATION_MS
 
-/** Layer length slider: quadratic, so short effects (the common case) get most of the travel; 0,1 s steps. */
-private fun durationToSlider(ms: Long): Float =
-    sqrt(((ms - DURATION_MIN_MS).coerceIn(0L, DURATION_MAX_MS - DURATION_MIN_MS)).toFloat() / (DURATION_MAX_MS - DURATION_MIN_MS))
-
-private fun sliderToDuration(v: Float): Long {
-    val ms = DURATION_MIN_MS + (DURATION_MAX_MS - DURATION_MIN_MS) * v.coerceIn(0f, 1f) * v.coerceIn(0f, 1f)
-    return ((ms / 100f).roundToLong() * 100L).coerceIn(DURATION_MIN_MS, DURATION_MAX_MS)
+/**
+ * Layer length slider: logarithmic, so short effects (the common case) get most of the travel (5 s sits at about
+ * 40%, 1 min at 70%), in 0,1 s steps up to 1 min and whole seconds after.
+ */
+internal fun durationToSlider(ms: Long): Float {
+    val c = ms.coerceIn(DURATION_MIN_MS, DURATION_MAX_MS).toDouble()
+    return (ln(c / DURATION_MIN_MS) / ln(DURATION_MAX_MS.toDouble() / DURATION_MIN_MS)).toFloat()
 }
 
-private fun formatSeconds(ms: Long): String = String.format(PtBr, "%.1f s", ms / 1000.0)
+internal fun sliderToDuration(v: Float): Long {
+    if (v <= 0f) return DURATION_MIN_MS
+    if (v >= 1f) return DURATION_MAX_MS
+    val ms = DURATION_MIN_MS * exp(v * ln(DURATION_MAX_MS.toDouble() / DURATION_MIN_MS))
+    val step = if (ms < 60_000.0) 100.0 else 1_000.0
+    return ((ms / step).roundToLong() * step.toLong()).coerceIn(DURATION_MIN_MS, DURATION_MAX_MS)
+}
+
+/** "4,5 s", or "2 min 30 s" from a minute up. */
+internal fun formatLayerLength(ms: Long): String {
+    if (ms < 60_000L) return String.format(PtBr, "%.1f s", ms / 1000.0)
+    val totalS = (ms + 500L) / 1000L
+    val m = totalS / 60L
+    val s = totalS % 60L
+    return if (s == 0L) "$m min" else "$m min $s s"
+}
 
 private fun percent(v: Float): String = "${(v * 100f).roundToInt()}%"
 
@@ -122,8 +142,10 @@ fun ParticlesInspector(controller: DesktopEditorController) {
         return
     }
 
-    ParticleColorCard(controller, cfg)
+    // The emitter's next step, "Travar em mão ou objeto", comes right under the (compact) type strip, so it is in
+    // view as soon as an emitter is added or selected.
     ParticleTrackingCard(controller, state, item, cfg)
+    ParticleColorCard(controller, cfg)
     ParticleLightCard(controller, cfg)
     ParticleTuningCard(controller, item, cfg)
     ParticleLayersCard(controller, state)
@@ -133,32 +155,67 @@ fun ParticlesInspector(controller: DesktopEditorController) {
 // Type grid with live previews
 // -----------------------------------------------------------------------------------------------------------------
 
+/**
+ * "Tipo". Without a selected emitter it is the catalogue: two columns of live tiles with a line about each, and a
+ * click adds that type at the playhead. With one selected it shrinks to a strip of small tiles (the selected and the
+ * hovered one move, the others show their still), so the emitter's own controls stay in view; the line under the
+ * strip names the hovered or selected type.
+ */
 @Composable
 private fun ParticleTypeCard(controller: DesktopEditorController, state: ProjectState, cfg: ParticleEmitterConfig?) {
     StudioSectionCard("Tipo") {
         Text(
-            if (cfg != null) "Troca o tipo da camada selecionada. Cor e ajustes voltam ao padrão do tipo."
+            if (cfg != null) "Trocar o tipo restaura a cor e os ajustes."
             else "Clique em um tipo para colocá-lo no cursor da linha do tempo.",
             color = ZorinColors.TextMuted,
             fontSize = 11.sp,
             lineHeight = 15.sp
         )
-        val animate = LocalWindowInfo.current.isWindowFocused
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ParticleType.entries.chunked(2).forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    pair.forEach { type ->
-                        ParticleTypeTile(
-                            type = type,
-                            selected = cfg?.type == type,
-                            animate = animate,
-                            onClick = {
-                                if (cfg != null) controller.setSelectedParticleType(type) else controller.addParticleOverlay(type)
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
+        // Live tiles pause while the window is in the background and during playback (the preview needs the CPU).
+        val animate = LocalWindowInfo.current.isWindowFocused && !state.isPlaying
+        if (cfg != null) {
+            var hovered by remember { mutableStateOf<ParticleType?>(null) }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ParticleType.entries.chunked(COMPACT_COLUMNS).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        row.forEach { type ->
+                            ParticleTypeMiniTile(
+                                type = type,
+                                selected = cfg.type == type,
+                                animate = animate,
+                                onHover = { over -> hovered = if (over) type else hovered.takeIf { it != type } },
+                                onClick = { controller.setSelectedParticleType(type) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        repeat(COMPACT_COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
                     }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+            val shown = hovered ?: cfg.type
+            Text(
+                "${shown.label} · ${shown.description}",
+                color = if (shown == cfg.type) ZorinColors.TextSecondary else ZorinColors.TextPrimary,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ParticleType.entries.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        pair.forEach { type ->
+                            ParticleTypeTile(
+                                type = type,
+                                selected = false,
+                                animate = animate,
+                                onClick = { controller.addParticleOverlay(type) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
@@ -226,6 +283,52 @@ private fun ParticleTypeTile(
     }
 }
 
+/**
+ * A small tile of the compact type strip: the type's still (live while selected or under the pointer) and the first
+ * word of its name.
+ */
+@Composable
+private fun ParticleTypeMiniTile(
+    type: ParticleType,
+    selected: Boolean,
+    animate: Boolean,
+    onHover: (Boolean) -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    LaunchedEffect(hovered) { onHover(hovered) }
+    val shape = RoundedCornerShape(8.dp)
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(if (hovered && !selected) ZorinColors.BgCard else ZorinColors.BgElevated)
+            .border(if (selected) 1.5.dp else 0.dp, if (selected) ZorinColors.Signal else Color.Transparent, shape)
+            .hoverable(interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(3.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        ParticleTilePreview(
+            type = type,
+            animate = animate && (selected || hovered),
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(TILE_W_DP / TILE_H_DP)
+                .clip(RoundedCornerShape(5.dp))
+                .background(TilePreviewBg)
+        )
+        CapsLabel(
+            type.label.substringBefore(' '),
+            color = if (selected) ZorinColors.Signal else ZorinColors.TextSecondary,
+            fontSize = 9.sp
+        )
+    }
+}
+
+private const val COMPACT_COLUMNS = 5
 private const val TILE_W_DP = 120f
 private const val TILE_H_DP = 84f
 private const val TILE_FRAME_MS = 83L
@@ -234,8 +337,9 @@ private val TilePreviewBg = Color(0xFF0E0C0A)
 
 /**
  * A live miniature of [type] drawn by the shared particle system (the same simulation and renderer as the export),
- * about 12 frames per second while the tile is on screen and the window has focus. Frames are rendered off the UI
- * thread; a still frame is drawn first, so a paused tile is never empty.
+ * about 12 frames per second while [animate] and on screen. Frames are rendered off the UI thread. A paused tile
+ * shows the type's still, a lively moment chosen per type (a paused lightning tile would otherwise often keep a
+ * frame between two strikes, i.e. an empty box), and the animation starts again from it.
  */
 @Composable
 private fun ParticleTilePreview(type: ParticleType, animate: Boolean, modifier: Modifier = Modifier) {
@@ -245,8 +349,9 @@ private fun ParticleTilePreview(type: ParticleType, animate: Boolean, modifier: 
         TilePreviewRenderer(type, (TILE_W_DP * density).roundToInt(), (TILE_H_DP * density).roundToInt())
     }
     var frame by remember(renderer) { mutableStateOf<ImageBitmap?>(null) }
-    // Animation time, kept across pauses (focus lost, scrolled away) so the tile resumes where it stopped.
+    // Animation time; every pause puts the tile back on its still.
     val clock = remember(renderer) { longArrayOf(renderer.stillMs) }
+    var showingStill by remember(renderer) { mutableStateOf(false) }
     var onScreen by remember { mutableStateOf(true) }
     Box(
         modifier = modifier.onGloballyPositioned { c ->
@@ -257,8 +362,16 @@ private fun ParticleTilePreview(type: ParticleType, animate: Boolean, modifier: 
         frame?.let { Image(bitmap = it, contentDescription = type.label, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
     }
     LaunchedEffect(renderer, animate, onScreen) {
+        if (!animate || !onScreen) {
+            clock[0] = renderer.stillMs
+            if (frame == null || !showingStill) {
+                frame = withContext(Dispatchers.Default) { renderer.render(renderer.stillMs) }
+                showingStill = true
+            }
+            return@LaunchedEffect
+        }
         if (frame == null) frame = withContext(Dispatchers.Default) { renderer.render(clock[0]) }
-        if (!animate || !onScreen) return@LaunchedEffect
+        showingStill = false
         var lastNs = System.nanoTime()
         var waitMs = TILE_FRAME_MS
         while (isActive) {
@@ -403,7 +516,7 @@ private fun ParticleTrackingCard(
     StudioSectionCard("Travar em mão ou objeto") {
         when {
             job.isTracking && jobHere -> {
-                AiWorkingProgressCard(job.progress, job.stage, ZorinColors.TrackParticles) { controller.cancelActiveAiJob() }
+                AiWorkingProgressCard(job.progress, job.stage, ZorinColors.TrackParticles) { controller.cancelParticleTracking() }
             }
             pick.active && pick.itemId == item.id -> {
                 PickModeStatus(
@@ -686,7 +799,7 @@ private fun ParticleTuningCard(controller: DesktopEditorController, item: Overla
         val durationMs = (item.trimEndMs - item.trimStartMs).coerceAtLeast(0L)
         StudioSliderRow(
             label = "Duração",
-            valueText = formatSeconds(durationMs),
+            valueText = formatLayerLength(durationMs),
             value = durationToSlider(durationMs),
             range = 0f..1f,
             onValueChange = { controller.setSelectedParticleDurationMs(sliderToDuration(it)) }

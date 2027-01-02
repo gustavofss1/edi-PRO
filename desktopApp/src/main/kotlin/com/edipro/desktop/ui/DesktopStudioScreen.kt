@@ -37,6 +37,7 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
     val canUndo by controller.canUndo.collectAsState()
     val canRedo by controller.canRedo.collectAsState()
     val banner by controller.statusBanner.collectAsState()
+    val bannerUndo by controller.bannerOffersUndo.collectAsState()
     val exportState by controller.exportState.collectAsState()
     val isMediaBinVisible by controller.isMediaBinVisible.collectAsState()
     val mediaBinCount by controller.mediaBin.collectAsState()
@@ -148,6 +149,18 @@ fun DesktopStudioScreen(controller: DesktopEditorController) {
                     ) {
                         Box(Modifier.size(6.dp).clip(RoundedCornerShape(3.dp)).background(ZorinColors.Signal))
                         Text(msg, color = ZorinColors.TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        if (bannerUndo) {
+                            Text(
+                                "Desfazer",
+                                color = ZorinColors.Signal,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { controller.undoFromBanner() }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                        }
                         IconButton(onClick = { controller.dismissBanner() }, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Default.Close, "Fechar aviso", tint = ZorinColors.TextMuted, modifier = Modifier.size(14.dp))
                         }

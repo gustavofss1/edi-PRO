@@ -50,6 +50,12 @@ object HandTrackMath {
     const val MIN_HAND_PRESENCE = 0.5f
     /** Fingertip snap distance, as a fraction of the hand size (see [nearestFingertip]). */
     const val DEFAULT_FINGERTIP_SNAP = 0.18f
+    /**
+     * A click on a hand that is not on a fingertip and lies within this fraction of the hand size from the palm centre
+     * follows the palm centre ([ParticleAnchor.PALM_CENTER]); further out it follows the clicked spot on the hand. The
+     * tracking job and the pick-mode hover ("palma") use this one value, so what the hover shows is what gets tracked.
+     */
+    const val PALM_CENTER_SNAP = 0.25f
 
     /**
      * A fingertip closer than this to the palm centre (fraction of the hand size) is curled into the palm, as in a
@@ -700,6 +706,55 @@ object HandTrackMath {
     private fun lmX(lm: FloatArray, i: Int): Float = lm[2 * i]
     private fun lmY(lm: FloatArray, i: Int): Float = lm[2 * i + 1]
 
+    /** A tracked point this close to the frame border (hand sizes) is not trusted ([anchorClippedAtBorder]). */
+    const val BORDER_ANCHOR_MARGIN = 0.1f
+    /** A hand reaching past the border this far (hand sizes)... */
+    const val BORDER_PAST_FRACTION = 0.05f
+    /** ...makes the points within this many hand sizes of that side untrusted too. */
+    const val BORDER_REACH_MARGIN = 0.5f
+
+    /**
+     * True when landmarks ([landmarksPx], 42 floats, frame pixels) cannot place the tracked point ([anchorX],
+     * [anchorY]) at the border of a [frameW] × [frameH] frame: the point is within [BORDER_ANCHOR_MARGIN] hand sizes of
+     * the border (or past it), or the hand reaches more than [BORDER_PAST_FRACTION] past a border and the point is
+     * within [BORDER_REACH_MARGIN] of that side. The landmark model keeps a confident hand while it leaves the picture,
+     * extrapolating it (66 px of drift out of the frame on a real clip), so such a frame counts as lost. A hand cut by
+     * the border far from the point (a wrist below the frame, the tip well inside) is still trusted.
+     */
+    fun anchorClippedAtBorder(
+        landmarksPx: FloatArray,
+        frameW: Int,
+        frameH: Int,
+        anchorX: Float,
+        anchorY: Float,
+        handSize: Float
+    ): Boolean {
+        if (!anchorX.isFinite() || !anchorY.isFinite()) return true
+        val w = frameW.toFloat()
+        val h = frameH.toFloat()
+        val size = if (handSize.isFinite()) handSize.coerceAtLeast(1f) else 1f
+        val m = max(2f, BORDER_ANCHOR_MARGIN * size)
+        if (anchorX < m || anchorX > w - m || anchorY < m || anchorY > h - m) return true
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (i in 0 until min(LANDMARK_COUNT, landmarksPx.size / 2)) {
+            val x = landmarksPx[2 * i]
+            val y = landmarksPx[2 * i + 1]
+            if (!x.isFinite() || !y.isFinite()) continue
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+        }
+        if (minX > maxX) return false
+        val past = BORDER_PAST_FRACTION * size
+        val reach = BORDER_REACH_MARGIN * size
+        return (minX < -past && anchorX < reach) || (maxX > w + past && anchorX > w - reach) ||
+            (minY < -past && anchorY < reach) || (maxY > h + past && anchorY > h - reach)
+    }
+
     /** Hand frame of 21 landmarks in pixels (`x, y` interleaved, 42 floats). */
     fun handFrame(landmarksPx: FloatArray): HandFrame {
         require(landmarksPx.size >= LANDMARK_COUNT * 2) { "landmarks deve ter ${LANDMARK_COUNT * 2} valores (x, y de cada ponto)" }
@@ -759,18 +814,33 @@ object HandTrackMath {
         val minExtended = MIN_EXTENDED_FINGERTIP.toDouble() * frame.size
         var best: ParticleAnchor = ParticleAnchor.POINT
         var bestDist = Double.POSITIVE_INFINITY
+        var indexDist = Double.POSITIVE_INFINITY
         for (anchor in FINGERTIP_ANCHORS) {
             val i = anchor.landmarkIndex
             val fromPalm = hypot((lmX(landmarks, i) - frame.centerX).toDouble(), (lmY(landmarks, i) - frame.centerY).toDouble())
             if (fromPalm < minExtended) continue
             val d = hypot((lmX(landmarks, i) - x).toDouble(), (lmY(landmarks, i) - y).toDouble())
+            if (anchor == ParticleAnchor.INDEX_TIP) indexDist = d
             if (d < bestDist) {
                 bestDist = d
                 best = anchor
             }
         }
+        // Fingertips that (almost) coincide, as on a small flat hand: the index is what people point with.
+        if (best != ParticleAnchor.INDEX_TIP && indexDist - bestDist <= FINGERTIP_TIE_FRACTION.toDouble() * frame.size) {
+            best = ParticleAnchor.INDEX_TIP
+            bestDist = indexDist
+        }
         return if (bestDist <= snapFraction.toDouble() * frame.size) best else ParticleAnchor.POINT
     }
+
+    /**
+     * Fingertips closer to the click than the index by at most this much (hand sizes) count as a tie: only tips that
+     * practically coincide, where following either is the same. Not wider: on the small flat hand of pose_kb2 the model's
+     * index tip sits 0.04-0.06 hand sizes further from a click on the real index tip than its ring tip, and a tie of 0.07
+     * moved the fire 16 px (1080p) off the clicked fingertip (mean error 1.6 -> 15.7 px).
+     */
+    const val FINGERTIP_TIE_FRACTION = 0.03f
 
     /**
      * Pixel position of [anchor] on a hand: palm centre, a landmark (wrist, fingertips) or, for

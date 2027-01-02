@@ -63,6 +63,12 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
+ * FFmpeg filter that turns the compositor's RGB frames into limited-range BT.709 YUV, matching the bt709 tags the
+ * export writes (without it swscale converts with BT.601 and a BT.709 player shifts every colour).
+ */
+internal const val RGB_TO_BT709_YUV = "scale=out_color_matrix=bt709:out_range=tv"
+
+/**
  * Pixel-accurate frame-by-frame compositing helper & FFmpeg MP4 exporter for Zorin OS Desktop.
  * Supports every EdiPRO effect identically to Android:
  *  - Cutout (transparent/chroma/custom scenario/blur)
@@ -797,13 +803,15 @@ class DesktopVideoExportEngine {
                         "-map", "1:a:0"
                     )
                 )
+                // Frames leave the compositor as display-referred Rec.709 (LOG/HDR already converted). The RGB -> YUV
+                // conversion must use the BT.709 matrix the file is tagged with (swscale defaults to BT.601, which
+                // shifts every colour once a player decodes with BT.709), in limited range.
                 if (useVaapi) {
-                    addAll(listOf("-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "20"))
+                    addAll(listOf("-vf", "$RGB_TO_BT709_YUV,format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "20"))
                 } else {
-                    addAll(listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"))
+                    addAll(listOf("-vf", RGB_TO_BT709_YUV, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"))
                 }
-                // Frames leave the compositor as display-referred Rec.709 (LOG/HDR already converted).
-                addAll(listOf("-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"))
+                addAll(listOf("-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"))
                 addAll(
                     listOf(
                         "-c:a", "aac", "-b:a", "192k",
@@ -874,6 +882,8 @@ class DesktopVideoExportEngine {
             Result.failure(IllegalStateException(t.message ?: "Erro ao exportar MP4."))
         } finally {
             if (tempWav.exists()) tempWav.delete()
+            // The Luz 3D fields of every exported frame would otherwise stay in the heap (regress E2E-4).
+            DesktopRelightDepth.clearCaches()
         }
     }
 

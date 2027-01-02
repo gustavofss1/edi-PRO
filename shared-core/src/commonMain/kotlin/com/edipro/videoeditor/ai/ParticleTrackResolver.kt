@@ -5,6 +5,7 @@ import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.ClipFadeMath
 import com.edipro.videoeditor.model.ClipPlacement
 import com.edipro.videoeditor.model.ClipPlacementMath
+import com.edipro.videoeditor.model.EvaluatedOverlayAnim
 import com.edipro.videoeditor.model.EvaluatedTransform
 import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MaskConfig
@@ -72,6 +73,10 @@ object ParticleTrackResolver {
 
     /** A clip of the same media found by uri is used only if it shows a time inside the tracked range ± this. */
     const val URI_FALLBACK_TOLERANCE_MS = 500L
+
+    /** How far into the target clip (ms) [resolveHeld] looks for an instant with the target on screen. */
+    private val HOLD_SEARCH_MS = longArrayOf(0L, 100L, 400L, 1200L)
+    private val HOLD_BOTH_WAYS = longArrayOf(1L, -1L)
 
     /** A masked-out spot (coverage below this) is not pickable: the click goes to what is visible there. */
     const val PICK_MIN_MASK_COVERAGE = 0.5f
@@ -702,13 +707,19 @@ object ParticleTrackResolver {
     // Resolve
     // ------------------------------------------------------------------------------------------------
 
-    private class Resolved(val anchor: TrackedAnchor, val turnDeg: Float)
+    /** A resolved track at one instant: the anchor, the turn since the reference frame and the target's presence (0..1). */
+    private class Resolved(val anchor: TrackedAnchor, val turnDeg: Float, val presence: Float)
 
     /**
      * Canvas position of the object tracked by [tracking] for emitter [item] at [projectTimeMs]; null when the
      * track is unusable or its target is not on screen (not found, hidden by its own pose, or not drawn by the
      * transition at that instant; an overlay that is just fading or animating in or out still counts as on screen,
      * and so does a clip a transition is fading, zooming or revealing, see `onScreenForTracking`).
+     *
+     * With [pixelSnap] (the desktop, whose every decode shows the first frame at or after the asked time) the track is
+     * read at the frame the clip actually shows ([ParticleTrackData.shownSampleTimeMs]), so the emitter sits on the
+     * object in the very frame on screen instead of trailing it by up to a frame; the android timing reads it at the
+     * media time itself.
      *
      * The target is the clip with id [ParticleTrackData.targetClipId] among the clips on screen (main clip or
      * overlay media, per [ParticleTrackData.targetIsOverlay]); failing that, a clip of the same kind showing
@@ -743,7 +754,8 @@ object ParticleTrackResolver {
         val sh = if (tracking.frameWidth > 0 && tracking.frameHeight > 0) tracking.frameHeight else canvasH
         val placement = target.placement(sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
         if (!target.onScreenForTracking(placement)) return null
-        val srcT = target.sourceTimeMs(honourReverse)
+        val shownT = target.sourceTimeMs(honourReverse)
+        val srcT = if (pixelSnap && target.isVideo) tracking.shownSampleTimeMs(shownT) else shownT
         val sample = tracking.sampleAt(srcT) ?: return null
         val u = sample.x.toDouble()
         val v = sample.y.toDouble()
@@ -761,7 +773,111 @@ object ParticleTrackResolver {
             if (tracking.followRotation) turn = wrapDeg((angle - ref.canvasAngleDeg).toFloat())
         }
         val anchor = TrackedAnchor(x = x.toFloat(), y = y.toFloat(), scale = scale, angleDeg = angle.toFloat(), confidence = sample.confidence)
-        return Resolved(anchor, turn)
+        return Resolved(anchor, turn, tracking.presenceAt(srcT))
+    }
+
+    /**
+     * Timeline span (first and last ms) of the clip showing the target of [tracking] nearest to [t]: the clip with the
+     * target id, else the nearest clip of the same media that shows the tracked range. Null when the project has no
+     * such clip any more.
+     */
+    private fun nearestTargetSpan(index: TimelineIndex, item: OverlayItem, tracking: ParticleTrackData, t: Long): LongArray? {
+        val uri = tracking.targetUri?.takeIf { it.isNotBlank() }
+        var best: LongArray? = null
+        var bestDist = Long.MAX_VALUE
+        var bestById = false
+        fun consider(start: Long, durationMs: Long, byId: Boolean) {
+            if (durationMs <= 0L) return
+            val end = start + durationMs - 1L
+            val dist = abs(t.coerceIn(start, end) - t)
+            // A clip with the target id wins over clips found by their media.
+            if ((byId && !bestById) || (byId == bestById && dist < bestDist)) {
+                best = longArrayOf(start, end)
+                bestDist = dist
+                bestById = byId
+            }
+        }
+        if (tracking.targetIsOverlay) {
+            for (j in index.overlays.indices) {
+                val o = index.overlays[j]
+                if (o.id == item.id || !isPickableOverlay(o)) continue
+                val byId = o.id == tracking.targetClipId
+                if (byId || (uri != null && o.uriString == uri && showsTrackedRange(tracking, o.trimStartMs, o.trimEndMs, o.type == OverlayType.VIDEO))) {
+                    consider(index.overlayStarts[j], index.overlayDurations[j], byId)
+                }
+            }
+        } else {
+            for (i in index.clips.indices) {
+                val c = index.clips[i]
+                val byId = c.id == tracking.targetClipId
+                if (byId || (uri != null && c.uriString == uri && showsTrackedRange(tracking, c.trimStartMs, c.trimEndMs, c.kind == MediaKind.VIDEO))) {
+                    consider(index.starts[i], index.durations[i], byId)
+                }
+            }
+        }
+        return best
+    }
+
+    /** True when a clip of the tracked media with this trim shows some of the tracked range (± the fallback tolerance). */
+    private fun showsTrackedRange(tracking: ParticleTrackData, trimStartMs: Long, trimEndMs: Long, isVideo: Boolean): Boolean {
+        if (!isVideo) return true
+        val first = tracking.points.first().sourceTimeMs - URI_FALLBACK_TOLERANCE_MS
+        val last = tracking.points.last().sourceTimeMs + URI_FALLBACK_TOLERANCE_MS
+        return minOf(trimStartMs, trimEndMs) <= last && maxOf(trimStartMs, trimEndMs) >= first
+    }
+
+    /**
+     * Where an emitter whose target is not on screen at [t] waits: on the target where it is on screen nearest to [t]
+     * (the last instant of the target clip when the clip has ended, its first one when it starts later, a nearby instant
+     * when the target is hidden at [t] by its pose or a transition). When there is no such instant, or the project no
+     * longer has the target clip, the clicked spot (the reference sample) on the target's frame placed plainly on the
+     * canvas (no pose or animation). Null only when the track has no points.
+     */
+    private fun resolveHeld(
+        project: ProjectState,
+        item: OverlayItem,
+        tracking: ParticleTrackData,
+        t: Long,
+        canvasW: Int,
+        canvasH: Int,
+        pixelSnap: Boolean,
+        honourReverse: Boolean
+    ): Resolved? {
+        if (!tracking.isUsable() || canvasW <= 0 || canvasH <= 0) return null
+        val tc = t.coerceAtLeast(0L)
+        val span = nearestTargetSpan(timelineIndex(project), item, tracking, tc)
+        if (span != null) {
+            val at = tc.coerceIn(span[0], span[1])
+            // Towards the inside of the clip from where it ended or starts; both ways when the target is hidden at t.
+            val dir = if (at < tc) -1L else if (at > tc) 1L else 0L
+            for (step in HOLD_SEARCH_MS) {
+                for (sign in if (dir == 0L) HOLD_BOTH_WAYS else longArrayOf(-dir)) {
+                    val probe = at - sign * step
+                    if (probe < span[0] || probe > span[1] || probe == tc) continue
+                    resolveDetailed(project, item, tracking, probe, canvasW, canvasH, pixelSnap, honourReverse)?.let { return it }
+                }
+            }
+        }
+        val refIdx = referenceSampleIndex(tracking)
+        if (refIdx < 0) return null
+        val ref = tracking.points[refIdx]
+        val sw = if (tracking.frameWidth > 0 && tracking.frameHeight > 0) tracking.frameWidth else canvasW
+        val sh = if (tracking.frameWidth > 0 && tracking.frameHeight > 0) tracking.frameHeight else canvasH
+        val placement = if (tracking.targetIsOverlay) {
+            ClipPlacementMath.overlayMedia(
+                sourceW = sw, sourceH = sh, canvasW = canvasW, canvasH = canvasH, pose = EvaluatedTransform(),
+                anim = EvaluatedOverlayAnim(), pixelSnap = pixelSnap
+            )
+        } else {
+            ClipPlacementMath.mainClip(
+                sourceW = sw, sourceH = sh, canvasW = canvasW, canvasH = canvasH, pose = EvaluatedTransform(), reframe = null,
+                fitMode = project.canvasBackground.fitMode, fitPaddingFraction = project.canvasBackground.fitPaddingFraction,
+                pixelSnap = pixelSnap
+            )
+        }
+        val (x, y) = placement.canvasPxOfSourceUv(ref.x.toDouble(), ref.y.toDouble())
+        if (!x.isFinite() || !y.isFinite()) return null
+        return Resolved(TrackedAnchor(x.toFloat(), y.toFloat(), 1f, ref.angleDeg, ref.confidence), 0f, tracking.presenceAt(ref.sourceTimeMs))
     }
 
     private fun findTarget(
@@ -910,6 +1026,12 @@ object ParticleTrackResolver {
      *
      * Negative [localMs] (prewarm) follows the object where it was before the item started; when the target is not
      * on screen then, the pose at the item start is used.
+     *
+     * When the target is not on screen (its clip ended, starts later, was moved away or deleted), the emitter waits on
+     * the target where it was last on screen (see [resolveHeld]) instead of jumping to the canvas centre.
+     *
+     * [ParticleEmitterPose.emission] is the target's presence ([ParticleTrackData.presenceAt]): it eases to 0 while the
+     * tracker has lost the target (the emitter stops spawning and its light goes out) and back to 1 when it is found.
      */
     fun emitterPoseAt(
         project: ProjectState,
@@ -932,6 +1054,7 @@ object ParticleTrackResolver {
         if (r == null && localMs < 0L) {
             r = resolveDetailed(project, item, tracking, item.startMs, w, h, pixelSnap, honourReverse)
         }
+        if (r == null) r = resolveHeld(project, item, tracking, item.startMs + localMs, w, h, pixelSnap, honourReverse)
         val result = if (r != null) {
             val a = r.anchor
             ParticleEmitterPose(
@@ -939,7 +1062,8 @@ object ParticleTrackResolver {
                 y = a.y + pose.offsetY * 0.5f * h,
                 scale = pose.scale * a.scale,
                 rotationDeg = pose.rotationDeg + r.turnDeg,
-                opacity = pose.opacity
+                opacity = pose.opacity,
+                emission = r.presence
             )
         } else {
             staticPose(pose, w, h)

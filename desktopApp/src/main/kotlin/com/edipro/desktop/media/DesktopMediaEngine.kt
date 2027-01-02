@@ -74,7 +74,8 @@ object DesktopMediaEngine {
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-vaapi_device", "/dev/dri/renderD128",
                 "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1",
-                "-vf", "format=nv12,hwupload",
+                // The export's own filter chain, so a driver that cannot take it falls back to x264.
+                "-vf", "$RGB_TO_BT709_YUV,format=nv12,hwupload",
                 "-c:v", "h264_vaapi", "-f", "null", "-"
             ).redirectErrorStream(true).start()
             proc.inputStream.readBytes()

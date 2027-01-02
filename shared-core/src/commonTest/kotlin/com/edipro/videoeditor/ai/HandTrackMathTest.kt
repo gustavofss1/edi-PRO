@@ -447,4 +447,71 @@ class HandTrackMathTest {
         near(roi.xCenter * 640, (corners[0] + corners[4]) / 2, 1e-9, "corner mid x")
     }
 
+    /** An upright hand (fingers up) with its wrist at ([wx], [wy]): 21 landmarks in pixels, about 100 px long. */
+    private fun uprightHand(wx: Float, wy: Float): FloatArray {
+        val pts = floatArrayOf(
+            0f, 0f,
+            -18f, -10f, -28f, -22f, -34f, -32f, -40f, -42f,
+            -14f, -50f, -15f, -64f, -15f, -74f, -15f, -84f,
+            -2f, -52f, -2f, -68f, -2f, -80f, -2f, -92f,
+            10f, -50f, 11f, -64f, 11f, -74f, 11f, -84f,
+            20f, -46f, 23f, -56f, 24f, -64f, 25f, -72f
+        )
+        return FloatArray(pts.size) { i -> pts[i] + if (i % 2 == 0) wx else wy }
+    }
+
+    /** E2E-5: a fingertip at (or past) the border, or inside a hand that reaches past it, is not trusted. */
+    @Test
+    fun aPointAtTheFrameBorderIsNotTrusted() {
+        val w = 640
+        val h = 360
+        fun clipped(px: FloatArray, anchor: ParticleAnchor): Boolean {
+            val size = HandTrackMath.handFrame(px).size
+            val (x, y) = HandTrackMath.anchorPosition(px, anchor)
+            return HandTrackMath.anchorClippedAtBorder(px, w, h, x, y, size)
+        }
+        val inside = uprightHand(300f, 250f)
+        assertTrue(!clipped(inside, ParticleAnchor.INDEX_TIP), "mão inteira no quadro")
+        val size = HandTrackMath.handFrame(inside).size
+        // The index tip (wrist + (-15, -84)) a few px from the right border: the landmark model extrapolates there.
+        val tipNearRight = uprightHand(w + 15f - 0.05f * size, 250f)
+        assertTrue(clipped(tipNearRight, ParticleAnchor.INDEX_TIP), "ponta a 5% da mão da borda")
+        val tipPastRight = uprightHand(w + 30f, 250f)
+        assertTrue(clipped(tipPastRight, ParticleAnchor.INDEX_TIP), "ponta fora do quadro")
+        // The wrist below the frame, the fingertip well inside: a hand cut by the border is still followed.
+        val wristOut = uprightHand(300f, h + 25f)
+        assertTrue(!clipped(wristOut, ParticleAnchor.INDEX_TIP), "pulso fora, ponta dentro")
+        // The fingers reach past the top border and the palm centre is within half a hand of it: not trusted.
+        val fingersOut = uprightHand(300f, 60f)
+        assertTrue(clipped(fingersOut, ParticleAnchor.PALM_CENTER), "dedos fora, palma perto da borda")
+        // Bad numbers never count as a found point.
+        assertTrue(HandTrackMath.anchorClippedAtBorder(inside, w, h, Float.NaN, 100f, size))
+    }
+
+    /** E2E-4: on a small flat hand the fingertips almost coincide; a click there follows the index, not the ring. */
+    @Test
+    fun coincidingFingertipsPreferTheIndex() {
+        val hand = uprightHand(300f, 250f)
+        val size = HandTrackMath.handFrame(hand).size
+        // Move the middle tip onto the index tip, a hair closer to the click.
+        val flat = hand.copyOf()
+        flat[2 * 12] = hand[2 * 8] + 0.01f * size
+        flat[2 * 12 + 1] = hand[2 * 8 + 1]
+        val cx = hand[2 * 8] + 0.02f * size
+        val cy = hand[2 * 8 + 1]
+        assertEquals(ParticleAnchor.INDEX_TIP, HandTrackMath.nearestFingertip(flat, cx, cy))
+        // As measured on pose_kb2 at the tracking size (index 0.085, middle 0.056, ring 0.024 hand sizes from a click on
+        // the real index tip): the nearest tip is followed, as it is the one under the click (the index would sit 16 px off).
+        val kb2 = hand.copyOf()
+        val kx = hand[2 * 8] + 0.085f * size
+        val ky = hand[2 * 8 + 1]
+        kb2[2 * 16] = kx + 0.024f * size
+        kb2[2 * 16 + 1] = ky
+        kb2[2 * 12] = kx
+        kb2[2 * 12 + 1] = ky + 0.056f * size
+        assertEquals(ParticleAnchor.RING_TIP, HandTrackMath.nearestFingertip(kb2, kx, ky))
+        // A click clearly on another fingertip still picks that one.
+        assertEquals(ParticleAnchor.MIDDLE_TIP, HandTrackMath.nearestFingertip(hand, hand[2 * 12], hand[2 * 12 + 1]))
+        assertEquals(ParticleAnchor.RING_TIP, HandTrackMath.nearestFingertip(hand, hand[2 * 16], hand[2 * 16 + 1]))
+    }
 }

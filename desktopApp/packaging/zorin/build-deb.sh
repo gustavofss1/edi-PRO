@@ -73,6 +73,15 @@ fi
 
 export MALLOC_ARENA_MAX=2
 
+# Java names files in the locale's charset: under C/POSIX, or a locale that is not installed, "Vídeos" would become
+# "V?deos" and files with accents could not be opened. Keep the user's language but read and write names as UTF-8.
+if [[ "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+  if [[ -n "${LC_ALL:-}" ]]; then export LANG="$LC_ALL"; unset LC_ALL; fi
+  export LC_CTYPE=C.UTF-8
+fi
+# A locale that is not installed makes the whole setting fail (Java then falls back to ASCII names): use C.UTF-8.
+if [[ -n "$(locale 2>&1 >/dev/null || true)" ]]; then export LC_ALL=C.UTF-8; fi
+
 # Pass through worker / self-check flags directly without GPU probing
 for arg in "$@"; do
   if [[ "$arg" == "--ai-worker" || "$arg" == "--self-check" ]]; then
@@ -126,8 +135,8 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE_KB}
 Maintainer: EdiPRO <edipro@local>
-Depends: openjdk-21-jre | openjdk-17-jre, ffmpeg
-Recommends: zenity, intel-media-va-driver
+Depends: openjdk-21-jre | openjdk-17-jre, ffmpeg, zenity
+Recommends: intel-media-va-driver
 Description: EdiPRO Studio — Editor de Video com 9 Motores de IA Offline para Zorin OS
  Editor de video estilo CapCut com linha do tempo multi-faixa, 90 fontes Google,
  transferencia portatil de projetos (.edipro.zip) com o EdiPRO Android, exportacao

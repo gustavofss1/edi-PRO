@@ -159,11 +159,13 @@ class ParticleTrackResolverTest {
         near(expectedX(byUri, 1000L, cw), a.x.toDouble(), 1e-3, "uri fallback")
         // Same media, but the clip shows media times outside the tracked range: not followed.
         assertNull(ParticleTrackResolver.resolve(st, item, byUri, 5000L, cw, ch, true))
-        // Unknown uri: not resolvable -> the emitter keeps its static pose.
+        // Unknown uri: not resolvable -> the emitter stays on the clicked spot (the reference sample, x = 0.1, on the
+        // target's frame placed plainly), not at the canvas centre.
         val wrong = byUri.copy(targetUri = "file:///media/other.mp4")
         assertNull(ParticleTrackResolver.resolve(st, item, wrong, 1000L, cw, ch, true))
         val p = ParticleTrackResolver.emitterPoseAt(st, item, ParticleEmitterConfig(tracking = wrong), 1000L, cw, ch, true)
-        near(0.5 * cw, p.x.toDouble(), 1e-4, "static fallback")
+        near(0.1 * cw, p.x.toDouble(), 1e-3, "clicked spot")
+        near(0.5 * ch, p.y.toDouble(), 1e-3, "clicked spot y")
         // An overlay track never matches a main clip (and vice versa).
         assertNull(ParticleTrackResolver.resolve(st, item, byUri.copy(targetClipId = "A2", targetIsOverlay = true), 1000L, cw, ch, true))
     }
@@ -278,7 +280,7 @@ class ParticleTrackResolverTest {
     }
 
     @Test
-    fun targetOffScreenFallsBackToTheStaticPose() {
+    fun targetOffScreenHoldsTheLastOnScreenPose() {
         val a = video("A")
         val b = video("B", trimEnd = 4000L)
         val st = project(listOf(a, b))
@@ -286,7 +288,10 @@ class ParticleTrackResolverTest {
         val item = emitter(offsetX = -0.5f)
         val config = ParticleEmitterConfig(tracking = track)
         assertNull(ParticleTrackResolver.resolve(st, item, track, 5000L, cw, ch, true))
-        near(0.25 * cw, ParticleTrackResolver.emitterPoseAt(st, item, config, 5000L, cw, ch, true).x.toDouble(), 1e-4, "static")
+        // Clip A ended at 4000: the emitter waits where the object was on A's last frame (not at the canvas centre).
+        val last = assertNotNull(ParticleTrackResolver.resolve(st, item, track, 3999L, cw, ch, true))
+        near(last.x - 0.25 * cw, ParticleTrackResolver.emitterPoseAt(st, item, config, 5000L, cw, ch, true).x.toDouble(), 1e-3, "held")
+        near(last.y.toDouble(), ParticleTrackResolver.emitterPoseAt(st, item, config, 7000L, cw, ch, true).y.toDouble(), 1e-3, "held y")
         // A hidden (zero opacity) clip is not on screen either.
         val hidden = project(listOf(video("A", transform = ClipTransformData(baseOpacity = 0f))))
         assertNull(ParticleTrackResolver.resolve(hidden, item, track, 1000L, cw, ch, true))

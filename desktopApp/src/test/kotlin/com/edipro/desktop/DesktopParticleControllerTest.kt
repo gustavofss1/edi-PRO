@@ -1,15 +1,30 @@
 package com.edipro.desktop
 
+import com.edipro.desktop.ai.AiWorkerRequest
+import com.edipro.desktop.ai.AiWorkerResponse
 import com.edipro.desktop.ai.DetectedHand
 import com.edipro.desktop.ai.ParticleTrackModeHint
 import com.edipro.desktop.ai.ParticleTrackRequest
 import com.edipro.desktop.platform.DesktopProjectRepository
+import com.edipro.desktop.state.AiFeature
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.DesktopToolTab
+import com.edipro.desktop.state.ParticleEmitterHandle
 import com.edipro.desktop.state.ParticleTrackingService
+import com.edipro.desktop.state.particleTrackSourceRange
+import com.edipro.videoeditor.ai.PickedTarget
 import com.edipro.videoeditor.ai.ParticleTrackResolver
 import com.edipro.videoeditor.model.*
+import com.edipro.desktop.ui.PICK_QUEUED_DETAIL
+import com.edipro.desktop.ui.pickHint
+import com.edipro.desktop.state.ParticleHandDetectUiState
+import com.edipro.desktop.state.ParticlePickUiState
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -24,6 +39,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import javax.imageio.ImageIO
 import kotlin.io.path.createTempDirectory
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /** The track the fake worker returns: an object (or the index tip) moving left to right over 4,8 s. */
 private fun trackFor(req: ParticleTrackRequest) = ParticleTrackData(
@@ -82,11 +98,12 @@ class DesktopParticleControllerTest {
     private fun withController(
         fake: FakeTracking = FakeTracking(),
         withImage: Boolean = false,
+        aiWorker: (suspend (AiWorkerRequest, Int, (Float, String) -> Unit) -> Result<AiWorkerResponse>)? = null,
         body: (DesktopEditorController, File, MainClip?) -> Unit
     ) {
         val dir = createTempDirectory("edipro-particles-ui-test").toFile()
         val repo = DesktopProjectRepository(projectsDir = File(dir, "projects"))
-        val controller = DesktopEditorController(repository = repo, particleTracking = fake)
+        val controller = DesktopEditorController(repository = repo, particleTracking = fake, aiWorker = aiWorker)
         try {
             var clip: MainClip? = null
             if (withImage) {
@@ -179,6 +196,36 @@ class DesktopParticleControllerTest {
         assertTrue(c.projectState.value.overlayTracks.single { it.id == track.id }.isVisible)
         c.undo()
         assertTrue(c.particleItems().isEmpty())
+    }
+
+    @Test
+    fun aNewEmitterEndsWithTheVideoAndNeverStacksOnABusyTrack() = withController(withImage = true) { c, _, _ ->
+        // 6 s photo clip: at 4 s only 2 s of video are left, so the emitter is 2 s long.
+        c.seekTo(4_000L)
+        c.addParticleOverlay(ParticleType.FIRE)
+        val first = c.particleItems().single()
+        assertEquals(4_000L, first.startMs)
+        assertEquals(2_000L, c.projectState.value.effectiveDurationMs(first))
+        // Same spot again: the first track is busy there, so the second emitter gets a track of its own.
+        c.addParticleOverlay(ParticleType.SMOKE)
+        val second = c.particleItems().single { it.id != first.id }
+        fun trackOf(id: String) = c.projectState.value.overlayTracks.single { tr -> tr.items.any { it.id == id } }.id
+        assertNotEquals(trackOf(first.id), trackOf(second.id))
+        // Earlier, a full 5 s emitter would run into both: it gets a third track.
+        c.seekTo(500L)
+        c.addParticleOverlay(ParticleType.SPARKS)
+        val third = c.particleItems().single { it.id != first.id && it.id != second.id }
+        assertEquals(5_000L, c.projectState.value.effectiveDurationMs(third))
+        assertEquals(3, setOf(trackOf(first.id), trackOf(second.id), trackOf(third.id)).size)
+        // After the first one ends its track is free again: a new emitter there shares it.
+        c.selectParticleEmitter(first.id)
+        c.seekTo(6_000L)
+        c.addParticleOverlay(ParticleType.EMBERS)
+        val fourth = c.particleItems().single { it.id !in setOf(first.id, second.id, third.id) }
+        assertEquals(trackOf(first.id), trackOf(fourth.id))
+        // Past the end of the video (nothing to fit in) it keeps the usual 5 s.
+        assertEquals(5_000L, c.newParticleDurationMs(c.projectState.value, 6_000L))
+        assertEquals(5_000L, c.newParticleDurationMs(c.projectState.value.copy(mainClips = emptyList()), 0L))
     }
 
     @Test
@@ -328,7 +375,7 @@ class DesktopParticleControllerTest {
             fake.gate = CompletableDeferred()
             c.beginParticleTargetPick()
             waitUntil("busca de mãos terminar") { !c.particleHands.value.searching && c.particleHands.value.projectTimeMs >= 0 }
-            assertEquals("Nenhuma mão neste quadro. Clique no objeto que a partícula vai seguir.", c.particleHands.value.message)
+            assertEquals("Não achei a mão sozinho. Clique na ponta do dedo ou no objeto.", c.particleHands.value.message)
             assertEquals(320 to 180, c.mediaFrameSizes.value[clip!!.uriString])
 
             c.completeParticleTargetPick(0.5f, 0.5f)
@@ -715,10 +762,10 @@ class DesktopParticleControllerTest {
             waitUntil("primeira busca") { c.particleHands.value.handCount == 1 && !c.particleHands.value.searching }
             assertEquals("The frame on screen is searched at once", 1, fake.detectCalls.size)
 
-            // Quick steps between the clips (about 4 a second): nothing is searched until the playhead rests.
+            // Quick steps between the clips (about 8 a second): nothing is searched until the playhead rests.
             for (t in listOf(2_500L, 4_500L, 2_600L, 4_600L, 2_700L)) {
                 c.seekTo(t)
-                Thread.sleep(250L)
+                Thread.sleep(120L)
             }
             waitUntil("busca no quadro final") { fake.detectCalls.size >= 2 && !c.particleHands.value.searching }
             Thread.sleep(600L)
@@ -816,4 +863,266 @@ class DesktopParticleControllerTest {
         assertEquals("2 min 30 s", com.edipro.desktop.ui.formatLayerLength(150_000L))
         assertEquals("10 min", com.edipro.desktop.ui.formatLayerLength(600_000L))
     }
+
+    /** Every status-bar message while [body] runs (the bar itself only keeps the last one). */
+    private fun withBanners(c: DesktopEditorController, body: (List<String>) -> Unit) {
+        val banners = CopyOnWriteArrayList<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        scope.launch { c.statusBanner.collect { if (it != null) banners += it } }
+        try {
+            body(banners)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun pickAndClick(c: DesktopEditorController, nx: Float, ny: Float) {
+        c.beginParticleTargetPick()
+        waitUntil("modo de escolha") { c.particlePick.value.active }
+        c.completeParticleTargetPick(nx, ny)
+    }
+
+    /**
+     * XSEAM-2: while emitter A is tracked, a click for emitter B used to cancel A's job without a word. B now waits in
+     * the queue (its card and the banner say so) and starts when A ends; both end up tracked.
+     */
+    @Test
+    fun aSecondPickWaitsForTheRunningTrackInsteadOfDroppingIt() {
+        val fake = FakeTracking()
+        withController(fake, withImage = true) { c, _, _ ->
+            c.addParticleOverlay(ParticleType.FIRE)
+            val a = c.particleItems().single().id
+            fake.gate = CompletableDeferred()
+            pickAndClick(c, 0.3f, 0.5f)
+            waitUntil("rastreamento de A") { c.particleTrack.value.isTracking && fake.requests.size == 1 }
+
+            c.addParticleOverlay(ParticleType.FIRE)
+            val b = c.particleItems().single { it.id != a }.id
+            c.selectParticleEmitter(b)
+            c.beginParticleTargetPick()
+            waitUntil("modo de escolha de B") { c.particlePick.value.active && c.particlePick.value.itemId == b }
+            // The pick hint tells that this click will not stop the running track.
+            val hint = pickHint(c.particlePick.value, ParticleHandDetectUiState(), queuedBehindTrack = true)
+            assertEquals(PICK_QUEUED_DETAIL, hint.detail)
+            assertNull(pickHint(ParticlePickUiState(active = true), ParticleHandDetectUiState()).detail?.takeIf { it == PICK_QUEUED_DETAIL })
+            c.completeParticleTargetPick(0.7f, 0.5f)
+            waitUntil("B na fila") { c.particleTrackQueue.value == listOf(b) }
+            assertEquals(DesktopEditorController.TRACK_QUEUED, c.statusBanner.value)
+            assertTrue("A keeps running", c.particleTrack.value.isTracking)
+            assertEquals(a, c.particleTrack.value.emitterId)
+            assertEquals(1, fake.requests.size)
+
+            fake.gate!!.complete(Unit)
+            waitUntil("B rastreada") { c.item(b).particles?.tracking != null && !c.particleTrack.value.isTracking }
+            assertNotNull("A kept its track", c.item(a).particles?.tracking)
+            assertEquals(2, fake.requests.size)
+            assertEquals(0.7f, fake.requests[1].seedU, 0.01f)
+            assertTrue(c.particleTrackQueue.value.isEmpty())
+
+            // A queued emitter can leave the queue, and a deleted one never starts.
+            fake.gate = CompletableDeferred()
+            c.selectParticleEmitter(a)
+            pickAndClick(c, 0.4f, 0.5f)
+            waitUntil("A de novo") { c.particleTrack.value.isTracking && fake.requests.size == 3 }
+            c.selectParticleEmitter(b)
+            pickAndClick(c, 0.6f, 0.5f)
+            waitUntil("B na fila de novo") { c.particleTrackQueue.value == listOf(b) }
+            c.dropQueuedParticleTrack(b)
+            assertTrue(c.particleTrackQueue.value.isEmpty())
+            fake.gate!!.complete(Unit)
+            waitUntil("A terminou") { !c.particleTrack.value.isTracking }
+            Thread.sleep(300L)
+            assertEquals("B left the queue: no request", 3, fake.requests.size)
+        }
+    }
+
+    /**
+     * XSEAM-3 and XSEAM-2 with another AI feature: a pick click stops the Luz 3D analysis, whose panel used to stay
+     * "analysing" forever; its Cancelar then killed the particle track. Now the stopped panel leaves the busy state,
+     * each Cancelar stops its own job, and Luz 3D starting over a track says the track stopped.
+     */
+    @Test
+    fun aiJobsStoppedByAnotherOneLeaveTheirPanelsAndSayWhy() {
+        val fake = FakeTracking()
+        val workerGate = CompletableDeferred<Unit>()
+        val workerJobs = CopyOnWriteArrayList<String>()
+        val worker: suspend (AiWorkerRequest, Int, (Float, String) -> Unit) -> Result<AiWorkerResponse> = { req, _, progress ->
+            workerJobs += req.jobType
+            progress(0.1f, "Analisando…")
+            workerGate.await()
+            Result.failure(IllegalStateException("sem modelo"))
+        }
+        withController(fake, withImage = true, aiWorker = worker) { c, _, clip ->
+            withBanners(c) { banners ->
+                c.setSelection(SelectionTarget.MainClipTarget(clip!!.id))
+                c.runRelightDepthAnalysis()
+                waitUntil("Luz 3D analisando") { c.relightState.value.isAnalyzing && workerJobs.size == 1 }
+
+                c.addParticleOverlay(ParticleType.FIRE)
+                val a = c.particleItems().single().id
+                fake.gate = CompletableDeferred()
+                pickAndClick(c, 0.3f, 0.5f)
+                waitUntil("rastreamento") { c.particleTrack.value.isTracking && fake.requests.size == 1 }
+                waitUntil("painel da Luz 3D livre") { !c.relightState.value.isAnalyzing }
+                assertEquals("Interrompido", c.relightState.value.stageText)
+                assertTrue(banners.toString(), banners.any { it == "Análise da Luz 3D: parou porque outra IA começou." })
+
+                // The Luz 3D card's Cancelar only concerns Luz 3D: the track keeps running.
+                c.cancelAiJob(AiFeature.RELIGHT)
+                Thread.sleep(150L)
+                assertTrue(c.particleTrack.value.isTracking)
+
+                // Luz 3D started over a running track: the track stops and says so.
+                c.runRelightDepthAnalysis()
+                waitUntil("Luz 3D de novo") { c.relightState.value.isAnalyzing && workerJobs.size == 2 }
+                assertFalse(c.particleTrack.value.isTracking)
+                assertEquals(DesktopEditorController.TRACK_INTERRUPTED, c.particleTrack.value.lastError)
+                assertEquals(a, c.particleTrack.value.emitterId)
+                assertTrue(banners.toString(), banners.any { it == "Rastreamento da partícula interrompido: outra IA começou." })
+                fake.gate!!.complete(Unit)
+                Thread.sleep(200L)
+                assertNull(c.item(a).particles?.tracking)
+
+                // Its own Cancelar stops Luz 3D; the ending job does not overwrite "Cancelado".
+                c.cancelAiJob(AiFeature.RELIGHT)
+                assertFalse(c.relightState.value.isAnalyzing)
+                Thread.sleep(200L)
+                assertEquals("Cancelado", c.relightState.value.stageText)
+
+                // Re-running the same feature replaces its job without leaving the panel idle.
+                c.runRelightDepthAnalysis()
+                waitUntil("terceira análise") { workerJobs.size == 3 && c.relightState.value.isAnalyzing }
+                c.runRelightDepthAnalysis()
+                waitUntil("quarta análise") { workerJobs.size == 4 }
+                Thread.sleep(200L)
+                assertTrue("the newer analysis owns the panel", c.relightState.value.isAnalyzing)
+                workerGate.complete(Unit)
+                waitUntil("fim") { !c.relightState.value.isAnalyzing }
+                assertEquals("sem modelo", c.relightState.value.lastError)
+            }
+        }
+    }
+
+    /**
+     * XSEAM-5: a 5 s emitter on a 3-minute clip made the tracker read the whole clip at 10 fps. On a long clip the job
+     * now covers the emitter's window (plus slack and the clicked frame) at full rate; a short clip is tracked whole.
+     */
+    @Test
+    fun aLongClipIsTrackedAroundTheEmitterOnly() {
+        fun video(durMs: Long) = MainClip(
+            uriString = "/tmp/longo.mp4", displayName = "Longo", kind = MediaKind.VIDEO,
+            sourceDurationMs = durMs, trimStartMs = 0L, trimEndMs = durMs
+        )
+        fun emitter(startMs: Long, durMs: Long) = OverlayItem(
+            type = OverlayType.PARTICLES, displayName = "Fogo", startMs = startMs,
+            sourceDurationMs = durMs, trimStartMs = 0L, trimEndMs = durMs
+        )
+        fun picked(clip: MainClip, seedMs: Long) = PickedTarget(
+            clipId = clip.id, isOverlay = false, uri = clip.uriString, sourceU = 0.5f, sourceV = 0.5f,
+            sourceTimeMs = seedMs, trimStartMs = clip.trimStartMs, trimEndMs = clip.trimEndMs
+        )
+        val long = video(180_000L)
+        val st = ProjectState(projectName = "longo", mainClips = listOf(long))
+        assertEquals(57_000L to 68_000L, particleTrackSourceRange(st, emitter(60_000L, 5_000L), picked(long, 61_000L)))
+        // The clicked frame is always inside, even away from the emitter.
+        assertEquals(55_000L to 75_000L, particleTrackSourceRange(st, emitter(60_000L, 5_000L), picked(long, 70_000L)))
+        // A long emitter gets half its span of slack on each side, within the clip.
+        assertEquals(0L to 110_000L, particleTrackSourceRange(st, emitter(20_000L, 60_000L), picked(long, 30_000L)))
+        // A trimmed clip later on the timeline maps project time to its own media time.
+        val cut = long.copy(trimStartMs = 100_000L, trimEndMs = 180_000L)
+        val intro = video(10_000L)
+        val two = ProjectState(projectName = "dois", mainClips = listOf(intro, cut))
+        assertEquals(117_000L to 128_000L, particleTrackSourceRange(two, emitter(30_000L, 5_000L), picked(cut, 121_000L)))
+        // Up to a minute, the whole clip (the tracker keeps its full rate there).
+        val short = video(TRACK_FULL_RATE_MAX_MS_FOR_TEST)
+        val st2 = ProjectState(projectName = "curto", mainClips = listOf(short))
+        assertEquals(0L to TRACK_FULL_RATE_MAX_MS_FOR_TEST, particleTrackSourceRange(st2, emitter(10_000L, 5_000L), picked(short, 11_000L)))
+    }
+
+    /** E2E-7: adding an emitter searches the frame on screen in the background, so pick mode shows the hand at once. */
+    @Test
+    fun aNewEmitterPrefetchesTheHandsOfTheFrameOnScreen() {
+        val fake = FakeTracking().apply { hands = listOf(syntheticHand()) }
+        withController(fake, withImage = true) { c, _, _ ->
+            c.addParticleOverlay(ParticleType.FIRE)
+            waitUntil("busca em segundo plano") { fake.detectCalls.size == 1 }
+            Thread.sleep(100L)
+            c.beginParticleTargetPick()
+            waitUntil("mão na escolha") { c.particleHands.value.handCount == 1 && !c.particleHands.value.searching }
+            assertEquals("the pick reused the background search", 1, fake.detectCalls.size)
+        }
+    }
+
+
+    /**
+     * XSEAM-4: the handle (and the compositor, same pose) jumped to the canvas centre as soon as the tracked clip left
+     * the screen: when the next clip starts, after the tracked clip is deleted, and for a copy placed past the clip.
+     * It now waits where the object was last seen.
+     */
+    @Test
+    fun aTrackedEmitterStaysWhereItsClipLeftTheScreen() {
+        val fake = FakeTracking()
+        withController(fake) { c, dir, _ ->
+            val clips = listOf(3_000L to Color(30, 30, 38), 4_000L to Color(38, 30, 30)).mapIndexed { i, (d, rgb) ->
+                MainClip(
+                    uriString = photo(dir, "clip$i.png", rgb = rgb).absolutePath, displayName = "Clipe $i", kind = MediaKind.IMAGE,
+                    sourceDurationMs = d, trimStartMs = 0L, trimEndMs = d
+                )
+            }
+            c.openWith(ProjectState(projectName = "Fora", aspectRatio = AspectRatioPreset.LANDSCAPE_16_9, mainClips = clips))
+            c.seekTo(1_000L)
+            c.addParticleOverlay(ParticleType.ENERGY)
+            val id = c.particleItems().single().id
+            pickAndClick(c, 0.25f, 0.5f)
+            waitUntil("rastreado") { !c.particleTrack.value.isTracking && c.item(id).particles?.tracking != null }
+            fun handleAt(t: Long, itemId: String = id): ParticleEmitterHandle {
+                c.seekTo(t)
+                return c.particleEmitterHandles(1920, 1080).single { it.itemId == itemId }
+            }
+            val before = handleAt(2_950L)
+            assertTrue(before.onTarget)
+            val after = handleAt(3_050L)
+            assertFalse(after.onTarget)
+            assertTrue("salto de ${hypot(after.x - before.x, after.y - before.y)} px", hypot(after.x - before.x, after.y - before.y) < 60f)
+
+            // A copy placed right after the emitter (past clip A) holds the same spot.
+            c.selectParticleEmitter(id)
+            c.duplicateSelected()
+            val copy = c.particleItems().single { it.id != id }
+            val held = handleAt(c.projectState.value.effectiveEndMs(copy) - 100L, copy.id)
+            assertTrue("cópia em (${held.x}, ${held.y})", hypot(held.x - after.x, held.y - after.y) < 60f)
+
+            // Clip A deleted: "a partícula fica parada na posição dela", not at the canvas centre.
+            c.setSelection(SelectionTarget.MainClipTarget(clips[0].id))
+            c.deleteSelected()
+            val gone = handleAt(1_500L)
+            assertFalse(gone.onTarget)
+            assertTrue("após apagar o clipe: (${gone.x}, ${gone.y})", hypot(gone.x - 960f, gone.y - 540f) > 200f)
+        }
+    }
+
+
+    /** E2E-9: the arrow keys stepped 33 ms on a 25 fps clip; they now step one real frame (40 ms). */
+    @Test
+    fun arrowStepsFollowTheClipFrameRate() = withController { c, dir, _ ->
+        val clip25 = File(dir, "c25.mp4")
+        val p = ProcessBuilder(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "color=c=gray:s=160x90:r=25:d=1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", clip25.absolutePath
+        ).redirectErrorStream(true).start()
+        p.inputStream.readBytes()
+        assertEquals(0, p.waitFor())
+        val clip = MainClip(uriString = clip25.absolutePath, displayName = "c25", kind = MediaKind.VIDEO, sourceDurationMs = 1_000L, trimStartMs = 0L, trimEndMs = 1_000L)
+        c.openWith(ProjectState(projectName = "Passos", aspectRatio = AspectRatioPreset.LANDSCAPE_16_9, mainClips = listOf(clip)))
+        c.frameStepMsAt(c.projectState.value, 0L)
+        waitUntil("taxa de quadros medida") { abs(c.frameStepMsAt(c.projectState.value, 0L) - 40.0) < 0.5 }
+        c.seekTo(200L)
+        c.stepFrame(1)
+        assertEquals(240L, c.projectState.value.playheadMs)
+        c.stepFrame(-2)
+        assertEquals(160L, c.projectState.value.playheadMs)
+    }
+
 }
+
+private const val TRACK_FULL_RATE_MAX_MS_FOR_TEST = 60_000L

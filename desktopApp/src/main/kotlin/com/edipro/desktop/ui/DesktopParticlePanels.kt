@@ -508,6 +508,7 @@ private fun ParticleTrackingCard(
     cfg: ParticleEmitterConfig
 ) {
     val job by controller.particleTrack.collectAsState()
+    val queue by controller.particleTrackQueue.collectAsState()
     val pick by controller.particlePick.collectAsState()
     val hands by controller.particleHands.collectAsState()
     val tracking = cfg.tracking
@@ -518,13 +519,32 @@ private fun ParticleTrackingCard(
             job.isTracking && jobHere -> {
                 AiWorkingProgressCard(job.progress, job.stage, ZorinColors.TrackParticles) { controller.cancelParticleTracking() }
             }
+            item.id in queue -> {
+                Text(
+                    "Na fila: o rastreamento começa quando o da outra partícula terminar.",
+                    color = ZorinColors.TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
+                OutlinedButton(
+                    onClick = { controller.dropQueuedParticleTrack(item.id) },
+                    border = BorderStroke(1.dp, ZorinColors.Border),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().height(34.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("Tirar da fila", color = ZorinColors.TextSecondary, fontSize = 11.sp)
+                }
+            }
             pick.active && pick.itemId == item.id -> {
                 PickModeStatus(
                     resolving = pick.resolving,
                     missNote = pick.missNote,
                     searching = hands.searching,
                     handCount = hands.handCount,
-                    message = hands.message
+                    message = hands.message,
+                    queuedBehindTrack = job.isTracking && !jobHere,
+                    mediaPlace = controller.particlePickMediaPlace()
                 )
                 OutlinedButton(
                     onClick = { controller.cancelParticleTargetPick() },
@@ -593,7 +613,7 @@ private fun ParticleTrackingCard(
             }
             else -> {
                 Text(
-                    "Clique em uma mão ou objeto no vídeo: a partícula acompanha o movimento do começo ao fim do clipe.",
+                    "Clique em uma mão ou objeto ${controller.particlePickMediaPlace()}: a partícula acompanha o movimento enquanto aparece.",
                     color = ZorinColors.TextMuted,
                     fontSize = 11.sp,
                     lineHeight = 15.sp
@@ -622,7 +642,15 @@ private fun targetStillInProject(state: ProjectState, clipId: String, uri: Strin
         state.overlayTracks.any { tr -> tr.items.any { it.id == clipId || (uri != null && it.uriString == uri) } }
 
 @Composable
-private fun PickModeStatus(resolving: Boolean, missNote: String?, searching: Boolean, handCount: Int, message: String?) {
+private fun PickModeStatus(
+    resolving: Boolean,
+    missNote: String?,
+    searching: Boolean,
+    handCount: Int,
+    message: String?,
+    queuedBehindTrack: Boolean = false,
+    mediaPlace: String = "no vídeo"
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -635,7 +663,7 @@ private fun PickModeStatus(resolving: Boolean, missNote: String?, searching: Boo
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Default.PanTool, null, tint = ZorinColors.Signal, modifier = Modifier.size(15.dp))
             Text(
-                if (resolving) "Preparando o rastreamento…" else "Clique na mão ou no objeto no vídeo",
+                if (resolving) "Preparando o rastreamento…" else "Clique na mão ou no objeto $mediaPlace",
                 color = ZorinColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
@@ -654,6 +682,9 @@ private fun PickModeStatus(resolving: Boolean, missNote: String?, searching: Boo
                 CircularProgressIndicator(color = ZorinColors.Signal, strokeWidth = 2.dp, modifier = Modifier.size(12.dp))
             }
             Text(line, color = if (missNote != null) ZorinColors.AccentAmber else ZorinColors.TextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
+        }
+        if (queuedBehindTrack) {
+            Text("$PICK_QUEUED_DETAIL.", color = ZorinColors.TextMuted, fontSize = 10.sp, lineHeight = 13.sp)
         }
     }
 }
@@ -730,7 +761,7 @@ private fun ParticleLightCard(controller: DesktopEditorController, cfg: Particle
         )
         if (light.enabled) {
             StudioSliderRow(
-                label = "Intensidade",
+                label = "Intensidade da luz",
                 valueText = percent(light.intensity),
                 value = light.intensity,
                 range = 0f..2.5f,
@@ -788,7 +819,7 @@ private fun ParticleTuningCard(controller: DesktopEditorController, item: Overla
     StudioSectionCard("Ajustes") {
         StudioSliderRow("Quantidade", percent(cfg.amount), cfg.amount, 0.1f..3f, { v -> set("amount") { it.copy(amount = v) } })
         StudioSliderRow("Tamanho", percent(cfg.size), cfg.size, 0.2f..3f, { v -> set("size") { it.copy(size = v) } })
-        StudioSliderRow("Intensidade", percent(cfg.intensity), cfg.intensity, 0f..2f, { v -> set("intensity") { it.copy(intensity = v) } })
+        StudioSliderRow("Brilho", percent(cfg.intensity), cfg.intensity, 0f..2f, { v -> set("intensity") { it.copy(intensity = v) } })
         StudioSliderRow("Velocidade", percent(cfg.speed), cfg.speed, 0.1f..3f, { v -> set("speed") { it.copy(speed = v) } })
         DirectionSliderRow(cfg.directionDeg) { v -> set("direction") { it.copy(directionDeg = v) } }
         StudioSliderRow("Abertura", "${cfg.spreadDeg.roundToInt()}°", cfg.spreadDeg, 0f..360f, { v -> set("spread") { it.copy(spreadDeg = v) } })

@@ -399,6 +399,14 @@ private fun DrawScope.drawEmissionCone(c: Offset, directionDeg: Float, spreadDeg
     drawLine(ZorinColors.Signal.copy(alpha = 0.85f), to, to - dir * head - side * (head * 0.7f), strokeWidth = 1.6.dp.toPx() * u, cap = StrokeCap.Round)
 }
 
+/**
+ * A tracked emitter sitting on its target is drawn light (thin ring and ticks, a small point instead of the filled dot,
+ * no glow), so the particles at the fingertip stay visible (E2E-3: the full handle hid a fire on a fingertip at 1366x720).
+ * Hovering or dragging it, or a running track, shows the full handle.
+ */
+internal fun quietEmitterHandle(h: ParticleEmitterHandle, hovered: Boolean, dimmed: Boolean, progress: Float?): Boolean =
+    h.tracked && h.onTarget && !hovered && !dimmed && progress == null
+
 private fun DrawScope.drawEmitterHandle(
     h: ParticleEmitterHandle,
     c: Offset,
@@ -408,11 +416,13 @@ private fun DrawScope.drawEmitterHandle(
     dimmed: Boolean = false
 ) {
     val sel = h.selected
+    val quiet = quietEmitterHandle(h, hovered, dimmed, progress)
     val fade = if (dimmed) 0.5f else 1f
+    val shade = if (quiet) 0.25f else 0.45f
     val ring = (if (sel) 12f else 9.5f).dp.toPx() * u
-    val stroke = 2.dp.toPx() * u
+    val stroke = (if (quiet) 1.4f else 2f).dp.toPx() * u
     val dotR = (if (sel) 5f else 4.2f).dp.toPx() * u
-    if ((sel || hovered) && !dimmed) {
+    if ((sel || hovered) && !dimmed && !quiet) {
         val glow = if (sel) ZorinColors.Signal else Color.White
         drawCircle(
             Brush.radialGradient(listOf(glow.copy(alpha = if (sel) 0.32f else 0.22f), glow.copy(alpha = 0f)), center = c, radius = ring * 2.2f),
@@ -424,12 +434,18 @@ private fun DrawScope.drawEmitterHandle(
         sel -> ZorinColors.Signal
         hovered -> Color.White
         else -> Color.White.copy(alpha = 0.85f)
-    }.let { it.copy(alpha = it.alpha * fade) }
-    drawCircle(Shade.copy(alpha = 0.45f * fade), radius = ring, center = c, style = Stroke(stroke * 2.3f))
+    }.let { it.copy(alpha = it.alpha * fade * if (quiet) 0.8f else 1f) }
+    drawCircle(Shade.copy(alpha = shade * fade), radius = ring, center = c, style = Stroke(stroke * 2.3f))
     drawCircle(ringColor, radius = ring, center = c, style = Stroke(stroke))
-    drawCircle(Shade.copy(alpha = 0.4f * fade), radius = dotR + 1.6.dp.toPx() * u, center = c)
-    drawCircle(Color(h.colorArgb).copy(alpha = fade), radius = dotR, center = c)
-    drawCircle(Color.White.copy(alpha = 0.92f * fade), radius = dotR, center = c, style = Stroke(1.2.dp.toPx() * u))
+    if (quiet) {
+        // Just the anchor point: the particles themselves show the emitter's colour.
+        drawCircle(Shade.copy(alpha = shade), radius = 2.6.dp.toPx() * u, center = c)
+        drawCircle(ringColor, radius = 1.6.dp.toPx() * u, center = c)
+    } else {
+        drawCircle(Shade.copy(alpha = 0.4f * fade), radius = dotR + 1.6.dp.toPx() * u, center = c)
+        drawCircle(Color(h.colorArgb).copy(alpha = fade), radius = dotR, center = c)
+        drawCircle(Color.White.copy(alpha = 0.92f * fade), radius = dotR, center = c, style = Stroke(1.2.dp.toPx() * u))
+    }
     if (h.tracked) {
         // Reticle ticks = locked on a hand or object; faint while that object is off screen.
         val tickColor = if (h.onTarget) ringColor else ringColor.copy(alpha = ringColor.alpha * 0.4f)
@@ -438,7 +454,7 @@ private fun DrawScope.drawEmitterHandle(
         for (k in 0 until 4) {
             val a = k * PI.toFloat() / 2f
             val d = Offset(cos(a), sin(a))
-            drawLine(Shade.copy(alpha = 0.45f * fade), c + d * r0, c + d * r1, strokeWidth = stroke * 2.2f, cap = StrokeCap.Round)
+            drawLine(Shade.copy(alpha = shade * fade), c + d * r0, c + d * r1, strokeWidth = stroke * 2.2f, cap = StrokeCap.Round)
             drawLine(tickColor, c + d * r0, c + d * r1, strokeWidth = stroke, cap = StrokeCap.Round)
         }
     }
@@ -595,18 +611,22 @@ internal data class PickHint(val text: String, val tone: PickHintTone, val detai
  * The pill of pick mode for the current state (pt-BR). It does not follow the pointer: the tag on the frame names what
  * is under it, so the pill stays still while the pointer moves.
  */
-internal fun pickHint(pick: ParticlePickUiState, hands: ParticleHandDetectUiState): PickHint {
+internal fun pickHint(pick: ParticlePickUiState, hands: ParticleHandDetectUiState, queuedBehindTrack: Boolean = false): PickHint {
     pick.missNote?.let { return sentencePair(it, PickHintTone.WARNING) }
     if (pick.resolving) return PickHint("Preparando o rastreamento…", PickHintTone.BUSY)
     if (hands.searching) return PickHint("Procurando mãos neste quadro…", PickHintTone.BUSY)
     val n = hands.handCount
-    return when {
+    val hint = when {
         n == 1 -> PickHint("Mão detectada", PickHintTone.NORMAL, "Clique nela ou em um objeto")
         n > 1 -> PickHint("$n mãos detectadas", PickHintTone.NORMAL, "Clique na que a partícula vai seguir")
         hands.message != null -> sentencePair(hands.message, PickHintTone.NORMAL)
         else -> PickHint("Clique na mão ou no objeto", PickHintTone.NORMAL, "A partícula vai seguir o ponto clicado")
     }
+    // Another emitter is being tracked: the click does not stop it, this track waits for it.
+    return if (queuedBehindTrack && hint.tone == PickHintTone.NORMAL) hint.copy(detail = PICK_QUEUED_DETAIL) else hint
 }
+
+internal const val PICK_QUEUED_DETAIL = "Outra partícula está sendo rastreada: esta começa depois"
 
 /** "Primeira frase. O resto." → bold "Primeira frase" over a quiet "O resto" (no final periods). */
 private fun sentencePair(text: String, tone: PickHintTone): PickHint {
@@ -1078,8 +1098,46 @@ internal fun pillPlacement(
 }
 
 /**
- * Lays one pill over the frame on screen with [pillPlacement]: [frame], [bounds] and [avoid] in px of this layout.
- * The pill may be wider than a narrow (portrait) frame: it keeps its text on one line rather than squeeze it.
+ * Top-left of a [w]×[h] pill in the stage margin BESIDE the visible frame, at the height of its top edge: the right
+ * side when it is wide enough, else the left one (below the zoom control [avoid] if they would meet); null when
+ * neither side has [w] + 2 × [margin] of room. Used when the margin above and below the frame is too thin (a portrait
+ * frame as tall as the stage), so the pill never sits on the picture while the stage has room beside it.
+ */
+internal fun pillBesideFrame(frame: Rect, bounds: Rect, w: Float, h: Float, margin: Float, avoid: Rect?): Offset? {
+    val visible = if (frame.overlaps(bounds)) frame.intersect(bounds) else return null
+    val x = when {
+        bounds.right - visible.right >= w + 2f * margin -> visible.right + margin
+        visible.left - bounds.left >= w + 2f * margin -> visible.left - margin - w
+        else -> return null
+    }
+    val minY = bounds.top + margin / 2f
+    val maxY = (bounds.bottom - margin / 2f - h).coerceAtLeast(minY)
+    var y = (visible.top + margin).coerceIn(minY, maxY)
+    if (avoid != null && Rect(x, y, x + w, y + h).overlaps(avoid)) y = (avoid.bottom + margin / 2f).coerceIn(minY, maxY)
+    return Offset(x, y)
+}
+
+/** Room for a pill beside the visible frame (the wider side), px, less the margins on both sides of the pill. */
+internal fun roomBesideFrame(frame: Rect, bounds: Rect, margin: Float): Float {
+    if (!frame.overlaps(bounds)) return 0f
+    val visible = frame.intersect(bounds)
+    return (maxOf(bounds.right - visible.right, visible.left - bounds.left) - 2f * margin).coerceAtLeast(0f)
+}
+
+/** Whether a pill of height [h] fits in the stage margin just above the frame (below it when [preferBottom]). */
+internal fun pillFitsOutsideFrame(frame: Rect, bounds: Rect, h: Float, preferBottom: Boolean, margin: Float): Boolean {
+    val visible = if (frame.overlaps(bounds)) frame.intersect(bounds) else bounds
+    val minY = bounds.top + margin / 2f
+    val maxY = bounds.bottom - margin / 2f - h
+    val outside = if (preferBottom) visible.bottom + margin else visible.top - margin - h
+    return maxY >= minY && outside in minY..maxY
+}
+
+/**
+ * Lays one pill over the frame on screen: in the stage margin above or below the frame when it fits there, else
+ * beside the frame when the stage has room on a side ([pillBesideFrame], narrower if need be: its text wraps), else on
+ * the frame with [pillPlacement]. [frame], [bounds] and [avoid] in px of this layout. On the frame, the pill may be
+ * wider than a narrow (portrait) frame: it keeps its text on one line rather than squeeze it.
  */
 @Composable
 internal fun PillOverFrame(
@@ -1093,7 +1151,29 @@ internal fun PillOverFrame(
     Layout(content = content, modifier = Modifier.fillMaxSize()) { measurables, constraints ->
         val margin = 8.dp.toPx()
         val maxW = (bounds.width - 2f * margin).coerceAtMost(PILL_MAX_WIDTH_DP.dp.toPx()).coerceAtLeast(1f)
-        val pill = measurables.first().measure(Constraints(maxWidth = maxW.roundToInt()))
+        val m = measurables.first()
+        val naturalW = min(m.maxIntrinsicWidth(constraints.maxHeight).toFloat(), maxW)
+        if (!pillFitsOutsideFrame(frame, bounds, m.minIntrinsicHeight(naturalW.roundToInt()).toFloat(), preferBottom, margin)) {
+            val sideW = min(naturalW, roomBesideFrame(frame, bounds, margin))
+            if (sideW >= PILL_MIN_SIDE_WIDTH_DP.dp.toPx()) {
+                val pill = m.measure(Constraints(maxWidth = sideW.roundToInt()))
+                val beside = pillBesideFrame(frame, bounds, pill.width.toFloat(), pill.height.toFloat(), margin, avoid)
+                if (beside != null) {
+                    return@Layout layout(constraints.maxWidth, constraints.maxHeight) {
+                        pill.place(beside.x.roundToInt(), beside.y.roundToInt())
+                    }
+                }
+                return@Layout layout(constraints.maxWidth, constraints.maxHeight) {
+                    val at = pillPlacement(
+                        frame, bounds, pill.width.toFloat(), pill.height.toFloat(), preferBottom, avoid, keepClear,
+                        margin = margin,
+                        clearance = 20.dp.toPx()
+                    )
+                    pill.place(at.x.roundToInt(), at.y.roundToInt())
+                }
+            }
+        }
+        val pill = m.measure(Constraints(maxWidth = maxW.roundToInt()))
         val at = pillPlacement(
             frame, bounds, pill.width.toFloat(), pill.height.toFloat(), preferBottom, avoid, keepClear,
             margin = margin,
@@ -1106,6 +1186,8 @@ internal fun PillOverFrame(
 }
 
 private const val PILL_MAX_WIDTH_DP = 520
+/** Narrowest pill worth putting beside the frame (its text wraps to two lines there). */
+private const val PILL_MIN_SIDE_WIDTH_DP = 200
 
 /** Hint pill of pick mode (stage level, so it keeps its size when the frame is zoomed). */
 @Composable
@@ -1113,9 +1195,10 @@ internal fun ParticlePickHintPill(
     controller: DesktopEditorController,
     pick: ParticlePickUiState,
     handsUi: ParticleHandDetectUiState,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    queuedBehindTrack: Boolean = false
 ) {
-    val hint = pickHint(pick, handsUi)
+    val hint = pickHint(pick, handsUi, queuedBehindTrack)
     val warning = hint.tone == PickHintTone.WARNING
     StagePill(modifier, border = if (warning) ZorinColors.AccentAmber else ZorinColors.Signal) {
         when (hint.tone) {
@@ -1156,7 +1239,7 @@ internal fun ParticleTrackingPill(job: ParticleTrackUiState, onCancel: () -> Uni
             modifier = Modifier.size(18.dp)
         )
         Text(
-            job.stage.ifBlank { "Rastreando…" },
+            trackingPillStage(job.stage),
             color = ZorinColors.TextPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
@@ -1174,6 +1257,10 @@ internal fun ParticleTrackingPill(job: ParticleTrackUiState, onCancel: () -> Uni
         PillAction("Cancelar", onClick = onCancel)
     }
 }
+
+/** The stage of a tracking job for the pill, which shows the percentage: without the worker's "41/125" frame count. */
+internal fun trackingPillStage(stage: String): String =
+    stage.replace(Regex("""\s*\d+\s*/\s*\d+\s*$"""), "").trim().ifBlank { "Rastreando…" }
 
 /** Progress of a tracking job as 0..1 (a worker that reports nothing sensible counts as 0). */
 private fun trackProgress(job: ParticleTrackUiState): Float = job.progress.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f

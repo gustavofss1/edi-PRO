@@ -570,7 +570,8 @@ class ParticleSystemTest {
         assertEquals(200f, l.y, 1e-3f)
         assertEquals(0xFFFF0000L, l.colorArgb)
         assertEquals(1.5f, l.intensity, 1e-4f)
-        assertEquals(0.5f * 1920f * 2f, l.radiusPx, 0.01f)
+        // The reach is a fraction of the canvas short side (1080 here), like the particle sizes.
+        assertEquals(0.5f * 1080f * 2f, l.radiusPx, 0.01f)
         assertEquals(cfg.colorArgb, ParticleSystem.lightAt(cfg.copy(light = cfg.light.copy(colorArgb = null)), 3_000L, 0L, p, 1080, 1920)?.colorArgb)
         assertEquals(0f, ParticleSystem.lightAt(cfg, 3_000L, 0L, p.copy(visible = false), 1080, 1920)?.intensity)
         assertEquals(0.75f, ParticleSystem.lightAt(cfg, 3_000L, 0L, p.copy(opacity = 0.5f), 1080, 1920)!!.intensity, 1e-4f)

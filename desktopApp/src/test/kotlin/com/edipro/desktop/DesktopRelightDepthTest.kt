@@ -141,10 +141,12 @@ class DesktopRelightDepthTest {
         assertEquals(720, previewDetailTier(isPlaying = false, zoom = 1.2f))
         assertEquals(880, previewDetailTier(isPlaying = false, zoom = 1.45f))
         assertEquals(1200, previewDetailTier(isPlaying = false, zoom = 2f))
-        assertEquals(1920, previewDetailTier(isPlaying = false, zoom = 8f))
-        // The tier always covers the zoomed 560-px frame.
+        // Capped: deep zoom enlarges a 1280-px frame instead of rendering 1920 px on every scrub step.
+        assertEquals(1280, previewDetailTier(isPlaying = false, zoom = 3f))
+        assertEquals(1280, previewDetailTier(isPlaying = false, zoom = 8f))
+        // Up to the cap the tier always covers the zoomed 560-px frame.
         var z = 1f
-        while (z <= 3.4f) {
+        while (z <= 2.28f) {
             assertTrue("zoom $z", previewDetailTier(false, z) >= (560f * z - 0.5f).toInt())
             z += 0.05f
         }
@@ -156,9 +158,10 @@ class DesktopRelightDepthTest {
         try {
             val day = 24L * 60 * 60 * 1000
             val now = System.currentTimeMillis()
-            fun analysis(name: String, frames: Int, ageDays: Long, tmp: Boolean = false): File {
+            fun analysis(name: String, frames: Int, ageDays: Long, tmp: Boolean = false, finished: Boolean = frames > 0): File {
                 val dir = File(root, name).apply { mkdirs() }
                 repeat(frames) { File(dir, String.format("depth_%05d.png", it)).writeBytes(ByteArray(1000)) }
+                if (finished) File(dir, ".complete").createNewFile()
                 if (tmp) File(dir, "_tmp_src").apply { mkdirs() }.also { t ->
                     File(t, "frame_00001.jpg").writeBytes(ByteArray(10))
                     t.setLastModified(now - ageDays * day)
@@ -172,13 +175,29 @@ class DesktopRelightDepthTest {
             val crashed = analysis("clip4_400", frames = 0, ageDays = 2, tmp = true)
             val current = analysis("clip5_500", frames = 0, ageDays = 0, tmp = true)
             // Budget for about two folders: the crashed one and the least recently used one go.
-            val removed = DesktopRelightDepth.sweepAnalysisCache(root, setOf(current.name), budgetBytes = 11_000L, nowMs = now)
-            assertEquals(2, removed)
+            // regress E2E-7: killed mid-analysis (a few depth frames, scratch frames, no completion marker).
+            val killed = analysis("clip7_700", frames = 1, ageDays = 1, tmp = true, finished = false)
+            val removed = DesktopRelightDepth.sweepAnalysisCache(root, setOf(current.name), budgetBytes = 11_000L, nowMs = now, projectsDir = null)
+            assertEquals(3, removed)
+            assertTrue("análise interrompida ficou no cache", !killed.exists())
             assertTrue(!crashed.exists())
             assertTrue(!older.exists())
             assertTrue(old.exists() && recent.exists() && current.exists())
             assertTrue("stale scratch folder kept", !File(old, "_tmp_src").exists())
             assertTrue("scratch folder of the running analysis removed", File(current, "_tmp_src").exists())
+
+            // regress E2E-1: an analysis a saved project still uses is kept even when it is the least recently used.
+            val projects = File(root.parentFile, "${root.name}_projects").apply { mkdirs() }
+            try {
+                val inUse = analysis("clip6_600", frames = 5, ageDays = 90)
+                File(projects, "p1.json").writeText("""{"relight":{"frameDir":"${inUse.absolutePath}/","depthImagePath":null}}""")
+                val removed2 = DesktopRelightDepth.sweepAnalysisCache(root, emptySet(), budgetBytes = 1_000L, nowMs = now, projectsDir = projects)
+                assertTrue("análise usada por um projeto salvo foi apagada", inUse.exists())
+                assertTrue(removed2 >= 1)
+                assertTrue(!old.exists())
+            } finally {
+                projects.deleteRecursively()
+            }
         } finally {
             root.deleteRecursively()
         }

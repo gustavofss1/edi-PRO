@@ -1,5 +1,11 @@
 package com.edipro.videoeditor.model
 
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToLong
+
 /**
  * Particle emitters are overlay items of type [OverlayType.PARTICLES] (see [OverlayItem.particles]).
  * The look is produced by the shared software renderer (ai/ParticleRenderer.kt), so desktop and
@@ -86,7 +92,14 @@ data class ParticleEmitterPose(
     /** Added to [ParticleEmitterConfig.directionDeg] (layer rotation + tracked rotation delta). */
     val rotationDeg: Float = 0f,
     val opacity: Float = 1f,
-    val visible: Boolean = true
+    val visible: Boolean = true,
+    /**
+     * How strongly the emitter emits at this instant, 0..1 (the tracked target's presence, see
+     * [ParticleTrackData.presenceAt]). New particles are born with this probability, the light is scaled by it and the
+     * effects attached to the emitter itself (energy orb, lightning) fade with it; particles already emitted live on.
+     * 1 for an emitter that is not tracked.
+     */
+    val emission: Float = 1f
 )
 
 /** Which point of a tracked hand the emitter sticks to; [POINT] is a generic object or an offset on the hand. */
@@ -146,9 +159,76 @@ data class ParticleTrackData(
     val followScale: Boolean = true,
     /** The emission direction turns with the object. */
     val followRotation: Boolean = false,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    /**
+     * Frame duration of the tracked video (ms, from its real frame times); 0 = unknown (a photo, or a track made before
+     * it was recorded: [shownSampleTimeMs] then reads the track at the asked time itself).
+     */
+    val sourceFrameMs: Float = 0f
 ) {
     fun isUsable(): Boolean = enabled && points.isNotEmpty()
+
+    /** Presence runs of [presenceAt]; null when every point sees the target (the common case: always 1). */
+    private val presenceRuns: PresenceRuns? by lazy(LazyThreadSafetyMode.PUBLICATION) { PresenceRuns.of(points) }
+
+    /**
+     * How present the target is at [sourceTimeMs], 0..1: 1 while the tracker sees it, easing to 0 over
+     * [PRESENCE_FADE_MS] from the first frame it is lost on (confidence below [PRESENCE_MIN_CONFIDENCE], which includes
+     * the hold where it left the picture), and back to 1 over [PRESENCE_FADE_MS] from the first frame it is found
+     * again. Continuous in time, and a pure function of the points (the same at any render time, in any order).
+     * Before the first point it is that point's state, after the last one the last state.
+     */
+    fun presenceAt(sourceTimeMs: Long): Float = presenceRuns?.at(sourceTimeMs) ?: 1f
+
+    /**
+     * Time of the track at which to read the frame a decoder shows for media time [timeMs] when it shows the first
+     * frame whose time is at or after [timeMs] (the desktop: every decode is `ffmpeg -ss`). The points sit on real frame
+     * times floored to the ms, so when the next point is the next frame it is that point's time; when frames between
+     * two points were not analysed, it is the (floored) time of the first frame at or after [timeMs] on the source frame
+     * grid ([sourceFrameMs], phase from [framePhaseMs]). Times on a point, outside the tracked range, or with no known
+     * frame interval are returned as they are.
+     */
+    fun shownSampleTimeMs(timeMs: Long): Long {
+        val pts = points
+        val frame = sourceFrameMs.toDouble()
+        if (pts.size < 2 || !(frame >= 1.0) || !frame.isFinite()) return timeMs
+        if (timeMs <= pts.first().sourceTimeMs || timeMs >= pts.last().sourceTimeMs) return timeMs
+        var lo = 0
+        var hi = pts.lastIndex
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (pts[mid].sourceTimeMs <= timeMs) lo = mid else hi = mid
+        }
+        val a = pts[lo].sourceTimeMs
+        val b = pts[hi].sourceTimeMs
+        if (a == timeMs) return timeMs
+        if (b - a <= frame * 1.5) return b
+        // Real time of frame a: on the grid when the points agree on one, else the middle of its floored ms.
+        val t0 = pts.first().sourceTimeMs
+        val phase = framePhaseMs
+        val realA = if (phase.isNaN()) a + 0.5 else phase + ((a - t0) / frame).roundToLong() * frame
+        val k = ceil((timeMs - realA) / frame).coerceAtLeast(1.0)
+        return min(b, floor(realA + k * frame).toLong().coerceAtLeast(timeMs))
+    }
+
+    /**
+     * Real time (ms) of the first point's frame, assuming the points sit on a constant frame grid of [sourceFrameMs]
+     * and are floored to the ms: the middle of the times every point allows. NaN when they do not fit one grid
+     * (variable frame rate) or there is no frame interval.
+     */
+    private val framePhaseMs: Double by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val frame = sourceFrameMs.toDouble()
+        if (points.size < 2 || !(frame >= 1.0) || !frame.isFinite()) return@lazy Double.NaN
+        val t0 = points.first().sourceTimeMs
+        var low = Double.NEGATIVE_INFINITY
+        var high = Double.POSITIVE_INFINITY
+        for (pt in points) {
+            val grid = ((pt.sourceTimeMs - t0) / frame).roundToLong() * frame
+            low = max(low, pt.sourceTimeMs - grid)
+            high = min(high, pt.sourceTimeMs + 1.0 - grid)
+        }
+        if (high > low) (low + high) * 0.5 else Double.NaN
+    }
 
     /** Linear interpolation between samples; holds the first/last sample outside the tracked range. */
     fun sampleAt(sourceTimeMs: Long): ParticleTrackPoint? {
@@ -180,6 +260,13 @@ data class ParticleTrackData(
         )
     }
 
+    companion object {
+        /** A point below this confidence does not see the target (the tracker's lost and held frames have 0). */
+        const val PRESENCE_MIN_CONFIDENCE = 0.05f
+        /** Time (ms of media time) the emission takes to fade out when the target is lost, and back in when it is found. */
+        const val PRESENCE_FADE_MS = 150L
+    }
+
     /** Size of the object at [sourceTimeMs] relative to when the user clicked (1 = same size). */
     fun scaleAt(sourceTimeMs: Long): Float {
         if (!followScale) return 1f
@@ -190,13 +277,65 @@ data class ParticleTrackData(
 }
 
 /**
+ * Runs of a track's points that see / do not see the target, with the presence (0..1) at the start of each run: the
+ * presence eases towards 1 while the target is seen and towards 0 while it is lost, at 1 / [ParticleTrackData.PRESENCE_FADE_MS]
+ * per ms, so a short loss only dips it.
+ */
+private class PresenceRuns(private val starts: LongArray, private val found: BooleanArray, private val values: FloatArray) {
+
+    fun at(timeMs: Long): Float {
+        if (timeMs <= starts[0]) return values[0]
+        var lo = 0
+        var hi = starts.lastIndex
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (starts[mid] <= timeMs) lo = mid else hi = mid - 1
+        }
+        return evolve(values[lo], found[lo], timeMs - starts[lo])
+    }
+
+    companion object {
+        fun evolve(start: Float, seen: Boolean, dtMs: Long): Float {
+            val step = dtMs.toFloat() / ParticleTrackData.PRESENCE_FADE_MS.toFloat()
+            return if (seen) min(1f, start + step) else max(0f, start - step)
+        }
+
+        fun of(points: List<ParticleTrackPoint>): PresenceRuns? {
+            if (points.isEmpty()) return null
+            fun sees(p: ParticleTrackPoint) = !(p.confidence < ParticleTrackData.PRESENCE_MIN_CONFIDENCE)
+            if (points.all { sees(it) }) return null
+            val starts = ArrayList<Long>()
+            val found = ArrayList<Boolean>()
+            val values = ArrayList<Float>()
+            var seen = sees(points[0])
+            var start = points[0].sourceTimeMs
+            var value = if (seen) 1f else 0f
+            starts.add(start); found.add(seen); values.add(value)
+            for (i in 1 until points.size) {
+                val s = sees(points[i])
+                if (s == seen) continue
+                val t = points[i].sourceTimeMs
+                value = evolve(value, seen, t - start)
+                seen = s
+                start = t
+                starts.add(start); found.add(seen); values.add(value)
+            }
+            return PresenceRuns(starts.toLongArray(), found.toBooleanArray(), values.toFloatArray())
+        }
+    }
+}
+
+/**
  * Artificial light carried by the emitter: a 3D light (same renderer as "Luz 3D") that follows the
  * particles and lights the video under the layer. [colorArgb] null = use the particle colour.
  */
 data class ParticleLightConfig(
     val enabled: Boolean = false,
     val intensity: Float = 1.2f,
-    /** Reach as a fraction of the canvas height. */
+    /**
+     * Reach as a fraction of the canvas SHORT side, like the particle sizes, so a 9:16 and a 16:9 frame look alike (on a
+     * 16:9 canvas the short side is the height).
+     */
     val radius: Float = 0.6f,
     val colorArgb: Long? = null,
     /** 0..1: how much the light flickers/pulses with the particles (fire flicker, lightning flashes). */

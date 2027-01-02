@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edipro.desktop.fonts.DesktopFontCatalog
+import com.edipro.desktop.state.AiFeature
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.DesktopSpeedScope
 import com.edipro.desktop.state.DesktopToolTab
@@ -571,7 +572,7 @@ private fun SpeedInspector(controller: DesktopEditorController) {
             controller.downloadRifeModel()
         }
         if (rifeUi.isInterpolating) {
-            AiWorkingProgressCard(rifeUi.progress, rifeUi.stageText, ZorinColors.AccentTeal) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(rifeUi.progress, rifeUi.stageText, ZorinColors.AccentTeal) { controller.cancelAiJob(AiFeature.FRAME_INTERPOLATION) }
         } else {
             rifeUi.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -605,7 +606,7 @@ private fun FpsBoostInspector(controller: DesktopEditorController) {
             controller.downloadRifeModel()
         }
         if (rifeUi.isInterpolating) {
-            AiWorkingProgressCard(rifeUi.progress, rifeUi.stageText, ZorinColors.AccentCyan) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(rifeUi.progress, rifeUi.stageText, ZorinColors.AccentCyan) { controller.cancelAiJob(AiFeature.FRAME_INTERPOLATION) }
         } else {
             rifeUi.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -629,7 +630,7 @@ private fun VoiceFxInspector(controller: DesktopEditorController) {
     StudioSectionCard("Efeitos de Voz (Duração Sincronizada WSOLA)") {
         StudioSliderRow("Intensidade", "${(fxUi.intensity * 100).roundToInt()}%", fxUi.intensity, 0.1f..1f, { controller.setVoiceFxIntensity(it) }, ZorinColors.AccentPurple)
         if (fxUi.isProcessing) {
-            AiWorkingProgressCard(fxUi.progress, fxUi.statusText, ZorinColors.AccentPurple) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(fxUi.progress, fxUi.statusText, ZorinColors.AccentPurple) { controller.cancelAiJob(AiFeature.VOICE_FX) }
         } else {
             fxUi.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -659,7 +660,7 @@ private fun VoiceAiInspector(controller: DesktopEditorController) {
             Switch(checked = ui.speechBoost, onCheckedChange = { controller.setVoiceAiSpeechBoost(it) })
         }
         if (ui.isProcessing) {
-            AiWorkingProgressCard(ui.processingProgress, ui.processingStage, ZorinColors.AccentCyan) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(ui.processingProgress, ui.processingStage, ZorinColors.AccentCyan) { controller.cancelAiJob(AiFeature.VOICE_ENHANCE) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -689,7 +690,7 @@ private fun StemsInspector(controller: DesktopEditorController) {
         }
         AiModelStatusCard(ui.selectedVariant.shortLabel, ui.currentModelStatus(), ZorinColors.AccentEmerald) { controller.downloadScNetModel() }
         if (ui.isSeparating) {
-            AiWorkingProgressCard(ui.separationProgress, ui.separationStage, ZorinColors.AccentEmerald) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(ui.separationProgress, ui.separationStage, ZorinColors.AccentEmerald) { controller.cancelAiJob(AiFeature.STEMS) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -746,7 +747,7 @@ private fun CutoutInspector(controller: DesktopEditorController) {
         StudioSliderRow("Suavidade da Borda", "${(ui.edgeSoftness * 100).roundToInt()}%", ui.edgeSoftness, 0.05f..1f, { controller.setBgSoftness(it) }, ZorinColors.AccentPink)
         AiModelStatusCard(ui.selectedVariant.shortLabel, ui.currentModelStatus(), ZorinColors.AccentPink) { controller.downloadBgModel() }
         if (ui.isProcessing) {
-            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentPink) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentPink) { controller.cancelAiJob(AiFeature.BG_REMOVAL) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -818,7 +819,7 @@ private fun RelightInspector(controller: DesktopEditorController) {
         }
         AiModelStatusCard(ui.selectedVariant.shortLabel, ui.currentModelStatus(), ZorinColors.AccentAmber) { controller.downloadRelightModel() }
         if (ui.isAnalyzing) {
-            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentAmber) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentAmber) { controller.cancelAiJob(AiFeature.RELIGHT) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -909,7 +910,7 @@ private fun CaptionsInspector(controller: DesktopEditorController) {
             Switch(checked = ui.uppercase, onCheckedChange = { controller.setCaptionUppercase(it) })
         }
         if (ui.isTranscribing) {
-            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentCyan) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentCyan) { controller.cancelAiJob(AiFeature.CAPTIONS) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(
@@ -960,7 +961,7 @@ private fun SmartCutInspector(controller: DesktopEditorController) {
             StudioSliderRow("Margem de Respiro", "${ui.paddingMs} ms", ui.paddingMs.toFloat(), 0f..300f, { controller.setSpeechPaddingMs(it.toLong()) }, ZorinColors.AccentEmerald)
 
             if (ui.isAnalyzing) {
-                AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentEmerald) { controller.cancelActiveAiJob() }
+                AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentEmerald) { controller.cancelAiJob(AiFeature.SMART_CUT) }
             } else {
                 ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
                 Button(
@@ -991,7 +992,7 @@ private fun SmartCutInspector(controller: DesktopEditorController) {
                 }
             }
             if (ui.isAnalyzing) {
-                AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentAmber) { controller.cancelActiveAiJob() }
+                AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentAmber) { controller.cancelAiJob(AiFeature.SMART_CUT) }
             } else {
                 ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
                 Button(
@@ -1074,7 +1075,7 @@ private fun EnhanceInspector(controller: DesktopEditorController) {
             }
             AiModelStatusCard(ui.selectedVariant.shortLabel, ui.currentModelStatus(), ZorinColors.AccentEmerald) { controller.downloadSuperResModel() }
             if (ui.isProcessing) {
-                AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentEmerald) { controller.cancelActiveAiJob() }
+                AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentEmerald) { controller.cancelAiJob(AiFeature.ENHANCE) }
             } else {
                 ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
                 Button(
@@ -1120,7 +1121,7 @@ private fun ReframeInspector(controller: DesktopEditorController) {
         }
 
         if (ui.isTracking) {
-            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentCyan) { controller.cancelActiveAiJob() }
+            AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentCyan) { controller.cancelAiJob(AiFeature.REFRAME) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
             Button(

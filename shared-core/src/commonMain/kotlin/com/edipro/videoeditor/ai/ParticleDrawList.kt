@@ -130,17 +130,22 @@ internal class ParticleDrawList(initialCapacity: Int = 256) {
         box(o, x - ex, y - ey, x + ex, y + ey)
     }
 
-    /** Anti-aliased rotated rectangle with half sizes [hx], [hy]. */
-    fun rect(layer: Int, x: Float, y: Float, hx: Float, hy: Float, r: Float, g: Float, b: Float, alpha: Float, angleRad: Float) {
-        if (alpha <= 0f || !finite(x, y, hx, hy, r, g, b, alpha) || !angleRad.isFinite()) return
+    /**
+     * Anti-aliased rotated rectangle with half sizes [hx], [hy], motion-blurred along ([blurX], [blurY]) (the
+     * distance it moves while the shutter is open, centred on (x, y)).
+     */
+    fun rect(layer: Int, x: Float, y: Float, hx: Float, hy: Float, r: Float, g: Float, b: Float, alpha: Float, angleRad: Float,
+             blurX: Float = 0f, blurY: Float = 0f) {
+        if (alpha <= 0f || !finite(x, y, hx, hy, r, g, b, alpha) || !(angleRad + blurX + blurY).isFinite()) return
         val o = begin(RECT, layer)
         val c = cos(angleRad)
         val s = sin(angleRad)
         f[o + 4] = x; f[o + 5] = y; f[o + 6] = max(hx, 0.05f); f[o + 7] = max(hy, 0.05f)
         f[o + 8] = r; f[o + 9] = g; f[o + 10] = b; f[o + 11] = alpha
         f[o + 12] = c; f[o + 13] = s
-        val ex = abs(c) * hx + abs(s) * hy + 1.5f
-        val ey = abs(s) * hx + abs(c) * hy + 1.5f
+        f[o + 14] = blurX; f[o + 15] = blurY
+        val ex = abs(c) * hx + abs(s) * hy + 0.5f * abs(blurX) + 1.5f
+        val ey = abs(s) * hx + abs(c) * hy + 0.5f * abs(blurY) + 1.5f
         box(o, x - ex, y - ey, x + ex, y + ey)
     }
 

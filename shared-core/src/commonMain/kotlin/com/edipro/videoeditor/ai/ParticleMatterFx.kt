@@ -99,7 +99,7 @@ internal object ParticleMatterFx {
             val opacity = (SMOKE_OPACITY + SMOKE_OPACITY_VAR * u01(h, 9)) * densityK
             val env = ParticleLuts.smoothstep(0f, 0.12f, lu) * (1f - ParticleLuts.smoothstep(0.2f, 1f, lu))
             val alpha = (opacity / spriteMean[variant] * env).coerceAtMost(SMOKE_MAX_ALPHA)
-            val c = 0.7f * ParticleLuts.smoothstep(0f, 1f, lu)
+            val c = 0.45f * ParticleLuts.smoothstep(0f, 1f, lu)
             val shadeVar = 0.94f + 0.12f * u01(h, 10)
             val cr = lerp(pr, sr, c) * shadeVar
             val cg = lerp(pg, sg, c) * shadeVar
@@ -214,8 +214,10 @@ internal object ParticleMatterFx {
         ParticleLuts.smoothstep(0f, margin, v) * ParticleLuts.smoothstep(0f, margin, size - v)
 
     // ---------------------------------------------------------------------------------------------
-    // CONFETTI: periodic bursts of small rectangles tumbling in 3D (width follows the flip), air drag,
-    // gravity and flutter. Multi-colour palette from the two colours plus hue shifts.
+    // CONFETTI: periodic bursts of paper pieces (squares, strips and a few long streamers, mostly small)
+    // tumbling in 3D (width follows the flip), with air drag, gravity and flutter. Shaded by the flip: a face
+    // turned to the light is bright, the back is darker and duller, and a glint flashes as a face passes the
+    // mirror angle; motion-blurred along its velocity. Palette from the two colours plus hue shifts.
     // ---------------------------------------------------------------------------------------------
 
     fun confetti(ctx: ParticleSimContext) {
@@ -250,29 +252,61 @@ internal object ParticleMatterFx {
                 ctx.diskPointScaled(u01(h, 4), u01(h, 5), cfg.emitterRadius * u * s)
                 // Flutter: sideways sway that grows as the piece slows down and starts to fall.
                 val fl = 0.03f * u * s * (0.5f + 0.5f * cfg.turbulence) * ParticleLuts.smoothstep(0.2f, 1.2f, age)
-                val x = p.x + ctx.vec2[0] + kinPos(cos(a) * sp, 0f, k, age) +
-                    fl * sin(TWO_PI * (0.6f + 1.0f * u01(h, 6)) * age + u01(h, 7) * TWO_PI)
+                val flF = TWO_PI * (0.6f + 1.0f * u01(h, 6))
+                val flP = u01(h, 7) * TWO_PI
+                val x = p.x + ctx.vec2[0] + kinPos(cos(a) * sp, 0f, k, age) + fl * sin(flF * age + flP)
                 val y = p.y + ctx.vec2[1] + kinPos(sin(a) * sp, g, k, age)
+                val vx = kinVel(cos(a) * sp, 0f, k, age) + fl * flF * cos(flF * age + flP)
+                val vy = kinVel(sin(a) * sp, g, k, age)
                 val spin = (1.5f + 5f * u01(h, 8)) * (if (u01(h, 9) < 0.5f) -1f else 1f)
                 val ang = u01(h, 10) * TWO_PI + spin * age
                 val flip = u01(h, 11) * TWO_PI + (4f + 8f * u01(h, 12)) * age
                 val cf = cos(flip)
-                val square = u01(h, 13) < 0.22f
-                val hx0 = (0.011f + 0.007f * u01(h, 14)) * u * ctx.sizeK(s)
-                val hy = if (square) hx0 * 0.85f else hx0 * (0.42f + 0.2f * u01(h, 15))
+                // Size and shape: mostly small pieces, some big; squares, strips and a few long streamers.
+                val kind = u01(h, 13)
+                val size = (0.0075f + 0.013f * u01(h, 14).pow(1.5f)) * u * ctx.sizeK(s)
+                val hx0 = if (kind < 0.92f) size else size * 1.8f
+                val hy = when {
+                    kind < 0.22f -> size * (0.8f + 0.2f * u01(h, 15))
+                    kind < 0.92f -> size * (0.3f + 0.32f * u01(h, 15))
+                    else -> size * (0.14f + 0.08f * u01(h, 15))
+                }
                 val hx = hx0 * max(0.08f, abs(cf))
                 val ci = ((h ushr 7) % (palette.size / 3)) * 3
-                val shade = if (cf >= 0f) 1f else 0.72f
-                val spec = 0.35f * abs(cf).pow(12f)
+                // Flip shading: the visible face's tilt towards the light sets its brightness; the back is darker
+                // and duller; a glint when the face passes the mirror angle.
+                val facing = abs(cf)
+                val front = cf >= 0f
+                val diffuse = if (front) 0.52f + 0.48f * facing else 0.36f + 0.3f * facing
+                val dull = if (front) 0f else 0.35f
+                val gm = cos(flip - (0.45f + 0.5f * u01(h, 16)))
+                var spec = 0f
+                if (gm > 0f) {
+                    val g2 = gm * gm
+                    val g8 = g2 * g2 * g2 * g2
+                    spec = (if (front) 0.55f else 0.2f) * g8 * g8 * g8
+                }
+                var cr = palette[ci]
+                var cg = palette[ci + 1]
+                var cb = palette[ci + 2]
+                if (dull > 0f) {
+                    val grey = 0.3f * cr + 0.59f * cg + 0.11f * cb
+                    cr = lerp(cr, grey, dull); cg = lerp(cg, grey, dull); cb = lerp(cb, grey, dull)
+                }
                 val env = ParticleLuts.smoothstep(0f, 0.03f, age) * (1f - ParticleLuts.smoothstep(0.85f, 1f, lu))
                 val alpha = (cfg.intensity * env).coerceAtMost(1f)
                 ctx.out.rect(FINE_NORMAL, x, y, hx, hy,
-                    min(1f, palette[ci] * shade + spec), min(1f, palette[ci + 1] * shade + spec), min(1f, palette[ci + 2] * shade + spec),
-                    alpha, ang)
+                    min(1f, cr * diffuse + spec), min(1f, cg * diffuse + spec), min(1f, cb * diffuse + spec),
+                    alpha, ang, vx * CONFETTI_SHUTTER, vy * CONFETTI_SHUTTER)
                 ctx.particleCount++
             }
         }
     }
+
+    /** Seconds of motion a confetti piece is blurred over (about a 1/50 s shutter). */
+    private const val CONFETTI_SHUTTER = 0.02f
+    /** Saturation kept from the palette colours. */
+    private const val CONFETTI_SATURATION = 0.82f
 
     /** Six vivid colours: the two colours plus hue-shifted variants (flat r,g,b triples). */
     private fun confettiPalette(c1: Long, c2: Long): FloatArray {
@@ -281,14 +315,14 @@ internal object ParticleMatterFx {
         val out = FloatArray(18)
         val tmp = FloatArray(3)
         fun put(i: Int, rgb: FloatArray) {
-            // Push towards vivid: stretch saturation a little and keep brightness up.
+            // Printed paper, not neon: keep the brightness up but pull saturation back a little (the flip
+            // shading adds the contrast).
             val mx = max(rgb[0], max(rgb[1], rgb[2]))
-            val mn = min(rgb[0], min(rgb[1], rgb[2]))
-            val lift = if (mx < 0.85f && mx > 0.05f) 0.85f / mx else 1f
+            val lift = if (mx < 0.82f && mx > 0.05f) 0.82f / mx else 1f
+            val top = mx * lift
             for (c in 0..2) {
-                var v = rgb[c] * lift
-                if (mx - mn > 0.08f) v = mn * lift + (v - mn * lift) * 1.1f
-                out[i * 3 + c] = v.coerceIn(0f, 1f)
+                val v = rgb[c] * lift
+                out[i * 3 + c] = (top - (top - v) * CONFETTI_SATURATION).coerceIn(0f, 1f)
             }
         }
         put(0, a)

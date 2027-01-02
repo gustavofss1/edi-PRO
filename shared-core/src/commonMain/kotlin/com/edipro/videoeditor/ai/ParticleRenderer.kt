@@ -9,6 +9,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * A particle frame split into GPU-friendly layers covering [left, top, width, height] of the canvas.
@@ -27,7 +28,9 @@ data class ParticleLayers(
 /**
  * Draws [ParticleFrame]s. Glow energy goes through a soft shoulder (linear, then rolling off to white)
  * and is added to the picture, so dense glow turns hot-white instead of clipping, and empty areas stay
- * untouched. Smoke, snow, confetti and bubbles are premultiplied and normal-blended.
+ * untouched. Glowing cores also hold out part of what is behind them (a small "over" component), so their
+ * colour survives on bright footage instead of burning to white. Smoke, snow, confetti and bubbles are
+ * premultiplied and normal-blended.
  *
  * Only pixels inside the frame's bounds are read or written, and a pixel that receives no particle
  * contribution is left exactly as it was.
@@ -45,6 +48,7 @@ object ParticleRenderer {
         val bottom = frame.bottom.coerceIn(0, h)
         if (right <= left || bottom <= top) return
         val bayer = ParticleLuts.bayer
+        val u8 = UNIT_8
         ParticleComposer(frame, left, top, right, bottom).run { y, x0, x1, n, g ->
             val rowBase = y * w
             val by = (y and 7) shl 3
@@ -75,12 +79,12 @@ object ParticleRenderer {
                 val x = left + xi
                 val idx = rowBase + x
                 val d = dst[idx]
-                val da = (d ushr 24) / 255f
-                val dr = ((d shr 16) and 0xFF) / 255f
-                val dg = ((d shr 8) and 0xFF) / 255f
-                val db = (d and 0xFF) / 255f
+                val ai = d ushr 24
+                val dr = u8[(d shr 16) and 0xFF]
+                val dg = u8[(d shr 8) and 0xFF]
+                val db = u8[d and 0xFF]
                 val dith = bayer[by + (x and 7)]
-                if (da >= 0.999f) {
+                if (ai == 0xFF) {
                     val inv = 1f - na
                     val r = nr + dr * inv + gr
                     val gC = ng + dg * inv + gg
@@ -88,6 +92,7 @@ object ParticleRenderer {
                     dst[idx] = (0xFF shl 24) or (q8(r, dith) shl 16) or (q8(gC, dith) shl 8) or q8(b, dith)
                 } else {
                     // Transparent destination: premultiplied over, then glow adds light (and coverage).
+                    val da = u8[ai]
                     val inv = 1f - na
                     var pr = nr + dr * da * inv
                     var pg = ng + dg * da * inv
@@ -125,9 +130,8 @@ object ParticleRenderer {
         if (width <= 0 || height <= 0) return null
         val mask = frame.prims.layerMask
         val hasAdd = (mask and ((1 shl FINE_ADD) or (1 shl SOFT_ADD))) != 0
-        // A flame also occludes what is behind it, through the normal layer.
-        val flameOccludes = frame.style.flameLevel > 0f && (mask and (1 shl SOFT_ADD)) != 0
-        val hasNormal = (mask and ((1 shl FINE_NORMAL) or (1 shl SOFT_NORMAL))) != 0 || flameOccludes
+        // Glow (and a flame) also partly occludes what is behind it, through the normal layer.
+        val hasNormal = (mask and ((1 shl FINE_NORMAL) or (1 shl SOFT_NORMAL))) != 0 || hasAdd
         val n = width * height
         val normal = if (hasNormal) {
             val r = reuse?.normal
@@ -168,6 +172,9 @@ object ParticleRenderer {
     }
 
     private const val OPAQUE_BLACK = -0x1000000 // 0xFF000000
+
+    /** 8-bit channel values as 0..1 floats (the same values as v / 255f, without a division per pixel). */
+    private val UNIT_8 = FloatArray(256) { it / 255f }
 
     /** Glow below a quarter of an 8-bit step can never show: such pixels are left untouched. */
     private const val VISIBLE_GLOW = 0.25f / 255f
@@ -218,6 +225,9 @@ internal class ParticleComposer(
     /** Current row of the flame: colour (3 floats/px) and occlusion (1 float/px), see [FlameField]. */
     private val flameCol = FloatArray(if (flameMode) max(width, 0) * 3 else 0)
     private val flameOcc = FloatArray(if (flameMode) max(width, 0) else 0)
+    /** Glow occlusion ("over" part of emissive particles) of the current row, see [GLOW_OVER_CORE]. */
+    private val glowOver = (list.layerMask and ((1 shl FINE_ADD) or (1 shl SOFT_ADD))) != 0
+    private val rowO = FloatArray(if (glowOver) max(width, 0) else 0)
 
     /** Texels rasterised plus output pixels composed by the last [run]: a deterministic cost measure. */
     var work = 0L
@@ -631,10 +641,40 @@ internal class ParticleComposer(
                     val sa = sAdd[k]
                     if (sa != null && sa.active) { ga = min(ga, sa.xa); gb = max(gb, sa.xb) }
                 }
-                val normActive = nb > na
                 val glowActive = gb > ga
-                if (!normActive && !glowActive) continue
-                if (normActive) {
+                // The row's own normal content, before the glow's occlusion widens the span.
+                val ownNormal = nb > na
+                if (!ownNormal && !glowActive) continue
+                val over = glowOver && glowActive
+                if (glowActive) {
+                    if (faRow) {
+                        val base = local * width * 3
+                        fineAdd!!.data.copyInto(rowG, ga * 3, base + ga * 3, base + gb * 3)
+                    } else {
+                        rowG.fill(0f, ga * 3, gb * 3)
+                    }
+                    for (k in 1..MAX_LOD) {
+                        val sa = sAdd[k]
+                        if (sa != null && sa.active) addBilinear(rowG, sa, max(ga, sa.xa), min(gb, sa.xb))
+                    }
+                    if (over) {
+                        // Glow holds out part of what is behind it: the normal row must also cover where that shows.
+                        val bl = if (sBloom != null && sBloom.active) sBloom else null
+                        if (finishGlowOver(rowG, ga, gb, if (faRow) fineAdd else null, local, if (flameOn) flame else null, bl)) {
+                            na = min(na, occA)
+                            nb = max(nb, occB)
+                        }
+                    } else {
+                        if (flameOn) addFlame(rowG, max(ga, flame!!.xa), min(gb, flame.xb))
+                        if (sBloom != null && sBloom.active) addBilinear(rowG, sBloom, max(ga, sBloom.xa), min(gb, sBloom.xb))
+                        for (k in ga * 3 until gb * 3) rowG[k] = ParticleLuts.shoulder(rowG[k])
+                    }
+                }
+                val normActive = nb > na
+                if (normActive && !ownNormal) {
+                    // Nothing but the glow's occlusion on this row.
+                    putGlowOver(rowN, na, nb)
+                } else if (normActive) {
                     if (fnRow) {
                         val base = local * width * 4
                         fineNorm!!.data.copyInto(rowN, na * 4, base + na * 4, base + nb * 4)
@@ -649,21 +689,7 @@ internal class ParticleComposer(
                         val sn = sNorm[k]
                         if (sn != null && sn.active) overNormal(rowN, na, nb, sn)
                     }
-                }
-                if (glowActive) {
-                    if (faRow) {
-                        val base = local * width * 3
-                        fineAdd!!.data.copyInto(rowG, ga * 3, base + ga * 3, base + gb * 3)
-                    } else {
-                        rowG.fill(0f, ga * 3, gb * 3)
-                    }
-                    for (k in 1..MAX_LOD) {
-                        val sa = sAdd[k]
-                        if (sa != null && sa.active) addBilinear(rowG, sa, max(ga, sa.xa), min(gb, sa.xb))
-                    }
-                    if (flameOn) addFlame(rowG, max(ga, flame!!.xa), min(gb, flame.xb))
-                    if (sBloom != null && sBloom.active) addBilinear(rowG, sBloom, max(ga, sBloom.xa), min(gb, sBloom.xb))
-                    for (k in ga * 3 until gb * 3) rowG[k] = ParticleLuts.shoulder(rowG[k])
+                    if (over && occB > occA) applyGlowOver(rowN, occA, occB)
                 }
                 val x0 = min(if (normActive) na else Int.MAX_VALUE, if (glowActive) ga else Int.MAX_VALUE)
                 val x1 = max(if (normActive) nb else Int.MIN_VALUE, if (glowActive) gb else Int.MIN_VALUE)
@@ -932,6 +958,9 @@ internal class ParticleComposer(
         private val pitch = if (det != null) (1f / scale).roundToInt().coerceIn(1, 8) else 1
         private val gw = (max(1, width) - 1) / pitch + 3
         private val grid = Array(2) { FloatArray(gw) }
+        /** Per grid column: colour-temperature gain (hot and cool streaks) and extra rim heat, see [shadePixel]. */
+        private val gridM = Array(2) { FloatArray(gw) }
+        private val gridH = Array(2) { FloatArray(gw) }
         private val gridRowOf = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE)
         private val gridA = IntArray(2)
         private val gridB = IntArray(2)
@@ -939,6 +968,10 @@ internal class ParticleComposer(
         private val wxRow = FloatArray(if (det != null && pitch == 1) evenCols else 0)
         private val wyRow = FloatArray(if (det != null && pitch == 1) evenCols else 0)
         private val cvRow = FloatArray(if (det != null && pitch == 1) evenCols else 0)
+        private val hmRow = FloatArray(if (det != null && pitch == 1) evenCols else 0)
+        private val haRow = FloatArray(if (det != null && pitch == 1) evenCols else 0)
+        /** Occlusion scale: a faint flame (intensity below 1) occludes less. */
+        private val occK = min(1f, flameLevel)
         /** Span of the current row where the flame shows (relative to left, end exclusive). */
         var xa = 0
         var xb = 0
@@ -1000,31 +1033,15 @@ internal class ParticleComposer(
             val rb = grid[sb]
             val fy = r.toFloat() / pitch
             val invP = 1f / pitch
-            val col = flameCol
-            val occ = flameOcc
-            val ramp = flameRamp
-            val level = flameLevel
-            val k0 = min(1f, level)
             var fa = Int.MAX_VALUE
             var fb = Int.MIN_VALUE
             if (pitch == 1) {
+                val ma = gridM[sa]
+                val ha = gridH[sa]
                 for (x in pa until pb) {
-                    val dv = ra[x]
-                    val k = x * 3
-                    if (dv > FLAME_EMPTY) {
-                        val fi = min(dv * FLAME_INDEX, FLAME_LAST)
-                        val j = fi.toInt()
-                        val f = fi - j
-                        val o = j * 4
-                        col[k] = (ramp[o] + (ramp[o + 4] - ramp[o]) * f) * level
-                        col[k + 1] = (ramp[o + 1] + (ramp[o + 5] - ramp[o + 1]) * f) * level
-                        col[k + 2] = (ramp[o + 2] + (ramp[o + 6] - ramp[o + 2]) * f) * level
-                        occ[x] = (ramp[o + 3] + (ramp[o + 7] - ramp[o + 3]) * f) * k0
+                    if (shadePixel(ra[x], ma[x], ha[x], x)) {
                         if (x < fa) fa = x
                         fb = x
-                    } else {
-                        col[k] = 0f; col[k + 1] = 0f; col[k + 2] = 0f
-                        occ[x] = 0f
                     }
                 }
                 work += pb - pa
@@ -1032,29 +1049,25 @@ internal class ParticleComposer(
                 xb = fb + 1
                 return fb >= fa
             }
+            val mA = gridM[sa]
+            val mB = gridM[sb]
+            val hA = gridH[sa]
+            val hB = gridH[sb]
             var xi = pa
             while (xi < pb) {
                 val g = xi / pitch
                 var rr = xi - g * pitch
                 val a0 = ra[g] + (rb[g] - ra[g]) * fy
                 val a1 = ra[g + 1] + (rb[g + 1] - ra[g + 1]) * fy
+                val m0 = mA[g] + (mB[g] - mA[g]) * fy
+                val m1 = mA[g + 1] + (mB[g + 1] - mA[g + 1]) * fy
+                val h0 = hA[g] + (hB[g] - hA[g]) * fy
+                val h1 = hA[g + 1] + (hB[g + 1] - hA[g + 1]) * fy
                 while (rr < pitch && xi < pb) {
-                    val dv = a0 + (a1 - a0) * (rr * invP)
-                    val k = xi * 3
-                    if (dv > FLAME_EMPTY) {
-                        val fi = min(dv * FLAME_INDEX, FLAME_LAST)
-                        val j = fi.toInt()
-                        val f = fi - j
-                        val o = j * 4
-                        col[k] = (ramp[o] + (ramp[o + 4] - ramp[o]) * f) * level
-                        col[k + 1] = (ramp[o + 1] + (ramp[o + 5] - ramp[o + 1]) * f) * level
-                        col[k + 2] = (ramp[o + 2] + (ramp[o + 6] - ramp[o + 2]) * f) * level
-                        occ[xi] = (ramp[o + 3] + (ramp[o + 7] - ramp[o + 3]) * f) * k0
+                    val q = rr * invP
+                    if (shadePixel(a0 + (a1 - a0) * q, m0 + (m1 - m0) * q, h0 + (h1 - h0) * q, xi)) {
                         if (xi < fa) fa = xi
                         fb = xi
-                    } else {
-                        col[k] = 0f; col[k + 1] = 0f; col[k + 2] = 0f
-                        occ[xi] = 0f
                     }
                     rr++
                     xi++
@@ -1066,6 +1079,43 @@ internal class ParticleComposer(
             return fb >= fa
         }
 
+        /**
+         * Colour and occlusion of the flame at output column [xi] from its density [dv]. The edge (what shows)
+         * follows the density; the colour temperature is the density times [hm] (flow-aligned noise: hotter
+         * and cooler streaks) plus [ha] on the thin edge (the edge low in the flame burns orange-yellow, the
+         * tips stay red), rolled off above [CORE_KNEE] so only a small core reaches the hottest colour. Flames
+         * are mostly emissive: the thin edge barely occludes what is behind it, the hot core more so.
+         */
+        private fun shadePixel(dv: Float, hm: Float, ha: Float, xi: Int): Boolean {
+            val k = xi * 3
+            val col = flameCol
+            if (dv <= FLAME_EMPTY) {
+                col[k] = 0f; col[k + 1] = 0f; col[k + 2] = 0f
+                flameOcc[xi] = 0f
+                return false
+            }
+            val et = min(1f, (dv - FLAME_EMPTY) * EDGE_INV)
+            val e = et * et * (3f - 2f * et)
+            val rimT = ((dv - RIM_FULL) * RIM_INV).coerceIn(0f, 1f)
+            var dc = dv * hm + ha * (1f - rimT * rimT * (3f - 2f * rimT))
+            if (dc > CORE_KNEE) dc = CORE_KNEE + (dc - CORE_KNEE) * CORE_SLOPE
+            if (dc < EDGE_FULL) dc = EDGE_FULL
+            val fi = min(dc * FLAME_INDEX, FLAME_LAST)
+            val j = fi.toInt()
+            val f = fi - j
+            val o = j * 4
+            val ramp = flameRamp
+            val lv = e * flameLevel
+            col[k] = (ramp[o] + (ramp[o + 4] - ramp[o]) * f) * lv
+            col[k + 1] = (ramp[o + 1] + (ramp[o + 5] - ramp[o + 1]) * f) * lv
+            col[k + 2] = (ramp[o + 2] + (ramp[o + 6] - ramp[o + 2]) * f) * lv
+            val temp = min(1f, (dc - FLAME_EMPTY) * HOT_INV)
+            // temp^0.75: the body already holds out a fair part of a bright sky behind it, the edge little.
+            val tq = sqrt(temp)
+            flameOcc[xi] = e * (OCC_EDGE + OCC_HOT * tq * sqrt(tq)) * occK
+            return true
+        }
+
         /** Cache slot holding grid row [gy] (warped, carved density at every grid column), computing it if needed. */
         private fun gridRow(gy: Int): Int {
             val slot = gy and 1
@@ -1073,6 +1123,10 @@ internal class ParticleComposer(
             gridRowOf[slot] = gy
             val g = grid[slot]
             g.fill(0f)
+            val gm = gridM[slot]
+            val gh = gridH[slot]
+            gm.fill(1f)
+            gh.fill(0f)
             gridA[slot] = Int.MAX_VALUE
             gridB[slot] = Int.MIN_VALUE
             val cy = top + gy * pitch + 0.5f
@@ -1101,19 +1155,23 @@ internal class ParticleComposer(
                 var sx = cx
                 var sy = cy
                 var carve = 0f
+                var hm = 1f
+                var ha = 0f
                 if (det != null) {
                     if (pitch == 1) {
                         val e = gx shr 1
                         if (gx and 1 == 0) {
-                            sx += wxRow[e]; sy += wyRow[e]; carve = cvRow[e]
+                            sx += wxRow[e]; sy += wyRow[e]; carve = cvRow[e]; hm = hmRow[e]; ha = haRow[e]
                         } else {
                             sx += 0.5f * (wxRow[e] + wxRow[e + 1])
                             sy += 0.5f * (wyRow[e] + wyRow[e + 1])
                             carve = 0.5f * (cvRow[e] + cvRow[e + 1])
+                            hm = 0.5f * (hmRow[e] + hmRow[e + 1])
+                            ha = 0.5f * (haRow[e] + haRow[e + 1])
                         }
                     } else {
                         detailAt(det, cx, cy)
-                        sx += nWx; sy += nWy; carve = nCarve
+                        sx += nWx; sy += nWy; carve = nCarve; hm = nHm; ha = nHa
                     }
                 }
                 val bx = (sx - t.ox) * scale - 0.5f
@@ -1129,6 +1187,8 @@ internal class ParticleComposer(
                 val db = dens[k + fw] + (dens[k + fw + 1] - dens[k + fw]) * fx
                 val dv = dt + (db - dt) * fy - carve
                 g[gx] = dv
+                gm[gx] = hm
+                gh[gx] = ha
                 if (gx < first) first = gx
                 last = gx
             }
@@ -1148,6 +1208,8 @@ internal class ParticleComposer(
                 wxRow[e] = nWx
                 wyRow[e] = nWy
                 cvRow[e] = nCarve
+                hmRow[e] = nHm
+                haRow[e] = nHa
             }
             work += (e1 - e0 + 1).toLong() * (if (twoOctaves) 8 else 4)
         }
@@ -1155,6 +1217,8 @@ internal class ParticleComposer(
         private var nWx = 0f
         private var nWy = 0f
         private var nCarve = 0f
+        private var nHm = 1f
+        private var nHa = 0f
 
         /** Warp offset ([nWx], [nWy]) and carving ([nCarve]) of the flame detail at canvas point (cx, cy). */
         private fun detailAt(det: ParticleDetailStyle, cx: Float, cy: Float) {
@@ -1167,6 +1231,7 @@ internal class ParticleComposer(
             var c0 = s0
             var c1 = s1
             var c2 = s2
+            val c3 = s3
             if (twoOctaves) {
                 sample3(tx, cL * det.fAcross2 + det.seed2, aL * det.fAlong2 - det.scroll2)
                 c0 = 0.65f * c0 + 0.35f * s0
@@ -1181,13 +1246,18 @@ internal class ParticleComposer(
             nWy = wc * det.upX + wa * det.upY
             val cn = c2 + 0.2f
             nCarve = if (cn > 0f) (det.carve0 + (det.carve1 - det.carve0) * h) * cn else 0f
+            // Colour temperature: streaks of hotter and cooler gas rising with the flow, and a hotter edge
+            // low in the flame.
+            nHm = 1f + HEAT_NOISE * c3
+            nHa = HEAT_RIM * (1f - h) * (1f + 0.6f * c3)
         }
 
         private var s0 = 0f
         private var s1 = 0f
         private var s2 = 0f
+        private var s3 = 0f
 
-        /** Bilinear sample of the first three noise channels at (u, v) tiles into [s0], [s1], [s2]. */
+        /** Bilinear sample of the four noise channels at (u, v) tiles into [s0], [s1], [s2], [s3]. */
         private fun sample3(tx: FloatArray, u: Float, v: Float) {
             val x = u * NOISE_SIZE - 0.5f
             val yy = v * NOISE_SIZE - 0.5f
@@ -1212,6 +1282,126 @@ internal class ParticleComposer(
             top = tx[a + 2] + (tx[b + 2] - tx[a + 2]) * fx
             bot = tx[c + 2] + (tx[d + 2] - tx[c + 2]) * fx
             s2 = top + (bot - top) * fy
+            top = tx[a + 3] + (tx[b + 3] - tx[a + 3]) * fx
+            bot = tx[c + 3] + (tx[d + 3] - tx[c + 3]) * fx
+            s3 = top + (bot - top) * fy
+        }
+    }
+
+    /** Columns [occA, occB) of the current row where the glow's occlusion shows, from [finishGlowOver]. */
+    private var occA = 0
+    private var occB = 0
+
+    /**
+     * The end of a glow row that also holds out what is behind it, in one pass over [g] (the fine and soft
+     * glow), into [g] and [rowO]:
+     * - the occlusion of the crisp glow alone (sparks, bolt cores, glints: row [local] of [fine]). These are
+     *   small hot bodies: they hold out more of what is behind them, and already at moderate brightness, so
+     *   a thin warm streak stays warm on a bright plate instead of blending into it;
+     * - at least the occlusion of all that glow, before the flame and the bloom;
+     * - the flame's light ([flame], its own occlusion is in the normal layer) and the bloom's ([bloom]),
+     *   which also holds out a little;
+     * - the shoulder, then the limit: light never darkens what is behind it, so the occlusion is kept at
+     *   most the luma of the (shouldered) glow itself. Over any plate the pixel's luma can then only rise
+     *   (out = plate * (1 - occ) + glow) while its hue still moves towards the glow's colour; without this,
+     *   the soft edge of a warm glow on a bright sky would read as a dark fringe.
+     * Sets [occA], [occB] to where the occlusion is large enough to show; returns whether it shows anywhere.
+     */
+    private fun finishGlowOver(
+        g: FloatArray, from: Int, to: Int, fine: ParticleTarget?, local: Int, flame: FlameField?, bloom: Sampler?
+    ): Boolean {
+        val occ = rowO
+        val fd = fine?.data ?: g
+        val fBase = if (fine != null) local * width * 3 else 0
+        val f0 = if (fine != null) max(from, fine.colMin[local]) else to
+        val f1 = if (fine != null) min(to, fine.colMax[local] + 1) else to
+        val fc = flameCol
+        val fa = if (flame != null) max(from, flame.xa) else to
+        val fb = if (flame != null) min(to, flame.xb) else to
+        val ba = if (bloom != null) max(from, bloom.xa) else to
+        val bb = if (bloom != null) min(to, bloom.xb) else to
+        val v = bloom?.vrow ?: g
+        val col = bloom?.col
+        val frac = bloom?.frac
+        var a = Int.MAX_VALUE
+        var b = Int.MIN_VALUE
+        for (xi in from until to) {
+            val k = xi * 3
+            var r = g[k]
+            var gg = g[k + 1]
+            var bl = g[k + 2]
+            var o = 0f
+            if (xi >= f0 && xi < f1) {
+                val j = fBase + k
+                val mf = max(fd[j], max(fd[j + 1], fd[j + 2]))
+                if (mf > 0f) o = GLOW_OVER_FINE * ParticleLuts.shoulder(FINE_OVER_GAIN * mf)
+            }
+            val m = max(r, max(gg, bl))
+            if (m > 0f) o = max(o, GLOW_OVER_CORE * ParticleLuts.shoulder(m))
+            if (xi >= fa && xi < fb) {
+                r += fc[k]
+                gg += fc[k + 1]
+                bl += fc[k + 2]
+            }
+            if (xi >= ba && xi < bb) {
+                val i = col!![xi] * 3
+                val fx = frac!![xi]
+                val br = v[i] + (v[i + 3] - v[i]) * fx
+                val bg = v[i + 1] + (v[i + 4] - v[i + 1]) * fx
+                val bbl = v[i + 2] + (v[i + 5] - v[i + 2]) * fx
+                r += br
+                gg += bg
+                bl += bbl
+                val mb = max(br, max(bg, bbl))
+                if (mb > 0f) {
+                    val ob = GLOW_OVER_BLOOM * ParticleLuts.shoulder(mb)
+                    o += ob - o * ob
+                }
+            }
+            r = ParticleLuts.shoulder(r)
+            gg = ParticleLuts.shoulder(gg)
+            bl = ParticleLuts.shoulder(bl)
+            g[k] = r
+            g[k + 1] = gg
+            g[k + 2] = bl
+            val luma = LUMA_R * r + LUMA_G * gg + LUMA_B * bl
+            if (o > luma) o = luma
+            occ[xi] = o
+            if (o >= GLOW_OVER_MIN) {
+                if (xi < a) a = xi
+                b = xi
+            }
+        }
+        occA = a
+        occB = b + 1
+        return b >= a
+    }
+
+    /** A normal row holding nothing but the glow occlusion of [rowO]: black at that coverage. */
+    private fun putGlowOver(out: FloatArray, from: Int, to: Int) {
+        val occ = rowO
+        for (xi in from until to) {
+            val o = occ[xi]
+            val k = xi * 4
+            out[k] = 0f
+            out[k + 1] = 0f
+            out[k + 2] = 0f
+            out[k + 3] = if (o >= GLOW_OVER_MIN) o else 0f
+        }
+    }
+
+    /** Puts the glow occlusion of [rowO] (black) over the normal layers already in [out]. */
+    private fun applyGlowOver(out: FloatArray, from: Int, to: Int) {
+        val occ = rowO
+        for (xi in from until to) {
+            val o = occ[xi]
+            if (o < GLOW_OVER_MIN) continue
+            val k = xi * 4
+            val keep = 1f - o
+            out[k] *= keep
+            out[k + 1] *= keep
+            out[k + 2] *= keep
+            out[k + 3] = o + out[k + 3] * keep
         }
     }
 
@@ -1257,8 +1447,45 @@ internal class ParticleComposer(
         const val FLAME_INDEX = ParticleTuning.FLAME_RAMP_N / ParticleTuning.FLAME_D_MAX
         const val FLAME_LAST = ParticleTuning.FLAME_RAMP_N - 1.0001f
         const val FLAME_EMPTY = ParticleTuning.FLAME_EDGE0
+        /** Density where the flame's edge is fully visible, and where its colour is hottest (see ParticleTuning.flameRamp). */
+        const val EDGE_FULL = 0.36f
+        const val FLAME_HOT = 2.5f
+        const val EDGE_INV = 1f / (EDGE_FULL - FLAME_EMPTY)
+        const val HOT_INV = 1f / (FLAME_HOT - FLAME_EMPTY)
+        /** Colour temperature: noise streaks (fraction of the density) and extra heat of the edge at the base. */
+        const val HEAT_NOISE = 0.3f
+        const val HEAT_RIM = 0.45f
+        /** The rim heat applies below RIM_FULL density and is gone at RIM_FULL + 1 / RIM_INV. */
+        const val RIM_FULL = 0.3f
+        const val RIM_INV = 1f / 1.1f
+        /** Above CORE_KNEE density counts only CORE_SLOPE as much towards the colour: a small core, not a flat disc. */
+        const val CORE_KNEE = 1.7f
+        const val CORE_SLOPE = 0.55f
+        /**
+         * Flame occlusion: the thin edge, and extra towards the hottest core. Flames are mostly emissive, but on
+         * a bright plate a fully additive flame is washed out to cream and white: the body holds out about half.
+         */
+        const val OCC_EDGE = 0.12f
+        const val OCC_HOT = 0.76f
         /** A quarter of an 8-bit step. */
         const val VISIBLE_GLOW = 0.25f / 255f
+        /**
+         * Emissive particles are not pure light: their hot cores hold out up to this much of what is behind them
+         * (scaled by the core's shouldered brightness), the bloom around them a little. On dark footage this is
+         * invisible (the glow dominates); on bright footage it keeps the glow's colour instead of burning to white,
+         * never making the plate darker ([finishGlowOver]).
+         */
+        const val GLOW_OVER_CORE = 0.8f
+        const val GLOW_OVER_BLOOM = 0.3f
+        /** Crisp glow (the fine layer) holds out up to this much, reached already at moderate brightness. */
+        const val GLOW_OVER_FINE = 0.92f
+        const val FINE_OVER_GAIN = 1.6f
+        /** Rec. 709 luma weights, for [finishGlowOver]. */
+        const val LUMA_R = 0.2126f
+        const val LUMA_G = 0.7152f
+        const val LUMA_B = 0.0722f
+        /** Glow occlusion below this is left out (it could not change an 8-bit pixel). */
+        const val GLOW_OVER_MIN = 0.5f / 255f
         /** Smoke coverage that can never change an 8-bit pixel (with the detail at most doubling it). */
         const val SMOKE_INVISIBLE = 0.2f / 255f
         const val NOISE_SIZE = ParticleDetailNoise.SIZE

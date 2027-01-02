@@ -534,8 +534,10 @@ class ParticleSystemTest {
         val s = lightSeries(cfg, from, 14_000L, step)
         val peak = s.max()
         assertTrue(peak >= cfg.light.intensity, "strongest flash only $peak")
+        // Strikes come at least every few tenths of a second (the bolt is on screen most of the time), but the
+        // light still drops to dark between the bursts.
         val dark = s.count { it < 0.02f * peak }
-        assertTrue(dark > s.size / 5, "lightning should have dark gaps ($dark of ${s.size} samples)")
+        assertTrue(dark > s.size / 20, "lightning should have dark gaps ($dark of ${s.size} samples)")
         var flashes = 0
         var lit = false
         for (v in s) {

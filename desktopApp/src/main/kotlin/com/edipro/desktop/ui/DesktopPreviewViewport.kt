@@ -19,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -31,6 +33,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
@@ -42,10 +45,14 @@ import com.edipro.desktop.state.DesktopToolTab
 import com.edipro.desktop.state.MediaDragCoordinator
 import com.edipro.desktop.state.MediaDropTarget
 import com.edipro.desktop.state.MediaDropZoneKind
+import com.edipro.videoeditor.ai.HandTrackMath
 import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.ExportResolution
+import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.SelectionTarget
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -63,6 +70,11 @@ fun DesktopPreviewViewport(
     val previewZoom by controller.previewZoom.collectAsState()
     val previewPanX by controller.previewPanX.collectAsState()
     val previewPanY by controller.previewPanY.collectAsState()
+    val pick by controller.particlePick.collectAsState()
+    val particleJob by controller.particleTrack.collectAsState()
+    val handsUi by controller.particleHands.collectAsState()
+    // Frame sizes learnt in the background: hands and bulbs are re-placed when one arrives.
+    val frameSizes by controller.mediaFrameSizes.collectAsState()
     val renderer = remember { DesktopVideoExportEngine() }
 
     val totalDurationMs = state.totalDurationMs()
@@ -84,23 +96,40 @@ fun DesktopPreviewViewport(
         listOf(state.playheadMs / 40L, state.aspectRatio, state.canvasBackground, state.mainClips, state.overlayTracks, enhanceUi.compareOriginal, zoomHiResTier)
     }
 
-    var currentFrame by remember { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(previewKey) {
-        if (state.mainClips.isEmpty() && state.overlayTracks.all { it.items.isEmpty() } && state.canvasBackground.isDefault()) {
-            currentFrame = null
-            return@LaunchedEffect
-        }
-        val rendered = withContext(Dispatchers.IO) {
-            runCatching {
-                renderer.renderPreviewFrame(
-                    state = state,
-                    timeMs = state.playheadMs,
-                    longEdgePx = zoomHiResTier,
-                    compareOriginalEnhance = enhanceUi.compareOriginal
-                ).toComposeImageBitmap()
-            }.getOrNull()
-        }
-        if (rendered != null) currentFrame = rendered
+    var currentFrame by remember { mutableStateOf<PreviewFrameSnapshot?>(null) }
+    // One render at a time: while a frame renders, newer requests are folded into the latest one, so dragging an
+    // emitter or playing back keeps showing fresh frames (a render overtaken by a newer key is still shown, instead of
+    // being thrown away, and renders never pile up on the IO threads).
+    val renderRequest by rememberUpdatedState(PreviewRenderRequest(previewKey, state, zoomHiResTier, enhanceUi.compareOriginal))
+    LaunchedEffect(renderer) {
+        snapshotFlow { renderRequest.key }
+            .conflate()
+            .collect {
+                val req = renderRequest
+                val st = req.state
+                if (st.mainClips.isEmpty() && st.overlayTracks.all { it.items.isEmpty() } && st.canvasBackground.isDefault()) {
+                    currentFrame = null
+                    return@collect
+                }
+                val rendered = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val img = renderer.renderPreviewFrame(
+                            state = st,
+                            timeMs = st.playheadMs,
+                            longEdgePx = req.tier,
+                            compareOriginalEnhance = req.compareOriginal
+                        )
+                        PreviewFrameSnapshot(
+                            image = img.toComposeImageBitmap(),
+                            canvasW = img.width,
+                            canvasH = img.height,
+                            timeMs = st.playheadMs,
+                            placements = placementsForFrame(renderer.lastRenderedPlacements(), img.width, img.height)
+                        )
+                    }.getOrNull()
+                }
+                if (rendered != null) currentFrame = rendered
+            }
     }
 
     DisposableEffect(dragCoordinator) {
@@ -108,7 +137,44 @@ fun DesktopPreviewViewport(
     }
 
     var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var stageSize by remember { mutableStateOf(IntSize(0, 0)) }
     val isDropHovered = dragCoordinator.hoveredTarget?.kind == MediaDropZoneKind.PREVIEW
+
+    // Overlays are placed on the canvas of the frame on screen (the project canvas before the first render).
+    val frame = currentFrame
+    val projectCanvas = remember(state.aspectRatio) { controller.projectCanvasSize(state, longEdgePx = 560) }
+    val canvasW = frame?.canvasW ?: projectCanvas.first
+    val canvasH = frame?.canvasH ?: projectCanvas.second
+    val framePlacements = frame?.placements ?: emptyList()
+    val geometry = remember(viewportSize, canvasW, canvasH) {
+        PreviewFrameGeometry(viewportSize.width.toFloat(), viewportSize.height.toFloat(), canvasW, canvasH)
+    }
+    val geometryNow by rememberUpdatedState(geometry)
+    // Emitter handles follow the frame on screen, which trails the playhead by a render while playing or scrubbing.
+    val frameTimeMs = frame?.timeMs
+    val overlayState = remember(state, frameTimeMs) {
+        if (frameTimeMs != null && frameTimeMs != state.playheadMs) state.copy(playheadMs = frameTimeMs) else state
+    }
+    val pickHands = if (pick.active) {
+        remember(handsUi, frameSizes, framePlacements, canvasW, canvasH, state) {
+            controller.particleHandsOnCanvas(canvasW, canvasH, framePlacements, state)
+        }
+    } else emptyList()
+    val pickEmitter = if (pick.active) {
+        remember(pick.itemId, state, canvasW, canvasH) {
+            controller.particleEmitterHandles(canvasW, canvasH, state).firstOrNull { it.itemId == pick.itemId }
+        }
+    } else null
+    val pickPointer = remember(pick.active) { PickPointer() }
+    // Where the running tracking job was clicked: its progress shows on that spot while that frame is on screen.
+    var trackSeed by remember { mutableStateOf<TrackSeed?>(null) }
+    LaunchedEffect(particleJob.isTracking) { if (!particleJob.isTracking) trackSeed = null }
+    // A click on nothing (pick mode stays open with a note) starts no job: forget where it landed.
+    LaunchedEffect(pick.missNote) { if (pick.missNote != null) trackSeed = null }
+    val trackSeedPx = trackSeed
+        ?.takeIf { particleJob.isTracking && it.emitterId == particleJob.emitterId && it.timeMs == overlayState.playheadMs }
+        ?.let { Offset(it.nx * canvasW, it.ny * canvasH) }
+    var zoomPillSize by remember { mutableStateOf(IntSize(0, 0)) }
 
     Column(
         modifier = modifier
@@ -122,6 +188,7 @@ fun DesktopPreviewViewport(
                 .weight(1f)
                 .fillMaxWidth()
                 .clipToBounds()
+                .onSizeChanged { stageSize = it }
                 .onGloballyPositioned { coords ->
                     dragCoordinator.registerTarget(
                         key = "preview_stage",
@@ -171,9 +238,42 @@ fun DesktopPreviewViewport(
                     )
                     .onSizeChanged { viewportSize = it }
                     .pointerInput(state.selection, viewportSize, previewZoom, activeTool) {
-                        detectDragGestures { change, dragAmount ->
+                        // A selected particle emitter dragged from anywhere on the frame moves as its handle does:
+                        // to where it was when the drag started plus the pointer's travel, through the frame geometry,
+                        // and the whole drag is one undo step (the layer move below records none).
+                        var particleSelected = false
+                        var emitterDrag: Pair<String, Offset>? = null
+                        var emitterTravel = Offset.Zero
+                        detectDragGestures(
+                            onDragStart = {
+                                emitterTravel = Offset.Zero
+                                emitterDrag = null
+                                val live = controller.projectState.value
+                                val item = live.selectedOverlayItem()?.second
+                                val g = geometryNow
+                                particleSelected = item?.type == OverlayType.PARTICLES && activeTool != DesktopToolTab.RELIGHT
+                                if (particleSelected && item != null && g.isUsable) {
+                                    emitterDrag = controller.particleEmitterHandles(g.canvasW, g.canvasH, live)
+                                        .firstOrNull { it.itemId == item.id }
+                                        ?.let { item.id to Offset(it.x, it.y) }
+                                    if (emitterDrag != null && live.isPlaying) controller.stopPlayback()
+                                }
+                            },
+                            onDragEnd = { emitterDrag = null },
+                            onDragCancel = { emitterDrag = null }
+                        ) { change, dragAmount ->
+                            val drag = emitterDrag
+                            if (drag != null) {
+                                change.consume()
+                                emitterTravel += dragAmount
+                                val g = geometryNow
+                                val target = drag.second + emitterTravel / g.scale
+                                controller.moveParticleEmitterTo(drag.first, target.x, target.y, g.canvasW, g.canvasH)
+                                return@detectDragGestures
+                            }
                             val sel = state.selection
-                            if (sel is SelectionTarget.OverlayItemTarget && activeTool != DesktopToolTab.RELIGHT) {
+                            // An emitter off screen at the playhead is not moved blind; the drag can still pan.
+                            if (sel is SelectionTarget.OverlayItemTarget && activeTool != DesktopToolTab.RELIGHT && !particleSelected) {
                                 val item = state.selectedOverlayItem()?.second ?: return@detectDragGestures
                                 change.consume()
                                 val localMs = (state.playheadMs - item.startMs).coerceIn(0L, state.effectiveDurationMs(item))
@@ -194,9 +294,9 @@ fun DesktopPreviewViewport(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                if (currentFrame != null) {
+                if (frame != null) {
                     Image(
-                        bitmap = currentFrame!!,
+                        bitmap = frame.image,
                         contentDescription = "Preview do Vídeo",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
@@ -234,9 +334,23 @@ fun DesktopPreviewViewport(
                     }
                 }
 
-                // Floating quick delete pill for selected overlay item (text/sticker/video)
+                // Particle emitters (handles, tracked path, tracking ring) while the Partículas tool is open. Placed
+                // before the delete pill so the pill stays clickable over the full-size handle layer.
+                if (activeTool == DesktopToolTab.PARTICLES && frame != null && !pick.active) {
+                    ParticleEmitterOverlay(
+                        controller = controller,
+                        state = overlayState,
+                        geometry = geometry,
+                        zoom = previewZoom,
+                        job = particleJob,
+                        interactive = true,
+                        trackSeed = trackSeedPx
+                    )
+                }
+
+                // Floating quick delete pill for selected overlay item (text/sticker/video/particles)
                 val selectedOverlayPair = state.selectedOverlayItem()
-                if (selectedOverlayPair != null && activeTool != DesktopToolTab.RELIGHT) {
+                if (selectedOverlayPair != null && activeTool != DesktopToolTab.RELIGHT && !pick.active) {
                     val (selTrack, selOverlay) = selectedOverlayPair
                     Row(
                         modifier = Modifier
@@ -257,7 +371,7 @@ fun DesktopPreviewViewport(
                             modifier = Modifier.size(13.dp)
                         )
                         Text(
-                            text = if (selOverlay.type == com.edipro.videoeditor.model.OverlayType.TEXT) "Excluir Texto" else "Excluir Camada",
+                            text = "Excluir ${controller.overlayItemKindLabel(selOverlay)}",
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -265,54 +379,80 @@ fun DesktopPreviewViewport(
                     }
                 }
 
-                // Interactive draggable 3D Light Bulbs when Relight panel is open
+                // Interactive draggable 3D Light Bulbs when Relight panel is open, where the light really falls
                 if (activeTool == DesktopToolTab.RELIGHT && relightUi.showLightHandlesOnPreview && activeRelight != null && activeRelight.enabled) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        for (light in activeRelight.lights) {
-                            if (!light.enabled) continue
-                            val pose = light.evaluateAt(activeVisualLocalMs)
-                            val cx = pose.x * size.width
-                            val cy = pose.y * size.height
-                            val c = Color(light.colorArgb)
-                            val isSel = light.id == (relightUi.selectedLightId ?: activeRelight.lights.firstOrNull()?.id)
-                            drawCircle(c.copy(alpha = 0.22f), radius = if (isSel) 28f else 20f, center = Offset(cx, cy))
-                            drawCircle(Color.White, radius = if (isSel) 11f else 8f, center = Offset(cx, cy))
-                            drawCircle(c, radius = if (isSel) 8f else 6f, center = Offset(cx, cy))
+                    RelightBulbOverlay(
+                        controller = controller,
+                        state = state,
+                        lights = activeRelight.lights,
+                        localMs = activeVisualLocalMs,
+                        selectedId = relightUi.selectedLightId,
+                        geometry = geometry,
+                        placements = framePlacements,
+                        frameSizes = frameSizes,
+                        zoom = previewZoom
+                    )
+                }
+
+                // Pick mode of "Travar em mão ou objeto": top-most, so it takes every click.
+                if (pick.active) {
+                    ParticlePickOverlay(
+                        controller = controller,
+                        pick = pick,
+                        handsUi = handsUi,
+                        hands = pickHands,
+                        emitter = pickEmitter,
+                        geometry = geometry,
+                        placements = framePlacements,
+                        zoom = previewZoom,
+                        pointer = pickPointer,
+                        onPicked = { nx, ny ->
+                            pick.itemId?.let { trackSeed = TrackSeed(it, nx, ny, overlayState.playheadMs) }
+                        }
+                    )
+                }
+            }
+
+            // Pick-mode hint and tracking progress: at stage level, so they keep their size when the frame is zoomed,
+            // centred on the frame on screen: in the stage margin beside it when there is room, else on its top or
+            // bottom edge (the hint where it covers fewer of the hands, the progress at the bottom, clear of the delete
+            // pill).
+            if (pick.active || particleJob.isTracking) {
+                val density = LocalDensity.current
+                val padX = with(density) { 18.dp.toPx() }
+                val padY = with(density) { 12.dp.toPx() }
+                val contentW = stageSize.width - 2f * padX
+                val contentH = stageSize.height - 2f * padY
+                val frameRect = frameRectOnStage(
+                    contentW, contentH, viewportSize.width.toFloat(), viewportSize.height.toFloat(), previewZoom, previewPanX, previewPanY
+                )
+                val stageBounds = Rect(-padX, -padY, contentW + padX, contentH + padY)
+                // The zoom control at the top left of the stage (4 dp in from its corner).
+                val zoomPill = with(density) {
+                    Rect(Offset(4.dp.toPx() - padX, 4.dp.toPx() - padY), Size(zoomPillSize.width.toFloat(), zoomPillSize.height.toFloat()))
+                }
+                // What the pick hint should leave clear when it has to sit on the picture: the hands (fingertips and
+                // wrists count twice) and the emitter, in px of the stage.
+                val keepClear = if (pick.active && geometry.isUsable) buildList {
+                    fun onStage(x: Float, y: Float): Offset {
+                        val v = geometry.toView(x, y)
+                        return Offset(frameRect.left + v.x * previewZoom, frameRect.top + v.y * previewZoom)
+                    }
+                    for (h in pickHands) {
+                        for (i in 0 until HandTrackMath.LANDMARK_COUNT) {
+                            val p = onStage(h.landmarksPx[2 * i], h.landmarksPx[2 * i + 1])
+                            add(p)
+                            if (i % 4 == 0) add(p)
                         }
                     }
-
-                    // Transparent drag layer for bulbs
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(activeRelight.lights, viewportSize, activeVisualLocalMs) {
-                                var draggedLightId: String? = null
-                                detectDragGestures(
-                                    onDragStart = { start ->
-                                        val w = viewportSize.width.coerceAtLeast(1).toFloat()
-                                        val h = viewportSize.height.coerceAtLeast(1).toFloat()
-                                        val hit = activeRelight.lights.minByOrNull { l ->
-                                            val p = l.evaluateAt(activeVisualLocalMs)
-                                            val dx = p.x * w - start.x
-                                            val dy = p.y * h - start.y
-                                            dx * dx + dy * dy
-                                        }
-                                        if (hit != null) {
-                                            draggedLightId = hit.id
-                                            controller.selectRelightLight(hit.id)
-                                        }
-                                    },
-                                    onDrag = { change, _ ->
-                                        val id = draggedLightId ?: return@detectDragGestures
-                                        change.consume()
-                                        val nx = (change.position.x / viewportSize.width.coerceAtLeast(1).toFloat()).coerceIn(0.02f, 0.98f)
-                                        val ny = (change.position.y / viewportSize.height.coerceAtLeast(1).toFloat()).coerceIn(0.02f, 0.98f)
-                                        controller.moveRelightLight(id, nx, ny)
-                                    },
-                                    onDragEnd = { draggedLightId = null }
-                                )
-                            }
-                    )
+                    pickEmitter?.let { add(onStage(it.x, it.y)) }
+                } else emptyList()
+                PillOverFrame(frame = frameRect, bounds = stageBounds, preferBottom = !pick.active, avoid = zoomPill, keepClear = keepClear) {
+                    if (pick.active) {
+                        ParticlePickHintPill(controller, pick, handsUi)
+                    } else {
+                        ParticleTrackingPill(particleJob, onCancel = { controller.cancelParticleTracking() })
+                    }
                 }
             }
 
@@ -340,6 +480,7 @@ fun DesktopPreviewViewport(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(4.dp)
+                    .onSizeChanged { zoomPillSize = it }
                     .clip(RoundedCornerShape(12.dp))
                     .background(ZorinColors.BgPanel.copy(alpha = 0.92f))
                     .padding(horizontal = 6.dp, vertical = 4.dp),
@@ -466,6 +607,12 @@ fun DesktopPreviewViewport(
         }
     }
 }
+
+/** What one preview render draws: [key] changes whenever the frame must be drawn again. */
+private data class PreviewRenderRequest(val key: Any, val state: ProjectState, val tier: Int, val compareOriginal: Boolean)
+
+/** The pick click that started a tracking job: where the particle will stick (canvas 0..1) at project time [timeMs]. */
+private data class TrackSeed(val emitterId: String, val nx: Float, val ny: Float, val timeMs: Long)
 
 @Composable
 private fun TransportIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, description: String, onClick: () -> Unit) {

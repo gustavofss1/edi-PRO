@@ -4,6 +4,10 @@ import com.edipro.desktop.ai.AiWorkerRequest
 import com.edipro.desktop.ai.DesktopAiWorkerClient
 import com.edipro.desktop.ai.DesktopAiWorkerMain
 import com.edipro.desktop.ai.DesktopModelManager
+import com.edipro.desktop.ai.DesktopParticleTracker
+import com.edipro.desktop.ai.DetectedHand
+import com.edipro.desktop.ai.ParticleTrackModeHint
+import com.edipro.desktop.ai.ParticleTrackRequest
 import com.edipro.desktop.media.DesktopAudioPreviewPlayer
 import com.edipro.desktop.media.DesktopClipPlaybackFx
 import com.edipro.desktop.media.DesktopExtraExportEngine
@@ -12,10 +16,14 @@ import com.edipro.desktop.media.DesktopLutLibrary
 import com.edipro.desktop.media.MediaProbeResult
 import com.edipro.desktop.media.DesktopMediaEngine
 import com.edipro.desktop.media.DesktopVideoExportEngine
+import com.edipro.desktop.media.RenderedLayerPlacement
 import com.edipro.desktop.platform.DesktopPaths
 import com.edipro.desktop.platform.DesktopProjectRepository
 import com.edipro.desktop.platform.SystemMemoryInspector
 import com.edipro.desktop.platform.ZorinFileDialogs
+import com.edipro.videoeditor.ai.HandTrackMath
+import com.edipro.videoeditor.ai.ParticleTrackResolver
+import com.edipro.videoeditor.ai.PickedTarget
 import com.edipro.videoeditor.data.FreezeFrameHelper
 import com.edipro.videoeditor.model.*
 import kotlinx.coroutines.CancellationException
@@ -27,12 +35,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.UUID
+import javax.imageio.ImageIO
+import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 enum class DesktopScreenMode {
     PROJECTS_HOME,
@@ -72,6 +88,7 @@ enum class DesktopToolTab(val label: String) {
     STEMS("4 Faixas"),
     CUTOUT("Fundo IA"),
     RELIGHT("Luz 3D"),
+    PARTICLES("Partículas"),
     CAPTIONS("Legendas"),
     SMART_CUT("Corte IA"),
     ENHANCE("Qualidade"),
@@ -96,8 +113,162 @@ data class DesktopTransformTarget(
     val clipDurationMs: Long,
     val localTimeMs: Long,
     val transform: ClipTransformData,
-    val evaluated: EvaluatedTransform
+    val evaluated: EvaluatedTransform,
+    /** A particle emitter: no picture, so no crop, mirror or 90° turns. */
+    val isParticles: Boolean = false
 )
+
+// -----------------------------------------------------------------------------
+// Efeitos especiais · Partículas: UI state shared by the inspector, the preview and the timeline
+// -----------------------------------------------------------------------------
+
+/**
+ * Pick mode of "Travar em mão/objeto": while [active], the next click on the preview chooses what emitter
+ * [itemId] (on track [trackId]) will follow. [resolving] is true between the click and the start of the
+ * tracking job, while the clip under the click is worked out. [missNote] explains why the last click found
+ * nothing to follow; pick mode stays open so the user can click again.
+ */
+data class ParticlePickUiState(
+    val active: Boolean = false,
+    val trackId: String? = null,
+    val itemId: String? = null,
+    val resolving: Boolean = false,
+    val missNote: String? = null
+)
+
+/** Hands found in one clip shown at the playhead (main clip or overlay media); landmarks in raw source uv. */
+data class ParticleLayerHands(
+    val layerId: String,
+    val isOverlay: Boolean,
+    val uri: String,
+    val sourceTimeMs: Long,
+    val hands: List<DetectedHand>
+)
+
+/**
+ * Hand detection that runs while pick mode is open, so the preview can show what was recognised before the
+ * click. It runs again (debounced) whenever the frame at the playhead changes and pauses during playback.
+ */
+data class ParticleHandDetectUiState(
+    val searching: Boolean = false,
+    /** Project time the results belong to; -1 before the first search. */
+    val projectTimeMs: Long = -1L,
+    val layers: List<ParticleLayerHands> = emptyList(),
+    /** Why there is nothing to show (no hand, no clip, an error); null while searching or when hands were found. */
+    val message: String? = null
+) {
+    val handsByLayer: Map<String, List<DetectedHand>> get() = layers.associate { it.layerId to it.hands }
+    val handCount: Int get() = layers.sumOf { it.hands.size }
+}
+
+/** A detected hand mapped onto the preview canvas ([DesktopEditorController.particleHandsOnCanvas]). */
+class ParticleCanvasHand(
+    val layerId: String,
+    val isOverlay: Boolean,
+    val score: Float,
+    val isRight: Boolean?,
+    /** The 21 MediaPipe landmarks in canvas px: x0, y0, x1, y1, … (42 values). */
+    val landmarksPx: FloatArray,
+    val palmX: Float,
+    val palmY: Float,
+    /** Hand length in canvas px (about twice the palm length). */
+    val sizePx: Float
+)
+
+/** What the pointer is over in pick mode: a fingertip or the palm of a detected hand, in canvas px. */
+data class ParticleHandHover(val handIndex: Int, val anchor: ParticleAnchor, val x: Float, val y: Float) {
+    /** Name for the hint pill: "ponta do indicador", "palma", … */
+    val label: String get() = anchor.label.lowercase(Locale.forLanguageTag("pt-BR"))
+}
+
+/** Tracking job of "Travar em mão/objeto". It runs in the AI job slot shared with the other AI tools. */
+data class ParticleTrackUiState(
+    val isTracking: Boolean = false,
+    val progress: Float = 0f,
+    val stage: String = "",
+    /** The emitter the job was started for (captured at the click; the result is stored on it). */
+    val emitterId: String? = null,
+    val lastError: String? = null,
+    /** Title of the last successful track, e.g. "Preso na mão · ponta do indicador". */
+    val lastResult: String? = null
+)
+
+/** A particle emitter as the preview draws it: position now (canvas px) and its look. */
+data class ParticleEmitterHandle(
+    val trackId: String,
+    val itemId: String,
+    val type: ParticleType,
+    val colorArgb: Long,
+    val x: Float,
+    val y: Float,
+    val scale: Float,
+    val rotationDeg: Float,
+    /** Radius of the emission area, canvas px. */
+    val areaRadiusPx: Float,
+    val tracked: Boolean,
+    /** Tracked, and the followed object is on screen now: the handle sits on it (plus the nudge). */
+    val onTarget: Boolean,
+    val selected: Boolean
+)
+
+/** pt-BR status of a track for the inspector chip: "Preso na mão · ponta do indicador" and a detail line. */
+data class ParticleTrackSummary(val title: String, val detail: String)
+
+/**
+ * What the controller needs from the tracking service. The app uses [DesktopParticleTracker]; tests and the
+ * screenshot harness pass a fake.
+ */
+interface ParticleTrackingService {
+    suspend fun track(req: ParticleTrackRequest, onProgress: (Float, String) -> Unit): Result<ParticleTrackData>
+    suspend fun detectHands(sourceFilePath: String, isVideo: Boolean, sourceMs: Long): Result<List<DetectedHand>>
+}
+
+private class DesktopParticleTrackingService(private val tracker: DesktopParticleTracker) : ParticleTrackingService {
+    override suspend fun track(req: ParticleTrackRequest, onProgress: (Float, String) -> Unit): Result<ParticleTrackData> =
+        tracker.track(req, onProgress)
+
+    override suspend fun detectHands(sourceFilePath: String, isVideo: Boolean, sourceMs: Long): Result<List<DetectedHand>> =
+        tracker.detectHands(sourceFilePath, isVideo, sourceMs)
+}
+
+/**
+ * Canvas px of relight light position ([lightX], [lightY]) (oriented-image coordinates of the Luz 3D renderer)
+ * on a layer drawn with [placement].
+ */
+fun relightLightToCanvasPx(lightX: Float, lightY: Float, placement: ClipPlacement): Pair<Float, Float> {
+    val o = placement.oriented
+    val (uo, vo) = ClipPlacementMath.orientedUvFromLightXY(lightX.toDouble(), lightY.toDouble(), o.orientedW, o.orientedH)
+    val (x, y) = placement.canvasPxOfOrientedUv(uo, vo)
+    return x.toFloat() to y.toFloat()
+}
+
+/** Inverse of [relightLightToCanvasPx]: the light x/y under canvas point ([canvasX], [canvasY]); null if collapsed. */
+fun relightLightFromCanvasPx(canvasX: Float, canvasY: Float, placement: ClipPlacement): Pair<Float, Float>? {
+    val o = placement.oriented
+    val (uo, vo) = placement.canvasPxToOrientedUvUnbounded(canvasX.toDouble(), canvasY.toDouble()) ?: return null
+    val (lx, ly) = ClipPlacementMath.lightXYFromOrientedUv(uo, vo, o.orientedW, o.orientedH)
+    if (!lx.isFinite() || !ly.isFinite()) return null
+    return lx.toFloat() to ly.toFloat()
+}
+
+/**
+ * [relightLightToCanvasPx] through what the compositor rendered, in a [canvasW]×[canvasH] canvas (the snapshot may
+ * come from a render of another size: positions are scaled).
+ */
+fun relightLightToCanvasPx(lightX: Float, lightY: Float, layer: RenderedLayerPlacement, canvasW: Int, canvasH: Int): Pair<Float, Float> {
+    val (x, y) = relightLightToCanvasPx(lightX, lightY, layer.placement)
+    return x * canvasW / layer.placement.canvasW.coerceAtLeast(1) to y * canvasH / layer.placement.canvasH.coerceAtLeast(1)
+}
+
+/** [relightLightFromCanvasPx] through what the compositor rendered, for a point of a [canvasW]×[canvasH] canvas. */
+fun relightLightFromCanvasPx(canvasX: Float, canvasY: Float, layer: RenderedLayerPlacement, canvasW: Int, canvasH: Int): Pair<Float, Float>? {
+    if (canvasW <= 0 || canvasH <= 0) return null
+    return relightLightFromCanvasPx(
+        canvasX * layer.placement.canvasW / canvasW,
+        canvasY * layer.placement.canvasH / canvasH,
+        layer.placement
+    )
+}
 
 /**
  * Complete reactive Desktop Studio state controller for EdiPRO on Zorin OS.
@@ -106,11 +277,40 @@ data class DesktopTransformTarget(
  */
 class DesktopEditorController(
     val repository: DesktopProjectRepository = DesktopProjectRepository(),
-    val models: DesktopModelManager = DesktopModelManager()
+    val models: DesktopModelManager = DesktopModelManager(),
+    /** Tracking service for "Travar em mão/objeto"; null = the real [DesktopParticleTracker]. */
+    particleTracking: ParticleTrackingService? = null
 ) {
     companion object {
         const val AUTO_CAPTIONS_TRACK_ID = "layer-auto-captions"
         private const val MAX_UNDO = 40
+
+        /** A particle layer is not bound to media: it can be trimmed out to 10 minutes. */
+        const val PARTICLE_SOURCE_DURATION_MS = 600_000L
+        const val PARTICLE_DEFAULT_DURATION_MS = 5_000L
+        const val PARTICLE_MIN_DURATION_MS = 250L
+        /**
+         * Pick mode searches the frame on screen at once; after a playhead move it waits until the playhead has
+         * rested this long, so stepping or scrubbing through frames does not start (and kill) a worker per frame.
+         */
+        private const val HAND_DETECT_SETTLE_MS = 450L
+        /** Hands found per frame (clip file + source time): coming back to a frame shows them without a new search. */
+        private const val HAND_DETECT_CACHE_FRAMES = 48
+        private const val MAX_HAND_DETECT_LAYERS = 3
+        /** Shown on an emitter whose tracking job was stopped because the emitter was deleted. */
+        const val TRACK_EMITTER_REMOVED = "O rastreamento parou porque a camada saiu do projeto."
+        private const val DETECT_FAILED_MESSAGE = "Não deu para procurar mãos agora. Clique na mão ou no objeto mesmo assim."
+        private const val DETECT_LOW_MEMORY_MESSAGE = "Pouca memória livre para procurar mãos. Clique na mão ou no objeto mesmo assim."
+        private const val TRACK_FAILED_MESSAGE = "O rastreamento falhou. Tente de novo ou clique em outro ponto."
+        private const val TRACK_LOW_MEMORY_MESSAGE = "Faltou memória para rastrear. Feche outros programas e tente de novo."
+        /** Pointer within this share of the hand size from the palm centre = over the palm. */
+        private const val PALM_HOVER_FRACTION = 0.3f
+        /** A pick click within this share of the hand size from the palm centre is a click on the hand. */
+        private const val PICK_ON_HAND_FRACTION = 0.55f
+        private const val TRACK_PATH_MAX_SAMPLES = 400L
+        private const val TRACK_PATH_MIN_STEP_MS = 20L
+        private const val TRACK_PATH_MAX_STEP_MS = 250L
+        private const val PICK_ALPHA_GRID_PX = 256
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -218,6 +418,66 @@ class DesktopEditorController(
     private var bannerJob: Job? = null
     private var updateJob: Job? = null
     private var bulkAiJob: Job? = null
+
+    // ---- Efeitos especiais · Partículas: state (declared before init so every code path sees it initialised)
+
+    private val particleTracker: ParticleTrackingService by lazy {
+        particleTracking ?: DesktopParticleTrackingService(DesktopParticleTracker(models))
+    }
+
+    private val _particlePick = MutableStateFlow(ParticlePickUiState())
+    /** Pick mode of "Travar em mão/objeto" (the preview shows the crosshair layer while it is active). */
+    val particlePick: StateFlow<ParticlePickUiState> = _particlePick.asStateFlow()
+
+    private val _particleHands = MutableStateFlow(ParticleHandDetectUiState())
+    /** Hands recognised in the frame at the playhead while pick mode is open. */
+    val particleHands: StateFlow<ParticleHandDetectUiState> = _particleHands.asStateFlow()
+
+    private val _particleTrack = MutableStateFlow(ParticleTrackUiState())
+    /** The tracking job started by the last pick click. */
+    val particleTrack: StateFlow<ParticleTrackUiState> = _particleTrack.asStateFlow()
+
+    private val _mediaFrameSizes = MutableStateFlow<Map<String, Pair<Int, Int>>>(emptyMap())
+    /**
+     * Frame size per media uri as the compositor decodes it (auto-rotated; video probed at up to 640 px, so only the
+     * aspect ratio is exact), learned while picking. The preview helpers use it when the compositor's placements do
+     * not list a layer.
+     */
+    val mediaFrameSizes: StateFlow<Map<String, Pair<Int, Int>>> = _mediaFrameSizes.asStateFlow()
+
+    private var handDetectJob: Job? = null
+    private var pickResolveJob: Job? = null
+    private var particleTrackJob: Job? = null
+    /** Bumped for every tracking job and cancel: a superseded job never touches the state. */
+    @Volatile
+    private var particleTrackSeq = 0L
+    private var lastParticleType: ParticleType = ParticleType.ENERGY
+
+    private class ParticlePathCache(
+        val mainClips: List<MainClip>,
+        val overlayTracks: List<OverlayTrack>,
+        val projectSpeed: SpeedAutomation,
+        val canvasBackground: CanvasBackgroundConfig,
+        val itemId: String,
+        val canvasW: Int,
+        val canvasH: Int,
+        val path: List<FloatArray>
+    )
+
+    @Volatile
+    private var particlePathCache: ParticlePathCache? = null
+
+    /** Per-uri alpha grids of photos with transparency, for pick clicks ([pickAlphaAt]). */
+    private val pickAlphaMaps = java.util.concurrent.ConcurrentHashMap<String, PickAlphaMap>()
+
+    /** Hands found per frame ([handDetectKey]), most recent last; only successful searches are kept. */
+    private val handDetectCache = object : LinkedHashMap<String, List<DetectedHand>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<DetectedHand>>?): Boolean =
+            size > HAND_DETECT_CACHE_FRAMES
+    }
+
+    /** Uris whose frame size is being (or was) probed in the background for the preview helpers. */
+    private val frameSizeProbes: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     init {
         refreshSavedProjects()
@@ -347,6 +607,7 @@ class DesktopEditorController(
 
     fun shutdown() {
         stopPlayback()
+        cancelParticleTargetPick()
         activeAiJob?.cancel()
         exportJob?.cancel()
         if (_screenMode.value == DesktopScreenMode.EDITOR) {
@@ -372,6 +633,7 @@ class DesktopEditorController(
     }
 
     fun selectTool(tool: DesktopToolTab) {
+        if (tool != DesktopToolTab.PARTICLES) cancelParticleTargetPick()
         _activeTool.value = tool
         refreshAllModelStatuses()
     }
@@ -466,6 +728,7 @@ class DesktopEditorController(
 
     fun createNewProject(name: String = "", aspectRatio: AspectRatioPreset = AspectRatioPreset.LANDSCAPE_16_9) {
         stopPlayback()
+        resetParticleSession()
         undoStack.clear()
         redoStack.clear()
         updateUndoFlags()
@@ -496,6 +759,7 @@ class DesktopEditorController(
         scope.launch(Dispatchers.IO) {
             val loaded = repository.loadProject(projectId)
             if (loaded != null) {
+                resetParticleSession()
                 undoStack.clear()
                 redoStack.clear()
                 updateUndoFlags()
@@ -515,6 +779,7 @@ class DesktopEditorController(
 
     fun returnToProjectsHome() {
         stopPlayback()
+        resetParticleSession()
         val snap = _projectState.value.copy(isPlaying = false)
         val binSnap = _mediaBin.value
         _screenMode.value = DesktopScreenMode.PROJECTS_HOME
@@ -604,6 +869,7 @@ class DesktopEditorController(
             res.fold(
                 onSuccess = { imported ->
                     _savedProjects.value = repository.listProjects()
+                    resetParticleSession()
                     undoStack.clear()
                     redoStack.clear()
                     updateUndoFlags()
@@ -657,18 +923,22 @@ class DesktopEditorController(
     fun undo() {
         if (undoStack.isEmpty()) return
         stopPlayback()
+        cancelParticleTargetPick()
         redoStack.addLast(_projectState.value.copy(isPlaying = false))
         _projectState.value = undoStack.removeLast()
         updateUndoFlags()
+        if (cancelTrackOfRemovedEmitter()) notifyUser("Rastreamento cancelado: a camada de partículas saiu do projeto.")
         scheduleAutoSave()
     }
 
     fun redo() {
         if (redoStack.isEmpty()) return
         stopPlayback()
+        cancelParticleTargetPick()
         undoStack.addLast(_projectState.value.copy(isPlaying = false))
         _projectState.value = redoStack.removeLast()
         updateUndoFlags()
+        if (cancelTrackOfRemovedEmitter()) notifyUser("Rastreamento cancelado: a camada de partículas saiu do projeto.")
         scheduleAutoSave()
     }
 
@@ -740,6 +1010,7 @@ class DesktopEditorController(
 
     fun setSelection(target: SelectionTarget) {
         _projectState.update { it.copy(selection = target) }
+        revalidateParticlePick()
     }
 
     fun setAspectRatio(preset: AspectRatioPreset) {
@@ -1171,7 +1442,13 @@ class DesktopEditorController(
             if (sel is SelectionTarget.OverlayItemTarget) {
                 val found = st.selectedOverlayItem() ?: return@launch
                 val (track, item) = found
-                val uri = item.uriString ?: return@launch
+                val uri = item.uriString ?: run {
+                    notifyUser(
+                        if (item.type == OverlayType.PARTICLES) "Partículas não têm quadro para congelar."
+                        else "Congelar funciona em vídeos e fotos."
+                    )
+                    return@launch
+                }
                 val localOut = (t - item.startMs).coerceAtLeast(0L)
                 val srcOff = if (item.type == OverlayType.VIDEO) {
                     ReversePlaybackMath.sourceOffsetMs(
@@ -1292,7 +1569,7 @@ class DesktopEditorController(
                     commitMutation { st ->
                         st.copy(mainClips = st.mainClips.filterNot { it.id == sel.clipId }, selection = SelectionTarget.None)
                     }
-                    "Clipe principal"
+                    "Clipe principal excluído."
                 }
             }
             is SelectionTarget.AudioClipTarget -> {
@@ -1301,7 +1578,7 @@ class DesktopEditorController(
                     commitMutation { st ->
                         st.copy(audioClips = st.audioClips.filterNot { it.id == sel.clipId }, selection = SelectionTarget.None)
                     }
-                    "Áudio"
+                    "Áudio excluído."
                 }
             }
             is SelectionTarget.OverlayItemTarget -> {
@@ -1318,7 +1595,7 @@ class DesktopEditorController(
                             selection = SelectionTarget.None
                         )
                     }
-                    if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+                    deletedOverlayMessage(targetItem)
                 }
             }
             SelectionTarget.None,
@@ -1337,12 +1614,14 @@ class DesktopEditorController(
                             selection = SelectionTarget.None
                         )
                     }
-                    "Texto"
+                    "Texto excluído."
                 } else null
             }
         }
+        revalidateParticlePick()
+        val trackStopped = cancelTrackOfRemovedEmitter()
         if (label != null) {
-            notifyUser("$label excluído.")
+            notifyUser(if (trackStopped) "$label O rastreamento foi cancelado." else label)
         }
     }
 
@@ -1368,8 +1647,9 @@ class DesktopEditorController(
             }
             st.copy(overlayTracks = updatedTracks, selection = clearedSel)
         }
-        val label = if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
-        notifyUser("$label excluído.")
+        revalidateParticlePick()
+        val trackStopped = cancelTrackOfRemovedEmitter()
+        notifyUser(deletedOverlayMessage(targetItem) + if (trackStopped) " O rastreamento foi cancelado." else "")
     }
 
     fun duplicateSelected() {
@@ -1391,7 +1671,12 @@ class DesktopEditorController(
             is SelectionTarget.OverlayItemTarget -> commitMutation { st ->
                 val found = st.selectedOverlayItem() ?: return@commitMutation st
                 val (track, item) = found
-                val copy = item.copy(id = UUID.randomUUID().toString(), startMs = st.effectiveEndMs(item))
+                val copy = item.copy(
+                    id = UUID.randomUUID().toString(),
+                    startMs = st.effectiveEndMs(item),
+                    // A copied emitter gets its own randomness, so the two layers do not move in lockstep.
+                    particles = item.particles?.let { it.copy(seed = newParticleSeed(avoid = it.seed)) }
+                )
                 st.copy(
                     overlayTracks = st.overlayTracks.map { tr ->
                         if (tr.id == track.id) tr.copy(items = tr.items + copy) else tr
@@ -1419,8 +1704,17 @@ class DesktopEditorController(
         }
     }
 
-    fun updateOverlayTransform(trackId: String, itemId: String, offsetX: Float? = null, offsetY: Float? = null, scale: Float? = null, rotation: Float? = null, opacity: Float? = null) {
-        commitMutation(recordUndo = false) { st ->
+    fun updateOverlayTransform(
+        trackId: String,
+        itemId: String,
+        offsetX: Float? = null,
+        offsetY: Float? = null,
+        scale: Float? = null,
+        rotation: Float? = null,
+        opacity: Float? = null,
+        recordUndo: Boolean = false
+    ) {
+        commitMutation(recordUndo = recordUndo) { st ->
             st.copy(overlayTracks = st.overlayTracks.map { tr ->
                 if (tr.id == trackId) tr.copy(items = tr.items.map { it ->
                     if (it.id == itemId) {
@@ -1634,7 +1928,7 @@ class DesktopEditorController(
             val isVideo = item.type == OverlayType.VIDEO
             return DesktopClipFunctionsTarget(
                 id = item.id,
-                label = "Camada: ${item.displayName}",
+                label = "${overlayTargetPrefix(item)}: ${item.displayName}",
                 kind = ClipFunctionsTargetKind.OVERLAY,
                 canReverse = isVideo,
                 hasAudio = isVideo,
@@ -1776,7 +2070,7 @@ class DesktopEditorController(
     }
 
     fun resolveColorTarget(st: ProjectState = _projectState.value): DesktopColorTarget? {
-        st.selectedOverlayItem()?.second?.takeIf { it.type != OverlayType.TEXT }?.let { item ->
+        st.selectedOverlayItem()?.second?.takeIf { it.hasColorManagedPicture() }?.let { item ->
             return DesktopColorTarget("Camada: ${item.displayName}", isOverlay = true, config = item.colorManagement)
         }
         val mainClip = st.selectedMainClip() ?: st.activeMainClipAt(st.playheadMs)?.first ?: st.mainClips.firstOrNull()
@@ -1787,7 +2081,8 @@ class DesktopEditorController(
     fun setSelectedColorManagement(config: ColorManagementConfig, recordUndo: Boolean = true) {
         val st = _projectState.value
         val ovSel = st.selection as? SelectionTarget.OverlayItemTarget
-        if (ovSel != null && st.selectedOverlayItem()?.second?.type != OverlayType.TEXT) {
+        val selectedType = st.selectedOverlayItem()?.second?.type
+        if (ovSel != null && selectedType != OverlayType.TEXT && selectedType != OverlayType.PARTICLES) {
             commitMutation(recordUndo = recordUndo) { cur ->
                 cur.copy(overlayTracks = cur.overlayTracks.map { tr ->
                     if (tr.id == ovSel.trackId) tr.copy(items = tr.items.map { item ->
@@ -1819,7 +2114,7 @@ class DesktopEditorController(
                 },
                 overlayTracks = cur.overlayTracks.map { tr ->
                     tr.copy(items = tr.items.map { item ->
-                        if (item.type != OverlayType.TEXT && matches(item.colorManagement)) {
+                        if (item.hasColorManagedPicture() && matches(item.colorManagement)) {
                             count++; item.copy(colorManagement = config)
                         } else item
                     })
@@ -1881,7 +2176,7 @@ class DesktopEditorController(
         if (ovPair != null) {
             val item = ovPair.second
             return DesktopVisualFxTarget(
-                label = "Camada: ${item.displayName}",
+                label = "${overlayTargetPrefix(item)}: ${item.displayName}",
                 isOverlay = true,
                 videoEffect = item.videoEffect,
                 mask = item.mask,
@@ -1998,7 +2293,7 @@ class DesktopEditorController(
             val localMs = (st.playheadMs - item.startMs).coerceIn(0L, effDur)
             val resolved = item.resolvedTransform()
             return DesktopTransformTarget(
-                label = "Camada: ${item.displayName}",
+                label = "${overlayTargetPrefix(item)}: ${item.displayName}",
                 isOverlay = true,
                 isText = item.type == OverlayType.TEXT,
                 clipId = item.id,
@@ -2007,7 +2302,8 @@ class DesktopEditorController(
                 clipDurationMs = effDur,
                 localTimeMs = localMs,
                 transform = resolved,
-                evaluated = resolved.evaluateAt(localMs)
+                evaluated = resolved.evaluateAt(localMs),
+                isParticles = item.type == OverlayType.PARTICLES
             )
         }
         val mainPair = (st.selection as? SelectionTarget.MainClipTarget)?.let { t ->
@@ -2180,9 +2476,19 @@ class DesktopEditorController(
         notifyUser("Todas as chaves de movimento foram limpas.")
     }
 
+    /**
+     * The one-click presets [target] takes. A particle emitter takes only the fade: the zoom and pan presets are camera
+     * moves on a picture, and their keys (offsets from the frame centre) would throw an emitter to the centre or pull a
+     * tracked one off the point it follows.
+     */
+    fun kenBurnsPresetsFor(target: DesktopTransformTarget): List<KenBurnsPreset> =
+        if (target.isParticles) listOf(KenBurnsPreset.FADE_IN) else KenBurnsPreset.entries
+
     fun applyKenBurnsPreset(preset: KenBurnsPreset) {
-        mutateSelectedTransform(recordUndo = true) { target, cur ->
-            cur.applyKenBurnsPreset(preset, target.clipDurationMs)
+        val target = resolveTransformTarget() ?: return
+        if (preset !in kenBurnsPresetsFor(target)) return
+        mutateSelectedTransform(recordUndo = true) { t, cur ->
+            cur.applyKenBurnsPreset(preset, t.clipDurationMs)
         }
         notifyUser("Preset '${preset.label}' aplicado com chaves automáticas!")
     }
@@ -2362,6 +2668,18 @@ class DesktopEditorController(
                     )
                 } else DesktopKeyframeStatus(false, "Chave", false, 0)
             }
+            // Particle keys are the emitter's motion keys (position, size, rotation, opacity).
+            DesktopToolTab.PARTICLES -> {
+                val target = selectedParticleEmitter(st)?.let { resolveTransformTarget(st) }
+                if (target != null) {
+                    DesktopKeyframeStatus(
+                        supported = true,
+                        label = "Partícula",
+                        hasKeyframeHere = target.transform.hasKeyframeAt(target.localTimeMs),
+                        count = target.transform.keyframes.size
+                    )
+                } else DesktopKeyframeStatus(false, "Chave", false, 0)
+            }
             else -> DesktopKeyframeStatus(false, "Chave", false, 0)
         }
     }
@@ -2391,7 +2709,11 @@ class DesktopEditorController(
                 }
             }
             DesktopToolTab.TRANSFORM -> toggleTransformKeyframeAtPlayhead()
-            else -> notifyUser("Abra Transformar, Volume, Velocidade ou Luz 3D para adicionar chaves (◆).")
+            DesktopToolTab.PARTICLES -> {
+                if (selectedParticleEmitter() != null) toggleTransformKeyframeAtPlayhead()
+                else notifyUser("Selecione uma camada de partículas para adicionar chaves (◆).")
+            }
+            else -> notifyUser("Abra Transformar, Partículas, Volume, Velocidade ou Luz 3D para adicionar chaves (◆).")
         }
     }
 
@@ -2506,6 +2828,10 @@ class DesktopEditorController(
         _smartCutState.update { it.copy(isAnalyzing = false, stageText = "Cancelado") }
         _enhanceState.update { it.copy(isProcessing = false, stageText = "Cancelado") }
         _reframeState.update { it.copy(isTracking = false, stageText = "Cancelado") }
+        particleTrackSeq++
+        particleTrackJob = null
+        // Only a running track is marked cancelled: a finished one keeps its result and error.
+        _particleTrack.update { if (it.isTracking) it.copy(isTracking = false, stage = "Cancelado") else it }
         notifyUser("Processamento de IA cancelado.")
     }
 
@@ -2875,9 +3201,10 @@ class DesktopEditorController(
         }
     }
 
+    /** Moves a light (the preview's bulb drag). The calls of one drag make one undo step. */
     fun moveRelightLight(lightId: String, normX: Float, normY: Float) {
         val localMs = resolveActiveVisualLocalMs()
-        mutateActiveRelight(recordUndo = false) { cur ->
+        mutateActiveRelight(recordUndo = shouldRecordClipFunctionsUndo("relight:$lightId:move")) { cur ->
             cur.copy(lights = cur.lights.map { l ->
                 if (l.id == lightId) {
                     val nx = normX.coerceIn(0.02f, 0.98f)
@@ -3830,5 +4157,977 @@ class DesktopEditorController(
             )
         }
         refreshAllModelStatuses()
+    }
+
+    // -------------------------------------------------------------------------
+    // Efeitos especiais · Partículas (emitters, "Travar em mão/objeto", preview helpers)
+    // -------------------------------------------------------------------------
+
+    /** The selected timeline item when it is a particle emitter. */
+    fun selectedParticleEmitter(st: ProjectState = _projectState.value): Pair<OverlayTrack, OverlayItem>? =
+        st.selectedOverlayItem()?.takeIf { it.second.type == OverlayType.PARTICLES }
+
+    /** Every particle layer of the project, in track order. */
+    fun particleEmitters(st: ProjectState = _projectState.value): List<Pair<OverlayTrack, OverlayItem>> =
+        st.overlayTracks.flatMap { tr -> tr.items.filter { it.type == OverlayType.PARTICLES }.map { tr to it } }
+
+    /** Type that "Adicionar partícula no cursor" and the timeline button add: the selected emitter's, else the last one used. */
+    fun preferredParticleType(st: ProjectState = _projectState.value): ParticleType =
+        selectedParticleEmitter(st)?.second?.particles?.type ?: lastParticleType
+
+    /** "Camada", "Texto" or "Partícula", for labels such as the preview's delete pill. */
+    fun overlayItemKindLabel(item: OverlayItem): String = when (item.type) {
+        OverlayType.TEXT -> "Texto"
+        OverlayType.PARTICLES -> "Partícula"
+        else -> "Camada"
+    }
+
+    private fun overlayTargetPrefix(item: OverlayItem): String =
+        if (item.type == OverlayType.PARTICLES) "Partícula" else "Camada"
+
+    private fun deletedOverlayMessage(item: OverlayItem): String = when (item.type) {
+        OverlayType.TEXT -> "Texto excluído."
+        OverlayType.PARTICLES -> "Partícula excluída."
+        else -> "Camada excluída."
+    }
+
+    /** Video and photo layers have a picture to colour-manage; text and particles do not. */
+    private fun OverlayItem.hasColorManagedPicture(): Boolean = type == OverlayType.VIDEO || type == OverlayType.IMAGE
+
+    private fun newParticleSeed(avoid: Int? = null): Int {
+        var seed: Int
+        do {
+            seed = kotlin.random.Random.nextInt(1, 1_000_000)
+        } while (seed == avoid)
+        return seed
+    }
+
+    private fun findOverlay(st: ProjectState, itemId: String): Pair<OverlayTrack, OverlayItem>? {
+        for (tr in st.overlayTracks) {
+            val item = tr.items.firstOrNull { it.id == itemId } ?: continue
+            return tr to item
+        }
+        return null
+    }
+
+    /** Layer track a new emitter goes to: the selected (visible) layer track, else the first visible one. */
+    private fun particleTargetTrackId(st: ProjectState): String? {
+        fun usable(id: String?): Boolean =
+            id != null && id != AUTO_CAPTIONS_TRACK_ID && st.overlayTracks.any { it.id == id && it.isVisible }
+        val fromSelection = when (val sel = st.selection) {
+            is SelectionTarget.OverlayItemTarget -> sel.trackId
+            is SelectionTarget.TrackOnlyTarget -> (sel.trackRef as? TrackReference.LayerTrack)?.trackId
+            else -> null
+        }
+        if (usable(fromSelection)) return fromSelection
+        return st.overlayTracks.firstOrNull { usable(it.id) }?.id
+    }
+
+    /**
+     * Adds a particle emitter of [type] at the playhead (5 s, centred) on the selected layer track, or the first
+     * one, selects it and opens the Partículas tool.
+     */
+    fun addParticleOverlay(type: ParticleType = preferredParticleType()) {
+        stopPlayback()
+        val item = OverlayItem(
+            type = OverlayType.PARTICLES,
+            uriString = null,
+            displayName = type.label,
+            startMs = _projectState.value.playheadMs,
+            sourceDurationMs = PARTICLE_SOURCE_DURATION_MS,
+            trimStartMs = 0L,
+            trimEndMs = PARTICLE_DEFAULT_DURATION_MS,
+            particles = ParticleEmitterConfig(type = type, seed = newParticleSeed())
+        )
+        commitMutation { st ->
+            val existing = particleTargetTrackId(st)
+            val tracks = if (existing != null) st.overlayTracks
+            else st.overlayTracks + OverlayTrack(name = "Camada ${st.overlayTracks.size + 1}")
+            val targetId = existing ?: tracks.last().id
+            st.copy(
+                overlayTracks = tracks.map { if (it.id == targetId) it.copy(items = it.items + item) else it },
+                selection = SelectionTarget.OverlayItemTarget(targetId, item.id)
+            )
+        }
+        lastParticleType = type
+        cancelParticleTargetPick()
+        _activeTool.value = DesktopToolTab.PARTICLES
+    }
+
+    /** Selects emitter [itemId]; with [revealAtPlayhead] the playhead jumps to its start when it is outside the layer. */
+    fun selectParticleEmitter(itemId: String, revealAtPlayhead: Boolean = false) {
+        val st = _projectState.value
+        val (track, item) = findOverlay(st, itemId)?.takeIf { it.second.type == OverlayType.PARTICLES } ?: return
+        setSelection(SelectionTarget.OverlayItemTarget(track.id, item.id))
+        if (revealAtPlayhead && st.playheadMs !in item.startMs until st.effectiveEndMs(item)) seekTo(item.startMs)
+    }
+
+    private fun mutateParticleItem(itemId: String, recordUndo: Boolean, fn: (OverlayItem) -> OverlayItem) {
+        commitMutation(recordUndo = recordUndo) { st ->
+            st.copy(overlayTracks = st.overlayTracks.map { tr ->
+                if (tr.items.none { it.id == itemId }) tr
+                else tr.copy(items = tr.items.map { if (it.id == itemId && it.type == OverlayType.PARTICLES) fn(it) else it })
+            })
+        }
+    }
+
+    /**
+     * Changes the selected emitter's settings. Slider drags pass a [coalesceKey] (e.g. "amount") so a whole drag is
+     * one undo step; other edits record one step each unless [recordUndo] is false.
+     */
+    fun updateSelectedParticles(
+        recordUndo: Boolean = true,
+        coalesceKey: String? = null,
+        transform: (ParticleEmitterConfig) -> ParticleEmitterConfig
+    ) {
+        val (_, item) = selectedParticleEmitter() ?: return
+        val current = item.particles ?: ParticleEmitterConfig()
+        val next = transform(current).sanitized()
+        if (next == current && item.particles != null) return
+        val record = if (coalesceKey != null) shouldRecordClipFunctionsUndo("particles:${item.id}:$coalesceKey") else recordUndo
+        mutateParticleItem(item.id, record) { it.copy(particles = next) }
+    }
+
+    /** Switches the selected emitter to [type] with that type's look (tracking and timing are kept). */
+    fun setSelectedParticleType(type: ParticleType) {
+        lastParticleType = type
+        val (_, item) = selectedParticleEmitter() ?: return
+        val current = item.particles ?: ParticleEmitterConfig()
+        if (current.type == type && item.particles != null) return
+        mutateParticleItem(item.id, recordUndo = true) {
+            it.copy(
+                particles = current.withType(type),
+                displayName = if (it.displayName == current.type.label) type.label else it.displayName
+            )
+        }
+    }
+
+    /** Length of the selected emitter's layer (a slider drag is one undo step). */
+    fun setSelectedParticleDurationMs(durationMs: Long) {
+        val (_, item) = selectedParticleEmitter() ?: return
+        val maxMs = (item.sourceDurationMs - item.trimStartMs).coerceAtLeast(PARTICLE_MIN_DURATION_MS)
+        val d = durationMs.coerceIn(PARTICLE_MIN_DURATION_MS, maxMs)
+        if (item.trimEndMs - item.trimStartMs == d) return
+        mutateParticleItem(item.id, recordUndo = shouldRecordClipFunctionsUndo("particles:${item.id}:duration")) {
+            it.copy(trimEndMs = it.trimStartMs + d)
+        }
+    }
+
+    /** "Acompanhar tamanho" / "Girar junto" of the selected emitter's track. */
+    fun setSelectedParticleTrackingOptions(followScale: Boolean? = null, followRotation: Boolean? = null) {
+        updateSelectedParticles { c ->
+            val tr = c.tracking ?: return@updateSelectedParticles c
+            c.copy(tracking = tr.copy(followScale = followScale ?: tr.followScale, followRotation = followRotation ?: tr.followRotation))
+        }
+    }
+
+    /**
+     * Drops the selected emitter's track; the emitter stays where it is on screen. Without motion keys, its spot at the
+     * playhead becomes its fixed position; with keys, each key keeps the spot it had on the track (the nudge offsets
+     * of a tracked emitter would otherwise turn into positions from the frame centre and make it jump).
+     */
+    fun removeParticleTracking() {
+        val st = _projectState.value
+        val (_, item) = selectedParticleEmitter(st) ?: return
+        val cfg = item.particles ?: return
+        if (cfg.tracking == null) return
+        if (_particleTrack.value.isTracking && _particleTrack.value.emitterId == item.id) cancelParticleTracking(notify = false)
+        val (w, h) = projectCanvasSize(st)
+        fun spotAt(localMs: Long): Pair<Float, Float> {
+            val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, localMs, w, h, pixelSnap = true)
+            return ((pose.x / w - 0.5f) * 2f).coerceIn(-1f, 1f) to ((pose.y / h - 0.5f) * 2f).coerceIn(-1f, 1f)
+        }
+        val keyed = item.resolvedTransform().hasKeyframes()
+        val keep: Pair<Float, Float>? = if (keyed) null else {
+            val end = st.effectiveEndMs(item)
+            spotAt((if (st.playheadMs in item.startMs until end) st.playheadMs else item.startMs) - item.startMs)
+        }
+        val keySpots: Map<Long, Pair<Float, Float>> =
+            if (keyed) item.transform.keyframes.associate { it.timeMs to spotAt(it.timeMs) } else emptyMap()
+        mutateParticleItem(item.id, recordUndo = true) { cur ->
+            val c = cur.particles ?: return@mutateParticleItem cur
+            val untracked = cur.copy(particles = c.copy(tracking = null))
+            when {
+                keep != null -> untracked.copy(
+                    offsetX = keep.first,
+                    offsetY = keep.second,
+                    transform = untracked.transform.copy(baseOffsetX = keep.first, baseOffsetY = keep.second)
+                )
+                keySpots.isNotEmpty() -> untracked.copy(
+                    transform = untracked.transform.copy(
+                        keyframes = untracked.transform.keyframes.map { k ->
+                            keySpots[k.timeMs]?.let { (x, y) -> k.copy(offsetX = x, offsetY = y) } ?: k
+                        }
+                    )
+                )
+                else -> untracked
+            }
+        }
+        _particleTrack.update { if (it.emitterId == item.id) ParticleTrackUiState() else it }
+        notifyUser("Rastreamento removido.")
+    }
+
+    /** pt-BR status of [tracking] for the inspector: what the emitter is stuck to, and how sure the track is. */
+    fun particleTrackSummary(tracking: ParticleTrackData): ParticleTrackSummary {
+        val ptBr = Locale.forLanguageTag("pt-BR")
+        val title = when (tracking.mode) {
+            ParticleTrackMode.HAND -> "Preso na mão · ${tracking.anchor.label.lowercase(ptBr)}"
+            ParticleTrackMode.OBJECT -> "Preso no objeto"
+        }
+        val pts = tracking.points
+        if (pts.isEmpty()) return ParticleTrackSummary(title, "Sem pontos rastreados")
+        val confidence = (pts.sumOf { it.confidence.coerceIn(0f, 1f).toDouble() } / pts.size * 100.0).roundToInt()
+        val spanMs = (pts.last().sourceTimeMs - pts.first().sourceTimeMs).coerceAtLeast(0L)
+        val seconds = String.format(ptBr, "%.1f", spanMs / 1000.0)
+        val detail = if (spanMs > 0L) "Confiança $confidence% · $seconds s seguidos" else "Confiança $confidence% · quadro parado"
+        return ParticleTrackSummary(title, detail)
+    }
+
+    // ---- Pick mode ("Clique na mão ou objeto")
+
+    /**
+     * Opens pick mode for the selected emitter: the next click on the preview ([completeParticleTargetPick]) chooses
+     * what it follows. Hand detection starts at once, so the preview can highlight the hands it found.
+     */
+    fun beginParticleTargetPick() {
+        val (track, item) = selectedParticleEmitter() ?: run {
+            notifyUser("Selecione uma camada de partículas primeiro.")
+            return
+        }
+        stopPlayback()
+        pickResolveJob?.cancel()
+        _activeTool.value = DesktopToolTab.PARTICLES
+        _particlePick.value = ParticlePickUiState(active = true, trackId = track.id, itemId = item.id)
+        startParticleHandDetection()
+    }
+
+    /** Leaves pick mode (Esc, the pill's "Cancelar", or any change that makes it stale). */
+    fun cancelParticleTargetPick() {
+        pickResolveJob?.cancel()
+        pickResolveJob = null
+        handDetectJob?.cancel()
+        handDetectJob = null
+        if (_particlePick.value != ParticlePickUiState()) _particlePick.value = ParticlePickUiState()
+        if (_particleHands.value != ParticleHandDetectUiState()) _particleHands.value = ParticleHandDetectUiState()
+    }
+
+    /** Pick mode belongs to one emitter: it ends when that emitter is gone or no longer selected. */
+    private fun revalidateParticlePick() {
+        val pick = _particlePick.value
+        if (!pick.active) return
+        val st = _projectState.value
+        val selectedId = (st.selection as? SelectionTarget.OverlayItemTarget)?.itemId
+        val exists = pick.itemId != null && findOverlay(st, pick.itemId)?.second?.type == OverlayType.PARTICLES
+        if (!exists || selectedId != pick.itemId) cancelParticleTargetPick()
+    }
+
+    /** A different project: no pick mode, hand results or tracking job of the previous one may survive. */
+    private fun resetParticleSession() {
+        cancelParticleTargetPick()
+        cancelParticleTracking(notify = false)
+        particlePathCache = null
+        pickAlphaMaps.clear()
+        synchronized(handDetectCache) { handDetectCache.clear() }
+        _particleTrack.value = ParticleTrackUiState()
+    }
+
+    /**
+     * The click of pick mode, at ([nx], [ny]) = position on the preview frame (0..1). [placements] and the canvas
+     * size come from the preview's renderer (`lastRenderedPlacements()`, `lastRenderedCanvasSize()`); without them
+     * the project canvas and the decoded frame sizes are used. A click on a clip starts the tracking job for the
+     * emitter picked when pick mode opened; a click on nothing keeps pick mode open with [ParticlePickUiState.missNote].
+     */
+    fun completeParticleTargetPick(
+        nx: Float,
+        ny: Float,
+        placements: List<RenderedLayerPlacement> = emptyList(),
+        canvasW: Int = 0,
+        canvasH: Int = 0
+    ) {
+        val pick = _particlePick.value
+        if (!pick.active || pick.resolving) return
+        val emitterId = pick.itemId ?: return cancelParticleTargetPick()
+        val st = _projectState.value
+        if (findOverlay(st, emitterId)?.second?.type != OverlayType.PARTICLES) {
+            cancelParticleTargetPick()
+            notifyUser("A camada de partículas não existe mais.")
+            return
+        }
+        val (w, h) = if (canvasW > 0 && canvasH > 0) canvasW to canvasH else projectCanvasSize(st)
+        val x = nx.coerceIn(0f, 1f) * w
+        val y = ny.coerceIn(0f, 1f) * h
+        val t = st.playheadMs
+        val hands = particleHandsOnCanvas(w, h, placements, st)
+        _particlePick.value = pick.copy(resolving = true, missNote = null)
+        pickResolveJob?.cancel()
+        pickResolveJob = scope.launch {
+            val picked = try {
+                withContext(Dispatchers.IO) { resolvePickTarget(st, t, x, y, w, h, placements) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            val now = _particlePick.value
+            if (!now.active || now.itemId != emitterId) return@launch
+            if (picked == null) {
+                _particlePick.value = now.copy(
+                    resolving = false,
+                    missNote = "Aqui não há vídeo nem foto para seguir. Clique sobre a pessoa ou o objeto."
+                )
+                return@launch
+            }
+            // Leave pick mode without cancelling this coroutine, then start the job.
+            pickResolveJob = null
+            handDetectJob?.cancel()
+            handDetectJob = null
+            _particlePick.value = ParticlePickUiState()
+            _particleHands.value = ParticleHandDetectUiState()
+            // A hand track only for a hand of the clip that was hit: a hand of a clip under it (hidden by the clip
+            // on top) would send the tracker looking for a hand that clip does not have.
+            val onHand = particlePickOnHand(x, y, hands.filter { it.layerId == picked.clipId })
+            startParticleTracking(emitterId, picked, if (onHand) ParticleTrackModeHint.HAND else ParticleTrackModeHint.AUTO, st)
+        }
+    }
+
+    private fun resolvePickTarget(
+        st: ProjectState,
+        t: Long,
+        x: Float,
+        y: Float,
+        w: Int,
+        h: Int,
+        placements: List<RenderedLayerPlacement>
+    ): PickedTarget? {
+        val sizes = HashMap<String, Pair<Int, Int>>()
+        for (p in placements) if (p.sourceW > 0 && p.sourceH > 0) sizes[p.layerId] = p.sourceW to p.sourceH
+        for (m in visibleMediaAt(st, t)) {
+            if (m.layerId !in sizes) frameSizeOf(m.uri, m.isVideo, m.sourceMs)?.let { sizes[m.layerId] = it }
+        }
+        return ParticleTrackResolver.pickTarget(
+            st, t, x, y, w, h,
+            pixelSnap = true,
+            sourceSize = { id -> sizes[id] },
+            alphaAt = { id, u, v -> pickAlphaAt(st, id, u, v) }
+        )
+    }
+
+    /** Alpha of a photo with transparency (PNG sticker, frame) on a small grid; null grid = opaque photo. */
+    private class PickAlphaMap(private val w: Int, private val h: Int, private val alpha: ByteArray?) {
+        fun at(u: Float, v: Float): Float {
+            val a = alpha ?: return 1f
+            val x = (u * w).toInt().coerceIn(0, w - 1)
+            val y = (v * h).toInt().coerceIn(0, h - 1)
+            return (a[y * w + x].toInt() and 0xFF) / 255f
+        }
+    }
+
+    /**
+     * Alpha at raw source uv ([u], [v]) of clip [clipId] for the pick click: a see-through spot of a photo (the hole of
+     * a PNG frame) lets the click reach the clip under it. Video and opaque photos count as solid. Blocking (decodes
+     * the photo once per uri).
+     */
+    private fun pickAlphaAt(st: ProjectState, clipId: String, u: Float, v: Float): Float {
+        val uri = findOverlay(st, clipId)?.second?.takeIf { it.type == OverlayType.IMAGE }?.uriString
+            ?: st.mainClips.firstOrNull { it.id == clipId && it.kind == MediaKind.IMAGE }?.uriString
+            ?: return 1f
+        return pickAlphaMaps.getOrPut(uri) { loadPickAlphaMap(uri) }.at(u, v)
+    }
+
+    private fun loadPickAlphaMap(uri: String): PickAlphaMap {
+        val img = runCatching { ImageIO.read(DesktopMediaEngine.resolveLocalFile(uri)) }.getOrNull()
+        if (img == null || !img.colorModel.hasAlpha() || img.width <= 0 || img.height <= 0) return PickAlphaMap(1, 1, null)
+        val scale = minOf(1.0, PICK_ALPHA_GRID_PX.toDouble() / maxOf(img.width, img.height))
+        val w = (img.width * scale).toInt().coerceAtLeast(1)
+        val h = (img.height * scale).toInt().coerceAtLeast(1)
+        val out = ByteArray(w * h)
+        for (y in 0 until h) {
+            val sy = ((y + 0.5) / h * img.height).toInt().coerceIn(0, img.height - 1)
+            for (x in 0 until w) {
+                val sx = ((x + 0.5) / w * img.width).toInt().coerceIn(0, img.width - 1)
+                out[y * w + x] = (img.getRGB(sx, sy) ushr 24).toByte()
+            }
+        }
+        return PickAlphaMap(w, h, out)
+    }
+
+    private data class VisibleMedia(val layerId: String, val isOverlay: Boolean, val uri: String, val isVideo: Boolean, val sourceMs: Long)
+
+    /** Video/photo clips on screen at [t]: the main clip (both clips of a transition), then overlay media, top first. */
+    private fun visibleMediaAt(st: ProjectState, t: Long): List<VisibleMedia> {
+        val out = ArrayList<VisibleMedia>(4)
+        val transition = st.activeTransitionAt(t)
+        val mains = if (transition != null) {
+            listOf(transition.fromClip to transition.fromClipStartMs, transition.toClip to transition.toClipStartMs)
+        } else listOfNotNull(st.activeMainClipAt(t))
+        // A photo looks the same at any time: source time 0, so scrubbing over it does not search again.
+        for ((clip, start) in mains) {
+            if (clip.uriString.isBlank()) continue
+            val isVideo = clip.kind == MediaKind.VIDEO
+            val local = (t - start).coerceIn(0L, (st.effectiveDurationMs(clip, start) - 1L).coerceAtLeast(0L))
+            out += VisibleMedia(
+                clip.id, false, clip.uriString, isVideo,
+                if (isVideo) ParticleTrackResolver.mainClipSourceTimeMs(st, clip, start, local, honourReverse = true) else 0L
+            )
+        }
+        st.activeOverlaysAt(t)
+            .map { it.second }
+            .filter { (it.type == OverlayType.VIDEO || it.type == OverlayType.IMAGE) && !it.uriString.isNullOrBlank() }
+            .asReversed()
+            .forEach { o ->
+                val isVideo = o.type == OverlayType.VIDEO
+                out += VisibleMedia(
+                    o.id, true, o.uriString!!, isVideo,
+                    if (isVideo) ParticleTrackResolver.overlaySourceTimeMs(st, o, (t - o.startMs).coerceAtLeast(0L), honourReverse = true) else 0L
+                )
+            }
+        return out
+    }
+
+    /**
+     * Frame size of [uri] with the aspect ratio the compositor sees (ffmpeg auto-rotates video, probed at up to 640 px;
+     * photos as read), cached per uri. Blocking: call it off the UI thread.
+     */
+    private fun frameSizeOf(uri: String, isVideo: Boolean, atMs: Long): Pair<Int, Int>? {
+        _mediaFrameSizes.value[uri]?.let { return it }
+        val file = DesktopMediaEngine.resolveLocalFile(uri)
+        if (!file.exists()) return null
+        val size = runCatching {
+            if (isVideo) DesktopMediaEngine.extractVideoFrame(file, atMs, maxDim = 640)?.let { it.width to it.height }
+            else ImageIO.read(file)?.let { it.width to it.height }
+        }.getOrNull()?.takeIf { it.first > 0 && it.second > 0 } ?: return null
+        _mediaFrameSizes.update { it + (uri to size) }
+        return size
+    }
+
+    // ---- Hand detection while picking
+
+    private data class HandDetectRequest(val projectTimeMs: Long, val targets: List<VisibleMedia>)
+
+    private fun startParticleHandDetection() {
+        handDetectJob?.cancel()
+        _particleHands.value = ParticleHandDetectUiState(searching = true)
+        handDetectJob = scope.launch {
+            var first = true
+            _projectState
+                .map { st -> if (st.isPlaying) null else HandDetectRequest(st.playheadMs, visibleMediaAt(st, st.playheadMs).take(MAX_HAND_DETECT_LAYERS)) }
+                .distinctUntilChangedBy { it?.targets }
+                .collectLatest { req ->
+                    // The frame on screen when pick mode opens is searched at once; later frames once the playhead rests.
+                    val settleMs = if (first) 0L else HAND_DETECT_SETTLE_MS
+                    first = false
+                    detectParticleHands(req, settleMs)
+                }
+        }
+    }
+
+    private fun handDetectKey(m: VisibleMedia): String = "${m.uri}|${m.isVideo}|${m.sourceMs}"
+
+    /**
+     * Searches the hands of [req]'s frame. A frame searched before shows its hands at once, without a worker. Other
+     * frames wait [settleMs] first (a newer playhead move cancels the wait and the search), and wait for another AI
+     * tool's job to end, as the pill says, instead of competing with it for memory.
+     */
+    private suspend fun detectParticleHands(req: HandDetectRequest?, settleMs: Long) {
+        if (req == null) {
+            _particleHands.value = ParticleHandDetectUiState()
+            return
+        }
+        if (req.targets.isEmpty()) {
+            _particleHands.value = ParticleHandDetectUiState(
+                projectTimeMs = req.projectTimeMs,
+                message = "Não há vídeo nem foto na agulha para procurar mãos."
+            )
+            return
+        }
+        val cached = synchronized(handDetectCache) { req.targets.map { handDetectCache[handDetectKey(it)] } }
+        if (cached.none { it == null }) {
+            publishDetectedHands(req, cached.map { it.orEmpty() }, error = null)
+            return
+        }
+        _particleHands.value = ParticleHandDetectUiState(searching = true, projectTimeMs = req.projectTimeMs)
+        if (settleMs > 0L) delay(settleMs)
+        while (true) {
+            val otherAi = activeAiJob
+            if (otherAi == null || !otherAi.isActive || otherAi === particleTrackJob) break
+            _particleHands.value = ParticleHandDetectUiState(
+                projectTimeMs = req.projectTimeMs,
+                message = "Outra IA está trabalhando. Clicar na mão ou no objeto vai interrompê-la."
+            )
+            otherAi.join()
+            _particleHands.value = ParticleHandDetectUiState(searching = true, projectTimeMs = req.projectTimeMs)
+        }
+        val perTarget = ArrayList<List<DetectedHand>>(req.targets.size)
+        var error: String? = null
+        for ((i, m) in req.targets.withIndex()) {
+            val hit = cached[i]
+            if (hit != null) {
+                perTarget += hit
+                continue
+            }
+            val file = DesktopMediaEngine.resolveLocalFile(m.uri)
+            if (!file.exists()) {
+                perTarget += emptyList<DetectedHand>()
+                continue
+            }
+            withContext(Dispatchers.IO) { frameSizeOf(m.uri, m.isVideo, m.sourceMs) }
+            val res = try {
+                particleTracker.detectHands(file.absolutePath, m.isVideo, m.sourceMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            res.exceptionOrNull()?.let { e ->
+                if (e is CancellationException) throw e
+                if (error == null) error = particleAiErrorText(e, detection = true)
+            }
+            val hands = res.getOrNull()?.filter { it.landmarksUv.size >= HandTrackMath.LANDMARK_COUNT * 2 }
+            if (hands != null) synchronized(handDetectCache) { handDetectCache[handDetectKey(m)] = hands }
+            perTarget += hands.orEmpty()
+        }
+        publishDetectedHands(req, perTarget, error)
+    }
+
+    private fun publishDetectedHands(req: HandDetectRequest, perTarget: List<List<DetectedHand>>, error: String?) {
+        val found = req.targets.zip(perTarget)
+            .filter { (_, hands) -> hands.isNotEmpty() }
+            .map { (m, hands) -> ParticleLayerHands(m.layerId, m.isOverlay, m.uri, m.sourceMs, hands) }
+        _particleHands.value = ParticleHandDetectUiState(
+            searching = false,
+            projectTimeMs = req.projectTimeMs,
+            layers = found,
+            message = when {
+                found.isNotEmpty() -> null
+                error != null -> error
+                else -> "Nenhuma mão neste quadro. Clique no objeto que a partícula vai seguir."
+            }
+        )
+    }
+
+    /**
+     * What the user reads when the hand search ([detection]) or the tracking job fails. The worker's own pt-BR
+     * messages pass through; a crash report (the last stderr lines of the worker JVM) is replaced by a plain
+     * sentence and logged.
+     */
+    private fun particleAiErrorText(e: Throwable, detection: Boolean): String {
+        val raw = e.message?.trim().orEmpty()
+        val lowMemory = raw.contains("falta de memória") || raw.contains("OutOfMemoryError")
+        val technical = raw.isEmpty() || raw.startsWith("Falha ao executar processo isolado") ||
+            raw.contains("Exception") || raw.contains("Error:") || raw.contains("\tat ") || raw.length > 160
+        if (lowMemory || technical) System.err.println("EdiPRO: ${if (detection) "busca de mãos" else "rastreamento"} falhou: $raw")
+        return when {
+            lowMemory -> if (detection) DETECT_LOW_MEMORY_MESSAGE else TRACK_LOW_MEMORY_MESSAGE
+            technical -> if (detection) DETECT_FAILED_MESSAGE else TRACK_FAILED_MESSAGE
+            else -> raw
+        }
+    }
+
+    /**
+     * The hands of [particleHands] on a [canvasW]×[canvasH] canvas (the preview render canvas), mapped through the
+     * compositor's [placements] when they list the layer, else through the shared placement maths.
+     */
+    fun particleHandsOnCanvas(
+        canvasW: Int,
+        canvasH: Int,
+        placements: List<RenderedLayerPlacement> = emptyList(),
+        st: ProjectState = _projectState.value
+    ): List<ParticleCanvasHand> {
+        val detected = _particleHands.value
+        if (detected.layers.isEmpty() || canvasW <= 0 || canvasH <= 0) return emptyList()
+        val out = ArrayList<ParticleCanvasHand>()
+        for (layer in detected.layers) {
+            val map = layerCanvasMapping(st, layer.layerId, canvasW, canvasH, placements) ?: continue
+            for (hand in layer.hands) {
+                val lm = hand.landmarksUv
+                val px = FloatArray(HandTrackMath.LANDMARK_COUNT * 2)
+                for (i in 0 until HandTrackMath.LANDMARK_COUNT) {
+                    val (x, y) = map.sourceUvToCanvas(lm[2 * i].toDouble(), lm[2 * i + 1].toDouble())
+                    px[2 * i] = x
+                    px[2 * i + 1] = y
+                }
+                if (px.any { !it.isFinite() }) continue
+                val frame = HandTrackMath.handFrame(px)
+                out += ParticleCanvasHand(layer.layerId, layer.isOverlay, hand.score, hand.isRight, px, frame.centerX, frame.centerY, frame.size)
+            }
+        }
+        return out
+    }
+
+    /**
+     * True when a pick click at canvas point ([canvasX], [canvasY]) counts as a click on one of [hands] (same canvas),
+     * i.e. [completeParticleTargetPick] will ask for hand tracking: on a fingertip or the palm, or close enough to the
+     * palm centre. The preview uses it to say what a click there will follow.
+     */
+    fun particlePickOnHand(canvasX: Float, canvasY: Float, hands: List<ParticleCanvasHand>): Boolean =
+        particleHandHoverAt(canvasX, canvasY, hands) != null ||
+            hands.any { hypot(it.palmX - canvasX, it.palmY - canvasY) <= PICK_ON_HAND_FRACTION * it.sizePx }
+
+    /**
+     * The fingertip or palm under canvas point ([canvasX], [canvasY]) among [hands] (same canvas), with the same
+     * fingertip snap the tracking job uses; null when the pointer is not on a hand.
+     */
+    fun particleHandHoverAt(canvasX: Float, canvasY: Float, hands: List<ParticleCanvasHand>): ParticleHandHover? {
+        var best: ParticleHandHover? = null
+        var bestDist = Float.MAX_VALUE
+        hands.forEachIndexed { i, h ->
+            val tip = HandTrackMath.nearestFingertip(h.landmarksPx, canvasX, canvasY)
+            if (tip != ParticleAnchor.POINT) {
+                val (ax, ay) = HandTrackMath.anchorPosition(h.landmarksPx, tip)
+                val d = hypot(ax - canvasX, ay - canvasY)
+                if (d < bestDist) {
+                    bestDist = d
+                    best = ParticleHandHover(i, tip, ax, ay)
+                }
+            } else {
+                val d = hypot(h.palmX - canvasX, h.palmY - canvasY)
+                if (d <= PALM_HOVER_FRACTION * h.sizePx && d < bestDist) {
+                    bestDist = d
+                    best = ParticleHandHover(i, ParticleAnchor.PALM_CENTER, h.palmX, h.palmY)
+                }
+            }
+        }
+        return best
+    }
+
+    // ---- Tracking job
+
+    private fun startParticleTracking(emitterId: String, picked: PickedTarget, hint: ParticleTrackModeHint, st: ProjectState) {
+        val isVideo = if (picked.isOverlay) {
+            findOverlay(st, picked.clipId)?.second?.type == OverlayType.VIDEO
+        } else {
+            st.mainClips.firstOrNull { it.id == picked.clipId }?.kind == MediaKind.VIDEO
+        }
+        val req = ParticleTrackRequest(
+            sourceFilePath = DesktopMediaEngine.resolveLocalFile(picked.uri).absolutePath,
+            isVideo = isVideo,
+            targetClipId = picked.clipId,
+            targetUri = picked.uri,
+            targetIsOverlay = picked.isOverlay,
+            rangeStartMs = minOf(picked.trimStartMs, picked.trimEndMs),
+            rangeEndMs = maxOf(picked.trimStartMs, picked.trimEndMs),
+            seedSourceMs = picked.sourceTimeMs,
+            seedU = picked.sourceU,
+            seedV = picked.sourceV,
+            modeHint = hint
+        )
+        val seq = ++particleTrackSeq
+        activeAiJob?.cancel()
+        _particleTrack.value = ParticleTrackUiState(
+            isTracking = true,
+            progress = 0.02f,
+            stage = if (hint == ParticleTrackModeHint.HAND) "Preparando o rastreamento da mão…" else "Preparando o rastreamento…",
+            emitterId = emitterId
+        )
+        val job = scope.launch {
+            var settled = false
+            try {
+                val res = try {
+                    particleTracker.track(req) { p, stage ->
+                        if (seq == particleTrackSeq) _particleTrack.update { it.copy(progress = p.coerceIn(0f, 1f), stage = stage) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A tracker that throws instead of returning a failure still ends with a message, not "Cancelado".
+                    Result.failure(e)
+                }
+                if (seq == particleTrackSeq) {
+                    res.fold(
+                        onSuccess = { data -> applyParticleTrack(emitterId, data) },
+                        onFailure = { e ->
+                            if (e is CancellationException) throw e
+                            _particleTrack.value = ParticleTrackUiState(
+                                emitterId = emitterId,
+                                lastError = particleAiErrorText(e, detection = false)
+                            )
+                        }
+                    )
+                }
+                settled = true
+            } finally {
+                if (!settled && seq == particleTrackSeq) {
+                    _particleTrack.update { it.copy(isTracking = false, stage = "Cancelado") }
+                }
+                if (seq == particleTrackSeq) particleTrackJob = null
+            }
+        }
+        activeAiJob = job
+        if (job.isActive) particleTrackJob = job
+    }
+
+    /** Stores a finished track on emitter [emitterId] (the id captured at the click), wherever it is now. */
+    private fun applyParticleTrack(emitterId: String, data: ParticleTrackData) {
+        val found = findOverlay(_projectState.value, emitterId)?.second?.takeIf { it.type == OverlayType.PARTICLES }
+        if (found == null) {
+            _particleTrack.value = ParticleTrackUiState(lastError = "A camada de partículas foi removida antes do fim do rastreamento.")
+            notifyUser("Rastreamento descartado: a camada de partículas foi removida.")
+            return
+        }
+        if (!data.isUsable()) {
+            _particleTrack.value = ParticleTrackUiState(
+                emitterId = emitterId,
+                lastError = "Não deu para seguir esse ponto. Tente clicar em uma parte com mais contraste."
+            )
+            return
+        }
+        val previous = found.particles?.tracking
+        // Keep the user's "Acompanhar tamanho" / "Girar junto" choices when the track is redone.
+        val stored = if (previous != null) data.copy(followScale = previous.followScale, followRotation = previous.followRotation) else data
+        mutateParticleItem(emitterId, recordUndo = true) { it.withParticleTrack(stored) }
+        val summary = particleTrackSummary(stored)
+        _particleTrack.value = ParticleTrackUiState(progress = 1f, emitterId = emitterId, lastResult = summary.title)
+        notifyUser(if (stored.mode == ParticleTrackMode.HAND) "Partícula presa na mão." else "Partícula presa no objeto.")
+    }
+
+    /** The emitter with [data] as its track and its position offset cleared, so it sits exactly on the clicked spot. */
+    private fun OverlayItem.withParticleTrack(data: ParticleTrackData): OverlayItem {
+        val cfg = (particles ?: ParticleEmitterConfig()).copy(tracking = data)
+        val t = transform
+        return copy(
+            particles = cfg,
+            offsetX = 0f,
+            offsetY = 0f,
+            transform = t.copy(
+                baseOffsetX = 0f,
+                baseOffsetY = 0f,
+                keyframes = t.keyframes.map { it.copy(offsetX = 0f, offsetY = 0f) }
+            )
+        )
+    }
+
+    /** Stops the tracking job, if one is running ([notify]: say so in the status bar). */
+    fun cancelParticleTracking(notify: Boolean = true) {
+        particleTrackSeq++
+        val job = particleTrackJob
+        particleTrackJob = null
+        if (job != null) {
+            job.cancel()
+            if (activeAiJob === job) activeAiJob = null
+        }
+        val wasTracking = _particleTrack.value.isTracking
+        _particleTrack.update { if (it.isTracking) it.copy(isTracking = false, stage = "Cancelado") else it }
+        if (notify && wasTracking) notifyUser("Rastreamento cancelado.")
+    }
+
+    /**
+     * A tracking job whose emitter was deleted (or undone away) stops at once: it would keep a worker busy to the end
+     * only to be thrown away. If the emitter comes back (undo), its panel says why it is not tracked. True when a job
+     * was stopped (the caller says so in its own message).
+     */
+    private fun cancelTrackOfRemovedEmitter(): Boolean {
+        val job = _particleTrack.value
+        val id = job.emitterId ?: return false
+        if (!job.isTracking || findOverlay(_projectState.value, id)?.second?.type == OverlayType.PARTICLES) return false
+        cancelParticleTracking(notify = false)
+        _particleTrack.value = ParticleTrackUiState(emitterId = id, lastError = TRACK_EMITTER_REMOVED)
+        return true
+    }
+
+    // ---- Emitters on the preview
+
+    /**
+     * Canvas size of the project at [longEdgePx] on its long side, rounded like the preview renderer. Positions from
+     * the helpers below scale with the canvas, so any size with the project's aspect gives the same layout.
+     */
+    fun projectCanvasSize(st: ProjectState = _projectState.value, longEdgePx: Int = 1080): Pair<Int, Int> {
+        val arW = st.aspectRatio.widthRatio
+        val arH = st.aspectRatio.heightRatio
+        val (w, h) = if (arW >= arH) longEdgePx to (longEdgePx * arH / arW) else (longEdgePx * arW / arH) to longEdgePx
+        return (w and 1.inv()).coerceAtLeast(64) to (h and 1.inv()).coerceAtLeast(64)
+    }
+
+    /**
+     * The particle emitters on screen at the playhead (visible tracks), where the compositor draws them on a
+     * [canvasW]×[canvasH] canvas: a tracked emitter sits on its object (plus the nudge).
+     */
+    fun particleEmitterHandles(canvasW: Int, canvasH: Int, st: ProjectState = _projectState.value): List<ParticleEmitterHandle> {
+        if (canvasW <= 0 || canvasH <= 0) return emptyList()
+        val t = st.playheadMs
+        val selectedId = (st.selection as? SelectionTarget.OverlayItemTarget)?.itemId
+        val unit = min(canvasW, canvasH).toFloat()
+        return st.activeOverlaysAt(t).filter { it.second.type == OverlayType.PARTICLES }.map { (track, item) ->
+            val cfg = item.particles ?: ParticleEmitterConfig()
+            val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, t - item.startMs, canvasW, canvasH, pixelSnap = true)
+            val tracking = cfg.tracking?.takeIf { it.isUsable() }
+            val onTarget = tracking != null &&
+                ParticleTrackResolver.resolve(st, item, tracking, t, canvasW, canvasH, pixelSnap = true) != null
+            ParticleEmitterHandle(
+                trackId = track.id,
+                itemId = item.id,
+                type = cfg.type,
+                colorArgb = cfg.colorArgb,
+                x = pose.x,
+                y = pose.y,
+                scale = pose.scale,
+                rotationDeg = pose.rotationDeg,
+                areaRadiusPx = cfg.emitterRadius * unit * pose.scale,
+                tracked = tracking != null,
+                onTarget = onTarget,
+                selected = item.id == selectedId
+            )
+        }
+    }
+
+    /** The handle under canvas point ([canvasX], [canvasY]) within [hitRadiusPx]; the selected one wins a tie. */
+    fun particleEmitterHandleAt(
+        canvasX: Float,
+        canvasY: Float,
+        handles: List<ParticleEmitterHandle>,
+        hitRadiusPx: Float
+    ): ParticleEmitterHandle? =
+        handles
+            .filter { hypot(it.x - canvasX, it.y - canvasY) <= hitRadiusPx }
+            .minWithOrNull(compareBy<ParticleEmitterHandle>({ !it.selected }, { hypot(it.x - canvasX, it.y - canvasY) }))
+
+    /**
+     * Drags emitter [itemId] so its centre lands on canvas point ([canvasX], [canvasY]) of a [canvasW]×[canvasH]
+     * canvas at the playhead. A tracked emitter keeps following its object: the drag sets the nudge (its offset from
+     * the tracked spot). With motion keys, the key at the playhead is set. The calls of one drag make one undo step.
+     */
+    fun moveParticleEmitterTo(itemId: String, canvasX: Float, canvasY: Float, canvasW: Int, canvasH: Int) {
+        if (canvasW <= 0 || canvasH <= 0 || !canvasX.isFinite() || !canvasY.isFinite()) return
+        val st = _projectState.value
+        val (track, item) = findOverlay(st, itemId)?.takeIf { it.second.type == OverlayType.PARTICLES } ?: return
+        val cfg = item.particles ?: ParticleEmitterConfig()
+        val localMs = (st.playheadMs - item.startMs).coerceIn(0L, st.effectiveDurationMs(item))
+        val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, localMs, canvasW, canvasH, pixelSnap = true)
+        val current = item.resolvedTransform().evaluateAt(localMs)
+        val nx = (current.offsetX + (canvasX - pose.x) / (0.5f * canvasW)).coerceIn(-1f, 1f)
+        val ny = (current.offsetY + (canvasY - pose.y) / (0.5f * canvasH)).coerceIn(-1f, 1f)
+        if (kotlin.math.abs(nx - current.offsetX) < 1e-5f && kotlin.math.abs(ny - current.offsetY) < 1e-5f) return
+        updateOverlayTransform(
+            trackId = track.id,
+            itemId = item.id,
+            offsetX = nx,
+            offsetY = ny,
+            recordUndo = shouldRecordClipFunctionsUndo("particles:${item.id}:move")
+        )
+    }
+
+    /**
+     * The path the selected emitter follows over its layer, in px of a [canvasW]×[canvasH] canvas: one polyline
+     * (x0, y0, x1, y1, …) per stretch where the tracked object is on screen. Empty when the selected emitter is not
+     * tracked. Cached: calls that change only the playhead cost nothing.
+     */
+    fun selectedEmitterTrackedPath(canvasW: Int, canvasH: Int, st: ProjectState = _projectState.value): List<FloatArray> {
+        if (canvasW <= 0 || canvasH <= 0) return emptyList()
+        val (_, item) = selectedParticleEmitter(st) ?: return emptyList()
+        val tracking = item.particles?.tracking?.takeIf { it.isUsable() } ?: return emptyList()
+        particlePathCache?.let { c ->
+            if (c.mainClips === st.mainClips && c.overlayTracks === st.overlayTracks && c.projectSpeed === st.projectSpeed &&
+                c.canvasBackground === st.canvasBackground && c.itemId == item.id && c.canvasW == canvasW && c.canvasH == canvasH
+            ) return c.path
+        }
+        val durMs = st.effectiveDurationMs(item).coerceAtLeast(1L)
+        val stepMs = (durMs / TRACK_PATH_MAX_SAMPLES).coerceIn(TRACK_PATH_MIN_STEP_MS, TRACK_PATH_MAX_STEP_MS)
+        val segments = ArrayList<FloatArray>()
+        var current = ArrayList<Float>()
+        fun flush() {
+            if (current.size >= 4) segments += current.toFloatArray()
+            current = ArrayList()
+        }
+        var local = 0L
+        while (local <= durMs) {
+            val anchor = ParticleTrackResolver.resolve(st, item, tracking, item.startMs + local, canvasW, canvasH, pixelSnap = true)
+            if (anchor == null) {
+                flush()
+            } else {
+                val nudge = item.evaluateTransformAt(local)
+                current += anchor.x + nudge.offsetX * 0.5f * canvasW
+                current += anchor.y + nudge.offsetY * 0.5f * canvasH
+            }
+            if (local == durMs) break
+            local = (local + stepMs).coerceAtMost(durMs)
+        }
+        flush()
+        particlePathCache = ParticlePathCache(st.mainClips, st.overlayTracks, st.projectSpeed, st.canvasBackground, item.id, canvasW, canvasH, segments)
+        return segments
+    }
+
+    // ---- Layer placement on the preview canvas (hands, Luz 3D bulbs)
+
+    /** Source/oriented uv <-> px of one layer on a [canvasW]×[canvasH] canvas (a placement of another size is scaled). */
+    private class LayerCanvasMapping(val placement: ClipPlacement, canvasW: Int, canvasH: Int) {
+        private val sx = canvasW.toDouble() / placement.canvasW.coerceAtLeast(1)
+        private val sy = canvasH.toDouble() / placement.canvasH.coerceAtLeast(1)
+
+        fun sourceUvToCanvas(u: Double, v: Double): Pair<Float, Float> {
+            val (x, y) = placement.canvasPxOfSourceUv(u, v)
+            return (x * sx).toFloat() to (y * sy).toFloat()
+        }
+    }
+
+    private fun layerCanvasMapping(
+        st: ProjectState,
+        layerId: String,
+        canvasW: Int,
+        canvasH: Int,
+        placements: List<RenderedLayerPlacement>
+    ): LayerCanvasMapping? {
+        placements.firstOrNull { it.layerId == layerId }?.let { return LayerCanvasMapping(it.placement, canvasW, canvasH) }
+        return computedPlacement(st, layerId, canvasW, canvasH)?.let { LayerCanvasMapping(it, canvasW, canvasH) }
+    }
+
+    /**
+     * Placement of layer [layerId] at the playhead from the shared maths, with the decoded frame size when known.
+     * An unknown size is probed in the background ([mediaFrameSizes] then updates); until it arrives the layer is
+     * placed as if it had the canvas shape.
+     */
+    private fun computedPlacement(st: ProjectState, layerId: String, canvasW: Int, canvasH: Int): ClipPlacement? {
+        val t = st.playheadMs
+        val sizes = _mediaFrameSizes.value
+        st.activeOverlaysAt(t).firstOrNull { it.second.id == layerId }?.second?.let { o ->
+            val known = o.uriString?.let { uri -> sizes[uri] ?: run { probeFrameSizeLater(uri, o.type == OverlayType.VIDEO); null } }
+            val (sw, sh) = known ?: (canvasW to canvasH)
+            return ParticleTrackResolver.overlayPlacement(st, o, (t - o.startMs).coerceAtLeast(0L), sw, sh, canvasW, canvasH, pixelSnap = true)
+        }
+        val clip = st.mainClips.firstOrNull { it.id == layerId } ?: return null
+        val start = st.mainClipStartMs(clip.id)
+        val local = (t - start).coerceIn(0L, (st.effectiveDurationMs(clip, start) - 1L).coerceAtLeast(0L))
+        val known = sizes[clip.uriString] ?: run { probeFrameSizeLater(clip.uriString, clip.kind == MediaKind.VIDEO); null }
+        val (sw, sh) = known ?: (canvasW to canvasH)
+        return ParticleTrackResolver.mainClipPlacement(st, clip, start, local, sw, sh, canvasW, canvasH, pixelSnap = true)
+    }
+
+    /** Learns [uri]'s frame size off the UI thread, once per uri; [mediaFrameSizes] updates when it is known. */
+    private fun probeFrameSizeLater(uri: String, isVideo: Boolean) {
+        if (uri.isBlank() || _mediaFrameSizes.value.containsKey(uri) || !frameSizeProbes.add(uri)) return
+        scope.launch(Dispatchers.IO) { runCatching { frameSizeOf(uri, isVideo, 0L) } }
+    }
+
+    /**
+     * Canvas px (of a [canvasW]×[canvasH] canvas) where relight light ([lightX], [lightY]) of the Luz 3D target sits,
+     * mapped through the target's oriented image (crop, mirror, turns, fit, pose); null without a target.
+     */
+    fun relightLightCanvasPx(
+        lightX: Float,
+        lightY: Float,
+        canvasW: Int,
+        canvasH: Int,
+        placements: List<RenderedLayerPlacement> = emptyList()
+    ): Pair<Float, Float>? {
+        if (canvasW <= 0 || canvasH <= 0) return null
+        val st = _projectState.value
+        val target = resolveActiveVisualTarget(st) ?: return null
+        placements.firstOrNull { it.layerId == target.id }?.let { return relightLightToCanvasPx(lightX, lightY, it, canvasW, canvasH) }
+        val placement = computedPlacement(st, target.id, canvasW, canvasH) ?: return null
+        return relightLightToCanvasPx(lightX, lightY, placement)
+    }
+
+    /** Inverse of [relightLightCanvasPx]: the light x/y under a canvas point (not clamped); null without a target. */
+    fun relightLightFromCanvas(
+        canvasX: Float,
+        canvasY: Float,
+        canvasW: Int,
+        canvasH: Int,
+        placements: List<RenderedLayerPlacement> = emptyList()
+    ): Pair<Float, Float>? {
+        if (canvasW <= 0 || canvasH <= 0) return null
+        val st = _projectState.value
+        val target = resolveActiveVisualTarget(st) ?: return null
+        placements.firstOrNull { it.layerId == target.id }?.let { return relightLightFromCanvasPx(canvasX, canvasY, it, canvasW, canvasH) }
+        val placement = computedPlacement(st, target.id, canvasW, canvasH) ?: return null
+        return relightLightFromCanvasPx(canvasX, canvasY, placement)
     }
 }

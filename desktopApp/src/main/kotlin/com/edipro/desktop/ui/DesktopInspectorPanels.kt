@@ -108,6 +108,7 @@ fun DesktopInspectorPane(
                 DesktopToolTab.STEMS -> StemsInspector(controller)
                 DesktopToolTab.CUTOUT -> CutoutInspector(controller)
                 DesktopToolTab.RELIGHT -> RelightInspector(controller)
+                DesktopToolTab.PARTICLES -> ParticlesInspector(controller)
                 DesktopToolTab.CAPTIONS -> CaptionsInspector(controller)
                 DesktopToolTab.SMART_CUT -> SmartCutInspector(controller)
                 DesktopToolTab.ENHANCE -> EnhanceInspector(controller)

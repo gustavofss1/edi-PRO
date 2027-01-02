@@ -30,7 +30,7 @@ fun TransformInspector(controller: DesktopEditorController) {
     if (target == null) {
         StudioSectionCard("Transformar (Movimento & Recorte)") {
             Text(
-                "Adicione ou selecione um clipe da faixa principal ou uma camada (vídeo, foto ou texto) na timeline para animar com chaves (◆), espelhar, girar 90° ou recortar.",
+                "Adicione ou selecione um clipe da faixa principal ou uma camada (vídeo, foto, texto ou partícula) na timeline para animar com chaves (◆), espelhar, girar 90° ou recortar.",
                 color = ZorinColors.TextSecondary,
                 fontSize = 11.sp
             )
@@ -62,6 +62,14 @@ fun TransformInspector(controller: DesktopEditorController) {
                 "${target.localTimeMs}ms / ${target.clipDurationMs}ms",
                 color = ZorinColors.AccentCyan,
                 fontSize = 10.sp
+            )
+        }
+        if (target.isParticles && controller.selectedParticleEmitter(state)?.second?.particles?.isTracked() == true) {
+            Text(
+                "Esta partícula segue uma mão ou objeto. Aqui, a posição afasta a partícula do ponto seguido, e as chaves (◆) animam esse afastamento.",
+                color = ZorinColors.TextMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
             )
         }
     }
@@ -131,8 +139,14 @@ fun TransformInspector(controller: DesktopEditorController) {
             }
         }
 
-        Text("Presets Ken Burns (1 clique)", color = ZorinColors.TextSecondary, fontSize = 11.sp)
-        KenBurnsPreset.entries.chunked(2).forEach { pair ->
+        // A particle layer gets only the fade (see kenBurnsPresetsFor). A chip alone on its row takes the whole row,
+        // so its label is not cut.
+        Text(
+            if (target.isParticles) "Atalho (1 clique)" else "Presets Ken Burns (1 clique)",
+            color = ZorinColors.TextSecondary,
+            fontSize = 11.sp
+        )
+        controller.kenBurnsPresetsFor(target).chunked(2).forEach { pair ->
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 pair.forEach { preset ->
                     StudioChip(
@@ -143,7 +157,6 @@ fun TransformInspector(controller: DesktopEditorController) {
                         modifier = Modifier.weight(1f)
                     )
                 }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
             }
         }
     }
@@ -191,7 +204,7 @@ fun TransformInspector(controller: DesktopEditorController) {
         )
     }
 
-    StudioSectionCard("Espelhar & Girar 90°") {
+    if (!target.isParticles) StudioSectionCard("Espelhar & Girar 90°") {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             StudioChip(
                 label = "Espelhar H",
@@ -218,7 +231,7 @@ fun TransformInspector(controller: DesktopEditorController) {
         }
     }
 
-    if (!target.isText) {
+    if (!target.isText && !target.isParticles) {
         val c = t.crop.sanitized()
         StudioSectionCard("Recorte (Crop)") {
             CropAspectPreset.entries.chunked(3).forEach { row ->

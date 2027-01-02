@@ -73,6 +73,9 @@ object ZorinColors {
     val TrackTextFill = Color(0xFF4A3B22)
     val TrackOverlay = Color(0xFFA58FB0)
     val TrackOverlayFill = Color(0xFF3A3040)
+    /** Particle emitters (Efeitos especiais · Partículas): a luminous teal, apart from text amber and layer purple. */
+    val TrackParticles = Color(0xFF7DB5AE)
+    val TrackParticlesFill = Color(0xFF263836)
 }
 
 private fun loadUiFont(file: String, weight: FontWeight): Font? = runCatching {

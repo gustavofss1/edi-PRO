@@ -3,8 +3,12 @@ package com.edipro.desktop.media
 import com.edipro.desktop.fonts.DesktopFontCatalog
 import com.edipro.videoeditor.ai.AutoReframeMath
 import com.edipro.videoeditor.ai.EnhanceImageMath
+import com.edipro.videoeditor.ai.ParticleTrackResolver
+import com.edipro.videoeditor.ai.Relight3DRenderer
 import com.edipro.videoeditor.ai.VisualFxProcessor
+import com.edipro.videoeditor.model.Affine2D
 import com.edipro.videoeditor.model.ClipPlacement
+import com.edipro.videoeditor.model.ClipPlacementMath
 import com.edipro.videoeditor.model.ColorManagementConfig
 import com.edipro.videoeditor.model.BlendModeType
 import com.edipro.videoeditor.model.CanvasBackgroundConfig
@@ -48,6 +52,7 @@ import java.awt.image.BufferedImage
 import java.io.BufferedOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import kotlin.math.PI
 import kotlin.math.ceil
@@ -74,40 +79,65 @@ object DesktopFrameCompositor {
     /**
      * 3D relight of one (already oriented) frame. The depth comes from [depthRequest] (frame pair + orientation) or,
      * for older callers, from [depthPngPath] as-is; without a readable depth a synthetic portrait depth is used so the
-     * lights still respond. Depth fields are cached and the lighting runs on every core.
+     * lights still respond, or, with [flatDepthWithoutMap], a flat surface (the light falls off evenly around its
+     * position, whatever the picture shows). [lightsOnly] only adds the lights' light (no ambient change, never
+     * darker), for lights that come from outside the clip's own Luz 3D (particle emitters); with
+     * [lightsOnlyWorkingHeight] (> 0) that light is computed at about that many rows when the picture is much larger
+     * (a photo shown small) and added back at full resolution. Depth fields are cached and the lighting runs on every
+     * core.
      */
     fun renderRelitBufferedImage(
         src: BufferedImage,
         depthPngPath: String?,
         config: RelightData,
         localOutputTimeMs: Long,
-        depthRequest: RelightDepthRequest? = null
+        depthRequest: RelightDepthRequest? = null,
+        lightsOnly: Boolean = false,
+        flatDepthWithoutMap: Boolean = false,
+        lightsOnlyWorkingHeight: Int = 0
     ): BufferedImage {
         val argbSrc = DesktopMediaEngine.toArgb(src)
         val w = argbSrc.width
         val h = argbSrc.height
-        val srcPixels = IntArray(w * h)
-        argbSrc.getRGB(0, 0, w, h, srcPixels, 0, w)
+        // The picture's own pixels when it is a plain ARGB image (read only, never written), else a copy.
+        val srcPixels = DesktopParticleCompositor.directArgbPixels(argbSrc)
+            ?: IntArray(w * h).also { argbSrc.getRGB(0, 0, w, h, it, 0, w) }
 
         val request = depthRequest ?: depthPngPath?.takeIf { it.isNotBlank() }?.let { RelightDepthRequest(pathA = it) }
-        val field = DesktopRelightDepth.preparedField(
-            request = request,
-            guidePixels = srcPixels,
-            width = w,
-            height = h,
-            reliefStrength = config.reliefStrength
-        )
-        val outPixels = DesktopRelightDepth.relightParallel(
-            srcPixels = srcPixels,
-            width = w,
-            height = h,
-            field = field,
-            config = config,
-            localOutputTimeMs = localOutputTimeMs
-        )
-        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
-        out.setRGB(0, 0, w, h, outPixels, 0, w)
-        return out
+        val outPixels = if (lightsOnly && DesktopParticleCompositor.useReducedLight(h, lightsOnlyWorkingHeight)) {
+            DesktopParticleCompositor.relightLightsOnlyReduced(
+                srcPixels = srcPixels,
+                width = w,
+                height = h,
+                workingHeight = lightsOnlyWorkingHeight,
+                request = request,
+                flatDepthWithoutMap = flatDepthWithoutMap,
+                config = config,
+                localOutputTimeMs = localOutputTimeMs
+            )
+        } else {
+            val field = if (request == null && flatDepthWithoutMap) {
+                Relight3DRenderer.flatDepthField(w, h)
+            } else {
+                DesktopRelightDepth.preparedField(
+                    request = request,
+                    guidePixels = srcPixels,
+                    width = w,
+                    height = h,
+                    reliefStrength = config.reliefStrength
+                )
+            }
+            DesktopRelightDepth.relightParallel(
+                srcPixels = srcPixels,
+                width = w,
+                height = h,
+                field = field,
+                config = config,
+                localOutputTimeMs = localOutputTimeMs,
+                lightsOnly = lightsOnly
+            )
+        }
+        return DesktopParticleCompositor.wrapArgb(outPixels, w, h)
     }
 
     fun renderEnhancedBufferedImage(src: BufferedImage, config: VideoEnhanceData): BufferedImage {
@@ -146,7 +176,10 @@ object DesktopFrameCompositor {
         mask: MaskConfig = MaskConfig(),
         localTimeMs: Long = 0L,
         colorManagement: ColorManagementConfig = ColorManagementConfig(),
-        relightDepthRequest: RelightDepthRequest? = null
+        relightDepthRequest: RelightDepthRequest? = null,
+        relightLightsOnly: Boolean = false,
+        relightFlatDepth: Boolean = false,
+        relightWorkingHeight: Int = 0
     ): BufferedImage {
         var working = DesktopMediaEngine.toArgb(src)
         // LOG/HDR → Rec.709 + LUT first, so keying, relight and grading all see display-ready color.
@@ -170,7 +203,16 @@ object DesktopFrameCompositor {
             working = next
         }
         if (relight != null && relight.enabled) {
-            working = renderRelitBufferedImage(working, relightDepthPath, relight, localTimeMs, relightDepthRequest)
+            working = renderRelitBufferedImage(
+                src = working,
+                depthPngPath = relightDepthPath,
+                config = relight,
+                localOutputTimeMs = localTimeMs,
+                depthRequest = relightDepthRequest,
+                lightsOnly = relightLightsOnly,
+                flatDepthWithoutMap = relightFlatDepth,
+                lightsOnlyWorkingHeight = relightWorkingHeight
+            )
         }
         if (enhance != null && enhance.hasColorAdjustments()) {
             working = renderEnhancedBufferedImage(working, enhance)
@@ -653,17 +695,38 @@ data class RenderedLayerPlacement(
 
 class DesktopVideoExportEngine {
 
-    @Volatile
-    private var lastPreviewPlacements: List<RenderedLayerPlacement> = emptyList()
+    /** What the most recent preview render drew: canvas size and layer placements, published together. */
+    private class PreviewSnapshot(
+        val sequence: Long,
+        val canvasW: Int,
+        val canvasH: Int,
+        val placements: List<RenderedLayerPlacement>
+    )
+
+    /** Start order of the preview renders: a render that started earlier never replaces a newer snapshot. */
+    private val previewSequence = AtomicLong(0L)
+
+    private val snapshotLock = Any()
 
     @Volatile
-    private var lastPreviewCanvasSize: Pair<Int, Int> = 0 to 0
+    private var lastPreview = PreviewSnapshot(0L, 0, 0, emptyList())
 
-    /** Placements of the layers drawn by the most recent [renderPreviewFrame] (an immutable snapshot, thread-safe). */
-    fun lastRenderedPlacements(): List<RenderedLayerPlacement> = lastPreviewPlacements
+    /**
+     * Placements of the layers drawn by the most recent [renderPreviewFrame] (an immutable snapshot, thread-safe): the
+     * main clip (both clips during a transition, through the transition's move when it moves the whole frame) and the
+     * video/photo overlays, bottom to top. Exports never change it.
+     */
+    fun lastRenderedPlacements(): List<RenderedLayerPlacement> = lastPreview.placements
 
     /** Canvas size (px) of the most recent [renderPreviewFrame]; (0, 0) before the first render. */
-    fun lastRenderedCanvasSize(): Pair<Int, Int> = lastPreviewCanvasSize
+    fun lastRenderedCanvasSize(): Pair<Int, Int> = lastPreview.let { it.canvasW to it.canvasH }
+
+    private fun publishPreview(sequence: Long, canvasW: Int, canvasH: Int, placements: List<RenderedLayerPlacement>) {
+        val snapshot = PreviewSnapshot(sequence, canvasW, canvasH, java.util.Collections.unmodifiableList(ArrayList(placements)))
+        synchronized(snapshotLock) {
+            if (sequence > lastPreview.sequence) lastPreview = snapshot
+        }
+    }
 
     suspend fun exportProjectToMp4(
         state: ProjectState,
@@ -828,7 +891,8 @@ class DesktopVideoExportEngine {
         val safeW = (w and 1.inv()).coerceAtLeast(64)
         val safeH = (h and 1.inv()).coerceAtLeast(64)
         val canvas = BufferedImage(safeW, safeH, BufferedImage.TYPE_INT_ARGB)
-        lastPreviewCanvasSize = safeW to safeH
+        val sequence = previewSequence.incrementAndGet()
+        val placements = ArrayList<RenderedLayerPlacement>(4)
         renderCompositeFrame(
             canvas = canvas,
             state = state,
@@ -838,22 +902,32 @@ class DesktopVideoExportEngine {
                 if (f.exists()) runCatching { ImageIO.read(f) }.getOrNull()?.let { DesktopMediaEngine.toArgb(it) } else null
             },
             compareOriginalEnhance = compareOriginalEnhance,
-            drawCheckerboardForTransparent = true
+            drawCheckerboardForTransparent = true,
+            placementSink = placements
         )
+        publishPreview(sequence, safeW, safeH, placements)
         return canvas
     }
 
+    /**
+     * Draws the frame at project time [timeMs] onto [canvas] (the preview and every export). [placementSink] collects
+     * the placement of each video/photo layer as drawn (preview only, see [lastRenderedPlacements]).
+     */
     internal fun renderCompositeFrame(
         canvas: BufferedImage,
         state: ProjectState,
         timeMs: Long,
         loadImage: (String) -> BufferedImage?,
         compareOriginalEnhance: Boolean = false,
-        drawCheckerboardForTransparent: Boolean = false
+        drawCheckerboardForTransparent: Boolean = false,
+        placementSink: MutableList<RenderedLayerPlacement>? = null
     ) {
         val w = canvas.width
         val h = canvas.height
         DesktopOverlayFx.beginFrame()
+        val overlays = state.activeOverlaysAt(timeMs)
+        // Light of the particle emitters of this frame (canvas px): it relights the layers drawn below each emitter.
+        val particleLights = DesktopParticleCompositor.lightsAt(state, overlays.map { it.second }, timeMs, w, h)
         val g = canvas.createGraphics()
         try {
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
@@ -867,6 +941,11 @@ class DesktopVideoExportEngine {
             if (activeTrans != null) {
                 val localA = (timeMs - activeTrans.fromClipStartMs).coerceIn(0L, (activeTrans.fromClipDurationMs - 1L).coerceAtLeast(0L))
                 val localB = (timeMs - activeTrans.toClipStartMs).coerceIn(0L, (activeTrans.toClipDurationMs - 1L).coerceAtLeast(0L))
+                // Where the transition puts each clip's frame: lights and recorded placements follow a frame that moves
+                // as a whole (push, slide, zoom, spin...); a frame cut into strips or slices keeps its own placement.
+                val frames = if (particleLights.isNotEmpty() || placementSink != null) {
+                    ClipPlacementMath.transitionFrames(activeTrans.transition.type, activeTrans.progress, w, h, pixelSnap = true)
+                } else null
                 val frameA = renderMainClipBufferedImage(
                     clip = activeTrans.fromClip,
                     clipStartMs = activeTrans.fromClipStartMs,
@@ -876,7 +955,10 @@ class DesktopVideoExportEngine {
                     state = state,
                     loadImage = loadImage,
                     compareOriginalEnhance = compareOriginalEnhance,
-                    drawCheckerboardForTransparent = drawCheckerboardForTransparent
+                    drawCheckerboardForTransparent = drawCheckerboardForTransparent,
+                    particleLights = if (frames?.outgoing?.drawn == false) emptyList() else particleLights,
+                    frameToCanvas = frames?.outgoing?.affine,
+                    placementSink = placementSink?.takeIf { frames?.outgoing?.drawn == true }
                 )
                 val frameB = renderMainClipBufferedImage(
                     clip = activeTrans.toClip,
@@ -887,7 +969,10 @@ class DesktopVideoExportEngine {
                     state = state,
                     loadImage = loadImage,
                     compareOriginalEnhance = compareOriginalEnhance,
-                    drawCheckerboardForTransparent = drawCheckerboardForTransparent
+                    drawCheckerboardForTransparent = drawCheckerboardForTransparent,
+                    particleLights = if (frames?.incoming?.drawn == false) emptyList() else particleLights,
+                    frameToCanvas = frames?.incoming?.affine,
+                    placementSink = placementSink?.takeIf { frames?.incoming?.drawn == true }
                 )
                 DesktopFrameCompositor.drawTransition(
                     g = g,
@@ -912,7 +997,9 @@ class DesktopVideoExportEngine {
                         state = state,
                         loadImage = loadImage,
                         compareOriginalEnhance = compareOriginalEnhance,
-                        drawCheckerboardForTransparent = drawCheckerboardForTransparent
+                        drawCheckerboardForTransparent = drawCheckerboardForTransparent,
+                        particleLights = particleLights,
+                        placementSink = placementSink
                     )
                     g.drawImage(rendered, 0, 0, null)
                 } else if (state.canvasBackground.mode != CanvasBackgroundMode.BLACK) {
@@ -920,9 +1007,11 @@ class DesktopVideoExportEngine {
                 }
             }
 
-            // 2. Layer Overlays (Video, Photo, Styled Text / Auto Captions) with animations, Blend Modes & Visual FX
-            for ((_, item) in state.activeOverlaysAt(timeMs)) {
-                drawOverlay(canvas, g, state, item, timeMs, w, h, loadImage)
+            // 2. Layer Overlays (Video, Photo, Styled Text / Auto Captions, particle emitters) with animations, Blend
+            // Modes & Visual FX. A video/photo layer is lit by the emitters drawn above it.
+            for ((index, entry) in overlays.withIndex()) {
+                val lightsAbove = if (particleLights.isEmpty()) particleLights else particleLights.filter { it.drawIndex > index }
+                drawOverlay(canvas, g, state, entry.second, timeMs, w, h, loadImage, lightsAbove, placementSink)
             }
         } finally {
             g.dispose()
@@ -939,6 +1028,11 @@ class DesktopVideoExportEngine {
         }
     }
 
+    /**
+     * One main clip, full canvas. [particleLights] (canvas px) light the clip's picture; [frameToCanvas] is where a
+     * transition moves this frame on the final canvas (null = in place), so lights and the recorded placement match
+     * what ends up on screen; [placementSink] receives the clip's placement when the picture is drawn.
+     */
     private fun renderMainClipBufferedImage(
         clip: MainClip,
         clipStartMs: Long,
@@ -948,7 +1042,10 @@ class DesktopVideoExportEngine {
         state: ProjectState,
         loadImage: (String) -> BufferedImage?,
         compareOriginalEnhance: Boolean,
-        drawCheckerboardForTransparent: Boolean
+        drawCheckerboardForTransparent: Boolean,
+        particleLights: List<DesktopParticleCompositor.CanvasLight> = emptyList(),
+        frameToCanvas: Affine2D? = null,
+        placementSink: MutableList<RenderedLayerPlacement>? = null
     ): BufferedImage {
         val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
         val g = out.createGraphics()
@@ -974,7 +1071,9 @@ class DesktopVideoExportEngine {
                 ReversePlaybackMath.reframeLookupMs(state, clip, clipStartMs, localMs)
             )
 
-            val depthRequest = relight?.let { rl ->
+            // The analysed depth also shapes the particle light when the clip's Luz 3D is turned off.
+            val depthRelight = relight ?: clip.relight?.takeIf { particleLights.isNotEmpty() && it.hasAiDepthMap }
+            val depthRequest = depthRelight?.let { rl ->
                 val lookup = if (clip.kind == MediaKind.VIDEO && rl.isVideoSequence) {
                     (clip.trimStartMs + srcOffsetMs - rl.sourceTrimStartMs).coerceAtLeast(0L)
                 } else 0L
@@ -1045,24 +1144,37 @@ class DesktopVideoExportEngine {
                     flipV = pose.flipVertical,
                     quarterTurns = pose.rotateQuarterTurns
                 )
+                // Exact placement of this picture on the final canvas (same maths as the drawing below).
+                val placement = if (particleLights.isNotEmpty() || placementSink != null) {
+                    ParticleTrackResolver.mainClipPlacement(
+                        state, clip, clipStartMs, localMs, rawImg.width, rawImg.height, w, h, pixelSnap = true
+                    ).let { p -> if (frameToCanvas != null) p.then(frameToCanvas) else p }
+                } else null
+                if (placement != null && placementSink != null) {
+                    placementSink.add(RenderedLayerPlacement(clip.id, false, clip.uriString, rawImg.width, rawImg.height, placement))
+                }
+                val lit = DesktopParticleCompositor.layerRelight(clip.relight, particleLights, placement, oriented.width, oriented.height)
                 val working = DesktopFrameCompositor.applyVisualFxBufferedImage(
                     src = oriented,
                     chromaKey = clip.chromaKey,
-                    relight = relight,
+                    relight = lit.config,
                     enhance = enhance,
                     videoEffect = clip.videoEffect,
                     mask = MaskConfig(),
                     localTimeMs = localMs,
                     colorManagement = clip.colorManagement,
                     // Same crop / flip / quarter turns as the picture, so the relief stays on the person.
-                    relightDepthRequest = depthRequest?.oriented(
+                    relightDepthRequest = depthRequest?.takeIf { lit.depthSource != null }?.oriented(
                         crop = pose.crop,
                         flipHorizontal = pose.flipHorizontal,
                         flipVertical = pose.flipVertical,
                         rotateQuarterTurns = pose.rotateQuarterTurns,
                         sourceWidth = rawImg.width,
                         sourceHeight = rawImg.height
-                    )
+                    ),
+                    relightLightsOnly = lit.lightsOnly,
+                    relightFlatDepth = lit.flatDepth,
+                    relightWorkingHeight = lit.workingHeight
                 )
                 val savedTx = AffineTransform(contentG.transform)
                 val savedComp = contentG.composite
@@ -1141,6 +1253,10 @@ class DesktopVideoExportEngine {
         return DesktopClipPlaybackFx.applyMainClipVideoFade(out, clip, clipStartMs, localMs, state)
     }
 
+    /**
+     * One overlay layer. [particleLights] are the lights of the emitters drawn above this layer (canvas px): they
+     * relight a video/photo layer. [placementSink] receives the placement of a video/photo layer when it is drawn.
+     */
     private fun drawOverlay(
         canvas: BufferedImage,
         g: Graphics2D,
@@ -1149,13 +1265,22 @@ class DesktopVideoExportEngine {
         projectTimeMs: Long,
         canvasW: Int,
         canvasH: Int,
-        loadImage: (String) -> BufferedImage?
+        loadImage: (String) -> BufferedImage?,
+        particleLights: List<DesktopParticleCompositor.CanvasLight> = emptyList(),
+        placementSink: MutableList<RenderedLayerPlacement>? = null
     ) {
         val localMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
         val effDurMs = state.effectiveDurationMs(item)
         val anim = MotionMath.evaluateOverlayAnimation(item.animation, localMs, effDurMs)
-        val pose = item.evaluateTransformAt(localMs)
         val fadeAlpha = ClipFadeMath.videoFadeAlpha(localMs, effDurMs, item.videoFadeInMs, item.videoFadeOutMs)
+        if (item.type == OverlayType.PARTICLES) {
+            // Particles sit where the emitter pose puts them (tracked object or the layer's own position); the pose
+            // opacity is applied by the simulation, the in/out animation and the fades here. The animation's scale and
+            // offsets would move or hide the emitter, so only its alpha is used.
+            DesktopParticleCompositor.drawEmitter(canvas, state, item, localMs, (anim.alphaMul * fadeAlpha).coerceIn(0f, 1f))
+            return
+        }
+        val pose = item.evaluateTransformAt(localMs)
         val alpha = (pose.opacity * anim.alphaMul * fadeAlpha).coerceIn(0f, 1f)
         val effScale = (pose.scale * anim.scaleMul).coerceIn(0.01f, 8f)
         if (alpha <= 0.005f || effScale <= 0.015f) return
@@ -1168,6 +1293,7 @@ class DesktopVideoExportEngine {
             )
         } else localMs
 
+        var mediaPlacement: RenderedLayerPlacement? = null
         val preloadedMedia: BufferedImage? = if (item.type == OverlayType.TEXT) {
             null
         } else {
@@ -1175,7 +1301,6 @@ class DesktopVideoExportEngine {
                 (item.trimStartMs + srcOff - item.cutout!!.sourceTrimStartMs).coerceAtLeast(0L)
             } else localMs
             val cutoutPath = item.cutout?.resolveCutoutFramePath(cutoutLookup)
-            val relight = item.relight?.takeIf { it.enabled }
             val enhance = item.enhance?.takeIf { !it.isIdentity() }
             val upscalePath = enhance?.takeIf { it.hasUpscaledMedia() }?.let { en ->
                 val l = if (item.type == OverlayType.VIDEO && en.isVideoSequence) {
@@ -1210,26 +1335,38 @@ class DesktopVideoExportEngine {
                     flipV = pose.flipVertical,
                     quarterTurns = pose.rotateQuarterTurns
                 )
-                val dLookup = if (relight != null && item.type == OverlayType.VIDEO && relight.isVideoSequence) {
-                    (item.trimStartMs + srcOff - relight.sourceTrimStartMs).coerceAtLeast(0L)
+                // Exact placement of this layer on the canvas (same maths as the drawing below).
+                val placement = if (particleLights.isNotEmpty() || placementSink != null) {
+                    ParticleTrackResolver.overlayPlacement(state, item, localMs, rawImg.width, rawImg.height, canvasW, canvasH, pixelSnap = true)
+                } else null
+                if (placement != null && placementSink != null) {
+                    mediaPlacement = RenderedLayerPlacement(item.id, true, item.uriString, rawImg.width, rawImg.height, placement)
+                }
+                val lit = DesktopParticleCompositor.layerRelight(item.relight, particleLights, placement, oriented.width, oriented.height)
+                val depthRelight = lit.depthSource
+                val dLookup = if (depthRelight != null && item.type == OverlayType.VIDEO && depthRelight.isVideoSequence) {
+                    (item.trimStartMs + srcOff - depthRelight.sourceTrimStartMs).coerceAtLeast(0L)
                 } else 0L
                 DesktopFrameCompositor.applyVisualFxBufferedImage(
                     src = oriented,
                     chromaKey = item.chromaKey,
-                    relight = relight,
+                    relight = lit.config,
                     enhance = enhance,
                     videoEffect = item.videoEffect,
                     mask = item.mask,
                     localTimeMs = localMs,
                     colorManagement = item.colorManagement,
-                    relightDepthRequest = relight?.resolveDepthRequest(dLookup)?.oriented(
+                    relightDepthRequest = depthRelight?.resolveDepthRequest(dLookup)?.oriented(
                         crop = pose.crop,
                         flipHorizontal = pose.flipHorizontal,
                         flipVertical = pose.flipVertical,
                         rotateQuarterTurns = pose.rotateQuarterTurns,
                         sourceWidth = rawImg.width,
                         sourceHeight = rawImg.height
-                    )
+                    ),
+                    relightLightsOnly = lit.lightsOnly,
+                    relightFlatDepth = lit.flatDepth,
+                    relightWorkingHeight = lit.workingHeight
                 )
             } else null
         }
@@ -1243,6 +1380,7 @@ class DesktopVideoExportEngine {
         val animSx = sx * anim.scaleXMul
         val animSy = sy * anim.scaleYMul
         if (DesktopOverlayFx.isCollapsed(animSx, animSy)) return
+        if (placementSink != null && preloadedMedia != null) mediaPlacement?.let(placementSink::add)
 
         fun drawTransformedContent(targetG: Graphics2D, drawAlpha: Float) {
             val savedTx = AffineTransform(targetG.transform)
@@ -1273,7 +1411,7 @@ class DesktopVideoExportEngine {
                         targetG.drawImage(working, -dw / 2, -dh / 2, dw, dh, null)
                         targetG.composite = oldComp
                     }
-                    // Particle emitters are not drawn through the transformed-content path.
+                    // Emitters are drawn by DesktopParticleCompositor (see the start of drawOverlay).
                     OverlayType.PARTICLES -> Unit
                 }
             } finally {

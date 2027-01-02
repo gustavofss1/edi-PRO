@@ -1,5 +1,6 @@
 package com.edipro.desktop.ai
 
+import com.edipro.desktop.media.DesktopMediaEngine
 import com.edipro.videoeditor.model.ParticleTrackData
 
 /** How the tracker chooses what to follow: by itself (a hand when the click lands on one), or forced. */
@@ -44,16 +45,72 @@ class DetectedHand(
 /**
  * Follows a hand or an object through a clip so a particle emitter can stick to it.
  *
- * The work runs in the isolated AI worker JVM. Cancelling the calling coroutine stops the worker and its FFmpeg
- * child.
+ * The work runs in isolated AI worker JVMs. Cancelling [track] stops its worker and FFmpeg at once. [detectHands] runs in
+ * one warm worker shared by the whole app (it leaves by itself after a while without calls), so the pick mode's calls
+ * skip the JVM start and the model loading; cancelling one returns at once and its late answer is dropped.
  */
 class DesktopParticleTracker(private val models: DesktopModelManager) {
 
     /** Tracks [req] over its range. The result is a complete [ParticleTrackData], ready to store on the emitter. */
-    suspend fun track(req: ParticleTrackRequest, onProgress: (Float, String) -> Unit): Result<ParticleTrackData> =
-        Result.failure(UnsupportedOperationException("O rastreamento ainda não está disponível nesta versão."))
+    suspend fun track(req: ParticleTrackRequest, onProgress: (Float, String) -> Unit): Result<ParticleTrackData> {
+        val file = DesktopMediaEngine.resolveLocalFile(req.sourceFilePath)
+        if (!file.isFile) return Result.failure(IllegalStateException("O arquivo do clipe não foi encontrado: ${file.name}"))
+        if (req.modeHint == ParticleTrackModeHint.HAND && !models.isHandTrackerReady()) {
+            return Result.failure(IllegalStateException(DesktopModelManager.HAND_MODELS_MISSING_MESSAGE))
+        }
+        val request = AiWorkerRequest(
+            jobType = DesktopAiWorkerMain.JOB_TRACK,
+            resultFilePath = "",
+            clipId = req.targetClipId,
+            sourceFilePath = file.absolutePath,
+            isVideo = req.isVideo,
+            trimStartMs = req.rangeStartMs,
+            trimEndMs = req.rangeEndMs,
+            trackModeHintName = req.modeHint.name,
+            trackSeedU = req.seedU,
+            trackSeedV = req.seedV,
+            trackSeedSourceMs = req.seedSourceMs,
+            trackTargetUri = req.targetUri,
+            trackTargetIsOverlay = req.targetIsOverlay
+        )
+        return DesktopAiWorkerClient.runIsolatedJob(request, TRACK_HEAP_MB, onProgress).mapCatching { resp ->
+            DesktopAiWorkerClient.toParticleTrackData(resp).also {
+                if (it.points.isEmpty()) throw IllegalStateException("O rastreamento não encontrou o ponto clicado.")
+            }
+        }
+    }
 
     /** Hands visible in ONE frame (palm detection plus landmarks), used to highlight them before the click. */
-    suspend fun detectHands(sourceFilePath: String, isVideo: Boolean, sourceMs: Long): Result<List<DetectedHand>> =
-        Result.failure(UnsupportedOperationException("A detecção de mãos ainda não está disponível nesta versão."))
+    suspend fun detectHands(sourceFilePath: String, isVideo: Boolean, sourceMs: Long): Result<List<DetectedHand>> {
+        val file = DesktopMediaEngine.resolveLocalFile(sourceFilePath)
+        if (!file.isFile) return Result.failure(IllegalStateException("O arquivo do clipe não foi encontrado: ${file.name}"))
+        if (!models.isHandTrackerReady()) {
+            return Result.failure(IllegalStateException(DesktopModelManager.HAND_MODELS_MISSING_MESSAGE))
+        }
+        val request = AiWorkerRequest(
+            jobType = DesktopAiWorkerMain.JOB_DETECT_HANDS,
+            resultFilePath = "",
+            sourceFilePath = file.absolutePath,
+            isVideo = isVideo,
+            trackSeedSourceMs = sourceMs.coerceAtLeast(0L)
+        )
+        val result = warmHands.run(request, DETECT_TIMEOUT_MS)
+            ?: DesktopAiWorkerClient.runIsolatedJob(request, DETECT_HEAP_MB, QUICK_JOB_JVM_ARGS) { _, _ -> }
+        return result.mapCatching { DesktopAiWorkerClient.toDetectedHands(it) }
+    }
+
+    internal companion object {
+        /** Frames are streamed, never all held: 1 GB of heap is plenty even for long clips. */
+        private const val TRACK_HEAP_MB = 1024
+        private const val DETECT_HEAP_MB = 512
+        /** Small jobs: a JVM that starts fast beats one that runs fast. */
+        private val QUICK_JOB_JVM_ARGS = listOf("-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-Xshare:auto")
+        /** One frame takes well under a second; a call this long means the worker hangs (it is then replaced). */
+        private const val DETECT_TIMEOUT_MS = 30_000L
+        /** The warm worker leaves after this long without a call (the pick mode calls on every new frame). */
+        private const val WARM_IDLE_EXIT_MS = 90_000L
+
+        /** The app's warm hand-detection worker. */
+        internal val warmHands = WarmAiWorker(DesktopAiWorkerMain.JOB_HANDS_SERVER, DETECT_HEAP_MB, QUICK_JOB_JVM_ARGS, WARM_IDLE_EXIT_MS)
+    }
 }

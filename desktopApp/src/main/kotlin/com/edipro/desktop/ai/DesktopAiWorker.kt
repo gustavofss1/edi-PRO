@@ -1,6 +1,8 @@
 package com.edipro.desktop.ai
 
+import com.edipro.desktop.media.DesktopMediaEngine
 import com.edipro.desktop.platform.DesktopPaths
+import com.edipro.videoeditor.ai.HandTrackMath
 import com.edipro.videoeditor.model.AutoReframeData
 import com.edipro.videoeditor.model.BackgroundCutoutData
 import com.edipro.videoeditor.model.BeatAnalysisResult
@@ -9,6 +11,10 @@ import com.edipro.videoeditor.model.BgRemovalModelVariant
 import com.edipro.videoeditor.model.CaptionLanguage
 import com.edipro.videoeditor.model.CaptionSegment
 import com.edipro.videoeditor.model.CutoutBackgroundMode
+import com.edipro.videoeditor.model.ParticleAnchor
+import com.edipro.videoeditor.model.ParticleTrackData
+import com.edipro.videoeditor.model.ParticleTrackMode
+import com.edipro.videoeditor.model.ParticleTrackPoint
 import com.edipro.videoeditor.model.ReframeFramingMode
 import com.edipro.videoeditor.model.ReframeKeyframe
 import com.edipro.videoeditor.model.ReframeSmoothness
@@ -29,13 +35,32 @@ import com.edipro.videoeditor.model.VideoEnhanceData
 import com.edipro.videoeditor.model.VoiceEffectType
 import com.edipro.videoeditor.model.WhisperModelVariant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileDescriptor
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.io.PrintStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Serializable job specification passed to the isolated child JVM (`--ai-worker <job.json>`).
@@ -75,7 +100,23 @@ data class AiWorkerRequest(
     val speedKeyframeValues: List<Float> = emptyList(),
     val smoothnessName: String = "SMOOTH",
     val framingModeName: String = "PORTRAIT_9_16",
-    val manualZoomBoost: Float = 1.0f
+    val manualZoomBoost: Float = 1.0f,
+    // ---- Particle tracking (JOB_TRACK) and hand detection (JOB_DETECT_HANDS) ----
+    // JOB_TRACK tracks [trimStartMs, trimEndMs] (absolute source ms) of sourceFilePath for the clip clipId.
+    /** [ParticleTrackModeHint] name. */
+    val trackModeHintName: String = "AUTO",
+    /** Clicked point in the raw auto-rotated source frame (0..1). */
+    val trackSeedU: Float = 0.5f,
+    val trackSeedV: Float = 0.5f,
+    /** Absolute source ms of the clicked frame (JOB_TRACK) or of the frame to search (JOB_DETECT_HANDS); -1 = start. */
+    val trackSeedSourceMs: Long = -1L,
+    val trackTargetUri: String = "",
+    val trackTargetIsOverlay: Boolean = false,
+    val trackMaxFps: Int = DesktopParticleTrackEngine.DEFAULT_MAX_FPS,
+    val trackMaxFrames: Int = DesktopParticleTrackEngine.DEFAULT_MAX_FRAMES,
+    val trackMaxDim: Int = DesktopParticleTrackEngine.DEFAULT_MAX_DIM,
+    /** Warm worker ([DesktopAiWorkerMain.JOB_HANDS_SERVER]): it leaves after this long without a request. */
+    val serverIdleExitMs: Long = 90_000L
 )
 
 @Serializable
@@ -115,7 +156,32 @@ data class AiWorkerResponse(
     val reframeKfZoom: List<Float> = emptyList(),
     val reframeKfConf: List<Float> = emptyList(),
     val reframeFacesDetected: Int = 0,
-    val reframeTotalFrames: Int = 0
+    val reframeTotalFrames: Int = 0,
+    // ---- JOB_TRACK: a ParticleTrackData as flat lists (x, y in source uv; size over the short side) ----
+    val trackTargetClipId: String = "",
+    val trackTargetUri: String = "",
+    val trackTargetIsOverlay: Boolean = false,
+    val trackFrameW: Int = 0,
+    val trackFrameH: Int = 0,
+    val trackModeName: String = "",
+    val trackAnchorName: String = "",
+    val trackReferenceSize: Float = 0f,
+    val trackFollowScale: Boolean = true,
+    val trackFollowRotation: Boolean = false,
+    val trackTimesMs: List<Long> = emptyList(),
+    val trackX: List<Float> = emptyList(),
+    val trackY: List<Float> = emptyList(),
+    val trackSize: List<Float> = emptyList(),
+    val trackAngleDeg: List<Float> = emptyList(),
+    val trackConf: List<Float> = emptyList(),
+    val trackFoundFrames: Int = 0,
+    val trackTotalFrames: Int = 0,
+    // ---- JOB_DETECT_HANDS: hands of one frame (landmarks: 42 floats per hand, x0,y0,x1,y1,... in source uv) ----
+    val handFrameW: Int = 0,
+    val handFrameH: Int = 0,
+    val handScores: List<Float> = emptyList(),
+    val handRightProbs: List<Float> = emptyList(),
+    val handLandmarksUv: List<Float> = emptyList()
 )
 
 /**
@@ -136,8 +202,20 @@ object DesktopAiWorkerMain {
     const val JOB_RELIGHT = "RELIGHT"
     const val JOB_SUPER_RES = "SUPER_RES"
     const val JOB_AUTO_REFRAME = "AUTO_REFRAME"
+    const val JOB_TRACK = "TRACK"
+    const val JOB_DETECT_HANDS = "DETECT_HANDS"
+    /** A warm worker that answers [JOB_DETECT_HANDS] requests one per stdin line (see [WarmAiWorker]). */
+    const val JOB_HANDS_SERVER = "HANDS_SERVER"
+    /** Prefix of a warm worker's answer line: `RESULT|<request id>|<AiWorkerResponse json>`. */
+    const val SERVER_RESULT_PREFIX = "RESULT|"
+    /** Exit code of a worker that left because the app that started it is gone. */
+    const val EXIT_PARENT_GONE = 5
+    private const val PARENT_POLL_MS = 400L
 
     fun runFromCli(jobFilePath: String): Int {
+        // The parent reads these pipes as UTF-8; under a C/POSIX locale the JVM default would turn "…" and accents into "?".
+        System.setOut(PrintStream(FileOutputStream(FileDescriptor.out), true, Charsets.UTF_8))
+        System.setErr(PrintStream(FileOutputStream(FileDescriptor.err), true, Charsets.UTF_8))
         val jobFile = File(jobFilePath)
         if (!jobFile.exists()) {
             System.err.println("Worker job file not found: $jobFilePath")
@@ -148,6 +226,12 @@ object DesktopAiWorkerMain {
                 System.err.println("Invalid worker job JSON: ${e.message}")
                 return 3
             }
+        // A worker must not outlive the app: if the app crashes or is killed, nothing else would stop a long job.
+        watchParent()
+        if (req.jobType == JOB_HANDS_SERVER) {
+            runCatching { jobFile.delete() }
+            return runHandsServer(req)
+        }
 
         val response = runBlocking {
             executeRequest(req) { p, stage ->
@@ -380,11 +464,164 @@ object DesktopAiWorkerMain {
                     )
                 }
 
+                JOB_TRACK -> {
+                    val hint = runCatching { ParticleTrackModeHint.valueOf(req.trackModeHintName) }
+                        .getOrDefault(ParticleTrackModeHint.AUTO)
+                    val result = DesktopParticleTrackEngine(models).track(
+                        DesktopParticleTrackEngine.TrackRequest(
+                            sourceFile = DesktopMediaEngine.resolveLocalFile(req.sourceFilePath),
+                            isVideo = req.isVideo,
+                            rangeStartMs = req.trimStartMs,
+                            rangeEndMs = req.trimEndMs,
+                            seedSourceMs = req.trackSeedSourceMs,
+                            seedU = req.trackSeedU,
+                            seedV = req.trackSeedV,
+                            modeHint = hint,
+                            targetClipId = req.clipId,
+                            targetUri = req.trackTargetUri,
+                            targetIsOverlay = req.trackTargetIsOverlay,
+                            maxFps = req.trackMaxFps,
+                            maxFrames = req.trackMaxFrames,
+                            maxDim = req.trackMaxDim
+                        ),
+                        onProgress
+                    ).getOrThrow()
+                    trackResponse(result.data, result.foundFrames, result.totalFrames)
+                }
+
+                JOB_DETECT_HANDS -> {
+                    val found = DesktopParticleTrackEngine(models).detectHands(
+                        DesktopMediaEngine.resolveLocalFile(req.sourceFilePath),
+                        req.isVideo,
+                        req.trackSeedSourceMs.coerceAtLeast(0L),
+                        onProgress
+                    ).getOrThrow()
+                    handsResponse(found)
+                }
+
                 else -> AiWorkerResponse(success = false, errorMessage = "Tipo de trabalho IA desconhecido: ${req.jobType}")
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             AiWorkerResponse(success = false, errorMessage = t.message ?: "Erro ao processar IA (${req.jobType}).")
         }
+    }
+
+    /** [ParticleTrackData] as a JOB_TRACK response (see [DesktopAiWorkerClient.toParticleTrackData]). */
+    fun trackResponse(data: ParticleTrackData, foundFrames: Int, totalFrames: Int): AiWorkerResponse = AiWorkerResponse(
+        success = true,
+        trackTargetClipId = data.targetClipId,
+        trackTargetUri = data.targetUri.orEmpty(),
+        trackTargetIsOverlay = data.targetIsOverlay,
+        trackFrameW = data.frameWidth,
+        trackFrameH = data.frameHeight,
+        trackModeName = data.mode.name,
+        trackAnchorName = data.anchor.name,
+        trackReferenceSize = data.referenceSize,
+        trackFollowScale = data.followScale,
+        trackFollowRotation = data.followRotation,
+        trackTimesMs = data.points.map { it.sourceTimeMs },
+        trackX = data.points.map { it.x },
+        trackY = data.points.map { it.y },
+        trackSize = data.points.map { it.size },
+        trackAngleDeg = data.points.map { it.angleDeg },
+        trackConf = data.points.map { it.confidence },
+        trackFoundFrames = foundFrames,
+        trackTotalFrames = totalFrames
+    )
+
+    /** Hands of one frame as a JOB_DETECT_HANDS response (see [DesktopAiWorkerClient.toDetectedHands]). */
+    fun handsResponse(found: DesktopParticleTrackEngine.HandsInFrame): AiWorkerResponse = AiWorkerResponse(
+        success = true,
+        handFrameW = found.frameWidth,
+        handFrameH = found.frameHeight,
+        handScores = found.hands.map { it.presence },
+        handRightProbs = found.hands.map { it.handedness },
+        handLandmarksUv = found.hands.flatMap { h -> h.landmarksUv.toList() }
+    )
+
+    /**
+     * Ends this worker as soon as the app that started it is gone (closed, crashed or killed): the worker is then given
+     * to another parent, so its parent pid changes. FFmpeg and anything else it started go first.
+     */
+    private fun watchParent() {
+        val parent = ProcessHandle.current().parent().map { it.pid() }.orElse(-1L)
+        if (parent <= 1L) return
+        Thread({
+            while (true) {
+                try {
+                    Thread.sleep(PARENT_POLL_MS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                val now = ProcessHandle.current().parent().map { it.pid() }.orElse(-1L)
+                if (now != parent) {
+                    ProcessHandle.current().descendants().forEach { runCatching { it.destroyForcibly() } }
+                    Runtime.getRuntime().halt(EXIT_PARENT_GONE)
+                }
+            }
+        }, "edipro-ai-worker-parent").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * The warm hand-detection worker ([WarmAiWorker]): one [JOB_DETECT_HANDS] request per stdin line (`id|request json`),
+     * one answer per stdout line (`RESULT|id|response json`), the hand models kept loaded from one request to the next.
+     * It leaves when its stdin closes (the app closed it, or is gone) or after [AiWorkerRequest.serverIdleExitMs] without
+     * a request.
+     */
+    private fun runHandsServer(req: AiWorkerRequest): Int {
+        val idleNanos = TimeUnit.MILLISECONDS.toNanos(req.serverIdleExitMs.coerceIn(1_000L, 30 * 60_000L))
+        val lastUse = AtomicLong(System.nanoTime())
+        val busy = AtomicBoolean(false)
+        Thread({
+            while (true) {
+                try {
+                    Thread.sleep(200L)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!busy.get() && System.nanoTime() - lastUse.get() > idleNanos) {
+                    System.out.flush()
+                    Runtime.getRuntime().halt(0)
+                }
+            }
+        }, "edipro-hands-idle").apply {
+            isDaemon = true
+            start()
+        }
+        val input = System.`in`.bufferedReader(Charsets.UTF_8)
+        DesktopParticleTrackEngine(DesktopModelManager()).HandsSession().use { session ->
+            while (true) {
+                val line = input.readLine() ?: break
+                busy.set(true)
+                try {
+                    val bar = line.indexOf('|')
+                    if (bar <= 0) continue
+                    val id = line.substring(0, bar)
+                    val r = runCatching { json.decodeFromString(AiWorkerRequest.serializer(), line.substring(bar + 1)) }.getOrNull()
+                    val resp = when {
+                        r == null || r.jobType != JOB_DETECT_HANDS ->
+                            AiWorkerResponse(success = false, errorMessage = "Pedido inválido para a busca de mãos.")
+                        else -> runBlocking {
+                            session.detect(DesktopMediaEngine.resolveLocalFile(r.sourceFilePath), r.isVideo, r.trackSeedSourceMs.coerceAtLeast(0L))
+                        }.fold(
+                            onSuccess = { handsResponse(it) },
+                            onFailure = { AiWorkerResponse(success = false, errorMessage = it.message ?: "Não foi possível procurar mãos neste quadro.") }
+                        )
+                    }
+                    println(SERVER_RESULT_PREFIX + id + "|" + json.encodeToString(AiWorkerResponse.serializer(), resp))
+                    System.out.flush()
+                } finally {
+                    lastUse.set(System.nanoTime())
+                    busy.set(false)
+                }
+            }
+        }
+        return 0
     }
 
     private fun reconstructSpeed(req: AiWorkerRequest): SpeedAutomation {
@@ -395,9 +632,72 @@ object DesktopAiWorkerMain {
 
 /**
  * Spawns the isolated `--ai-worker` child JVM subprocess for every ONNX task, streaming progress
- * back to Compose UI, terminating immediately on cancellation, and cleanly reporting OOM kills.
+ * back to Compose UI, and cleanly reporting OOM kills. Cancelling the calling coroutine kills the worker
+ * and everything it started (FFmpeg) at once, and closing the app kills any worker still running.
  */
 object DesktopAiWorkerClient {
+
+    /** Workers running now, killed (with their children) if the app exits while they run. */
+    private val liveWorkers: MutableSet<Process> = ConcurrentHashMap.newKeySet()
+
+    private val shutdownHookInstalled = AtomicBoolean(false)
+
+    /** Registers (once per app run) the exit hook that kills the workers still running. */
+    private fun installShutdownHookOnce() {
+        if (!shutdownHookInstalled.compareAndSet(false, true)) return
+        runCatching {
+            Runtime.getRuntime().addShutdownHook(
+                Thread({ liveWorkers.toList().forEach { killProcessTree(it) } }, "edipro-ai-worker-cleanup")
+            )
+        }
+    }
+
+    /** Starts a worker JVM and registers it for the exit hook. */
+    internal fun startWorker(pb: ProcessBuilder): Process {
+        installShutdownHookOnce()
+        val p = pb.start()
+        liveWorkers.add(p)
+        return p
+    }
+
+    /** A worker that ended (or was killed) no longer needs the exit hook. */
+    internal fun forgetWorker(process: Process) {
+        liveWorkers.remove(process)
+    }
+
+    /**
+     * Command line of a worker JVM running [jobFile] with at most [maxHeapMb] of heap, or null when no worker JVM can be
+     * started here (no java binary or class path, e.g. a restricted test runner).
+     */
+    internal fun workerCommand(jobFile: File, maxHeapMb: Int, extraJvmArgs: List<String>): List<String>? {
+        val javaBin = File(System.getProperty("java.home"), "bin/java").absolutePath
+        val classpath = System.getProperty("java.class.path")
+        if (!File(javaBin).exists() || classpath.isNullOrBlank()) return null
+        return buildList {
+            add(javaBin)
+            add("-Xmx${maxHeapMb.coerceIn(256, 3072)}m")
+            add("-Djava.awt.headless=true")
+            addAll(extraJvmArgs)
+            add("-cp")
+            add(classpath)
+            add("com.edipro.desktop.MainKt")
+            add("--ai-worker")
+            add(jobFile.absolutePath)
+        }
+    }
+
+    /**
+     * Kills [process] and all its descendants (FFmpeg started by the worker). Children go first: once the worker
+     * is dead they are re-parented and can no longer be found from it.
+     */
+    fun killProcessTree(process: Process) {
+        val children = runCatching { process.descendants().toList() }.getOrDefault(emptyList())
+        children.forEach { runCatching { it.destroyForcibly() } }
+        runCatching { process.destroyForcibly() }
+        // A child started while the list above was taken dies here.
+        runCatching { process.descendants().forEach { it.destroyForcibly() } }
+        children.forEach { runCatching { it.destroyForcibly() } }
+    }
 
     fun parseProgressLine(line: String): Pair<Float, String>? {
         if (!line.startsWith("PROGRESS|")) return null
@@ -409,9 +709,21 @@ object DesktopAiWorkerClient {
         return p to stage
     }
 
+    /**
+     * Runs [request] in a new worker JVM with at most [maxHeapMb] of heap. Cancelling the coroutine kills the worker
+     * tree and returns at once (the cancellation is rethrown).
+     */
     suspend fun runIsolatedJob(
         request: AiWorkerRequest,
         maxHeapMb: Int = 2048,
+        onProgress: (Float, String) -> Unit
+    ): Result<AiWorkerResponse> = runIsolatedJob(request, maxHeapMb, emptyList(), onProgress)
+
+    /** [runIsolatedJob] with [extraJvmArgs] for the worker JVM (placed before the main class). */
+    suspend fun runIsolatedJob(
+        request: AiWorkerRequest,
+        maxHeapMb: Int,
+        extraJvmArgs: List<String>,
         onProgress: (Float, String) -> Unit
     ): Result<AiWorkerResponse> = withContext(Dispatchers.IO) {
         val workDir = DesktopPaths.workerDir.apply { mkdirs() }
@@ -421,47 +733,62 @@ object DesktopAiWorkerClient {
         val finalReq = request.copy(resultFilePath = resultFile.absolutePath)
         jobFile.writeText(DesktopAiWorkerMain.json.encodeToString(AiWorkerRequest.serializer(), finalReq), Charsets.UTF_8)
 
-        val javaBin = File(System.getProperty("java.home"), "bin/java").absolutePath
-        val classpath = System.getProperty("java.class.path")
-
-        if (!File(javaBin).exists() || classpath.isNullOrBlank()) {
+        val cmd = workerCommand(jobFile, maxHeapMb, extraJvmArgs)
+        if (cmd == null) {
             // Safe fallback (e.g., restricted test runner) -> run in-process
-            val resp = DesktopAiWorkerMain.executeRequest(finalReq, onProgress)
-            runCatching { jobFile.delete() }
-            runCatching { resultFile.delete() }
-            return@withContext if (resp.success) Result.success(resp) else Result.failure(IllegalStateException(resp.errorMessage ?: "Erro na IA."))
+            try {
+                val resp = DesktopAiWorkerMain.executeRequest(finalReq, onProgress)
+                return@withContext if (resp.success) Result.success(resp) else Result.failure(IllegalStateException(resp.errorMessage ?: "Erro na IA."))
+            } finally {
+                runCatching { jobFile.delete() }
+                runCatching { resultFile.delete() }
+            }
         }
-
-        val cmd = listOf(
-            javaBin,
-            "-Xmx${maxHeapMb.coerceIn(768, 3072)}m",
-            "-Djava.awt.headless=true",
-            "-cp", classpath,
-            "com.edipro.desktop.MainKt",
-            "--ai-worker", jobFile.absolutePath
-        )
 
         var proc: Process? = null
         try {
             val pb = ProcessBuilder(cmd).redirectErrorStream(false)
             pb.environment()["MALLOC_ARENA_MAX"] = "2"
-            proc = pb.start()
-            val errLines = mutableListOf<String>()
+            val p = startWorker(pb)
+            proc = p
+            runCatching { p.outputStream.close() }
+            // The LAST lines matter (a late stack trace explains the failure).
+            val errLines = ArrayDeque<String>()
             val errThread = Thread {
                 runCatching {
-                    proc.errorStream.bufferedReader().forEachLine { line ->
-                        if (errLines.size < 40) errLines.add(line)
+                    p.errorStream.bufferedReader().forEachLine { line ->
+                        synchronized(errLines) {
+                            errLines.addLast(line)
+                            while (errLines.size > 60) errLines.removeFirst()
+                        }
                     }
                 }
             }.apply { isDaemon = true; start() }
 
-            proc.inputStream.bufferedReader().use { reader ->
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    parseProgressLine(line)?.let { (p, stage) -> onProgress(p, stage) }
+            val exitCode = coroutineScope {
+                // Blocking pipe reads ignore cancellation: this watcher kills the tree so they return at once.
+                val killer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        killProcessTree(p)
+                    }
+                }
+                try {
+                    p.inputStream.bufferedReader().use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            ensureActive()
+                            parseProgressLine(line)?.let { (pr, stage) -> onProgress(pr, stage) }
+                        }
+                    }
+                    val code = p.waitFor()
+                    ensureActive()
+                    code
+                } finally {
+                    killer.cancel()
                 }
             }
-            val exitCode = proc.waitFor()
             runCatching { errThread.join(1000L) }
 
             if (exitCode == 137 || exitCode == 134) {
@@ -485,16 +812,20 @@ object DesktopAiWorkerClient {
                 }
             }
 
-            val errTail = errLines.takeLast(3).joinToString(" | ").ifBlank { "código $exitCode" }
+            val errTail = synchronized(errLines) { errLines.filter { it.isNotBlank() }.takeLast(3) }
+                .joinToString(" | ").ifBlank { "código $exitCode" }
             Result.failure(IllegalStateException("Falha ao executar processo isolado de IA ($errTail)."))
         } catch (ce: CancellationException) {
-            proc?.destroyForcibly()
+            proc?.let { killProcessTree(it) }
             throw ce
         } catch (t: Throwable) {
-            proc?.destroyForcibly()
+            proc?.let { killProcessTree(it) }
             Result.failure(IllegalStateException(t.message ?: "Erro ao executar IA."))
         } finally {
-            runCatching { proc?.destroyForcibly() }
+            proc?.let {
+                killProcessTree(it)
+                liveWorkers.remove(it)
+            }
             runCatching { jobFile.delete() }
             runCatching { resultFile.delete() }
         }
@@ -604,5 +935,213 @@ object DesktopAiWorkerClient {
             facesDetectedFrames = resp.reframeFacesDetected,
             totalAnalyzedFrames = resp.reframeTotalFrames
         )
+    }
+
+    /** JOB_TRACK response -> [ParticleTrackData] (points sorted by time; lists of unequal length are cut to the shortest). */
+    fun toParticleTrackData(resp: AiWorkerResponse): ParticleTrackData {
+        val n = minOf(
+            minOf(resp.trackTimesMs.size, resp.trackX.size, resp.trackY.size),
+            minOf(resp.trackSize.size, resp.trackAngleDeg.size, resp.trackConf.size)
+        )
+        val points = (0 until n).map { i ->
+            ParticleTrackPoint(
+                sourceTimeMs = resp.trackTimesMs[i],
+                x = resp.trackX[i],
+                y = resp.trackY[i],
+                size = resp.trackSize[i],
+                angleDeg = resp.trackAngleDeg[i],
+                confidence = resp.trackConf[i]
+            )
+        }.sortedBy { it.sourceTimeMs }
+        return ParticleTrackData(
+            targetClipId = resp.trackTargetClipId,
+            targetIsOverlay = resp.trackTargetIsOverlay,
+            targetUri = resp.trackTargetUri.ifBlank { null },
+            frameWidth = resp.trackFrameW,
+            frameHeight = resp.trackFrameH,
+            mode = runCatching { ParticleTrackMode.valueOf(resp.trackModeName) }.getOrDefault(ParticleTrackMode.OBJECT),
+            anchor = runCatching { ParticleAnchor.valueOf(resp.trackAnchorName) }.getOrDefault(ParticleAnchor.POINT),
+            referenceSize = resp.trackReferenceSize,
+            points = points,
+            followScale = resp.trackFollowScale,
+            followRotation = resp.trackFollowRotation
+        )
+    }
+
+    /** JOB_DETECT_HANDS response -> hands (isRight is null while the model is unsure). */
+    fun toDetectedHands(resp: AiWorkerResponse): List<DetectedHand> {
+        val stride = HandTrackMath.LANDMARK_COUNT * 2
+        val n = minOf(resp.handScores.size, resp.handRightProbs.size, resp.handLandmarksUv.size / stride)
+        return (0 until n).map { i ->
+            val right = resp.handRightProbs[i]
+            DetectedHand(
+                score = resp.handScores[i],
+                landmarksUv = FloatArray(stride) { k -> resp.handLandmarksUv[i * stride + k] },
+                isRight = when {
+                    right >= HANDEDNESS_SURE -> true
+                    right <= 1f - HANDEDNESS_SURE -> false
+                    else -> null
+                }
+            )
+        }
+    }
+
+    /** The hand model's right-hand probability above this (or below 1 - this) is trusted. */
+    private const val HANDEDNESS_SURE = 0.7f
+}
+
+/**
+ * A worker JVM kept running between quick jobs of one kind (hand detection while the pick mode is open): the JVM start
+ * and the model loading, most of a cold call, are paid once. Requests go one per line on the worker's stdin
+ * ([DesktopAiWorkerMain.JOB_HANDS_SERVER]) and each answer comes back tagged with its request id, so an answer can never
+ * be taken for another request's.
+ *
+ * - Cancelling a call returns at once; the worker finishes that request (a fraction of a second) and its answer is
+ *   dropped.
+ * - A call that takes longer than its timeout kills the worker; the next call starts a new one.
+ * - The worker leaves by itself after [idleExitMs] without a request, when its stdin closes, or when the app is gone (it
+ *   watches its parent); the app's exit hook kills it too.
+ */
+internal class WarmAiWorker(
+    private val serverJobType: String,
+    private val maxHeapMb: Int,
+    private val extraJvmArgs: List<String>,
+    private val idleExitMs: Long
+) {
+    private class WorkerGone : IllegalStateException("O processo de IA terminou antes de responder.")
+
+    private inner class Connection(val process: Process, private val jobFile: File) {
+        val pending = ConcurrentHashMap<Long, CompletableDeferred<AiWorkerResponse>>()
+        @Volatile var alive = true
+            private set
+        private val writer = process.outputStream.bufferedWriter(Charsets.UTF_8)
+
+        init {
+            Thread({ readAnswers() }, "edipro-warm-worker-out").apply {
+                isDaemon = true
+                start()
+            }
+            // Drained so a chatty worker never blocks on a full pipe.
+            Thread({ runCatching { process.errorStream.copyTo(OutputStream.nullOutputStream()) } }, "edipro-warm-worker-err").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        /** Writes one request line; false when the worker is gone. */
+        fun send(id: Long, request: AiWorkerRequest): Boolean = try {
+            writer.write("$id|")
+            writer.write(DesktopAiWorkerMain.json.encodeToString(AiWorkerRequest.serializer(), request))
+            writer.newLine()
+            writer.flush()
+            true
+        } catch (_: IOException) {
+            false
+        }
+
+        private fun readAnswers() {
+            try {
+                process.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                    if (!line.startsWith(DesktopAiWorkerMain.SERVER_RESULT_PREFIX)) return@forEachLine
+                    val rest = line.substring(DesktopAiWorkerMain.SERVER_RESULT_PREFIX.length)
+                    val bar = rest.indexOf('|')
+                    val id = if (bar > 0) rest.substring(0, bar).toLongOrNull() else null
+                    // No waiter: that call was cancelled, its answer is dropped.
+                    val waiter = id?.let { pending.remove(it) } ?: return@forEachLine
+                    runCatching { DesktopAiWorkerMain.json.decodeFromString(AiWorkerResponse.serializer(), rest.substring(bar + 1)) }
+                        .onSuccess { waiter.complete(it) }
+                        .onFailure { waiter.completeExceptionally(IllegalStateException("Resposta inválida do processo de IA.")) }
+                }
+            } catch (_: Throwable) {
+                // The pipe closes when the worker leaves or is killed.
+            } finally {
+                alive = false
+                DesktopAiWorkerClient.forgetWorker(process)
+                runCatching { jobFile.delete() }
+                val gone = WorkerGone()
+                pending.values.forEach { it.completeExceptionally(gone) }
+                pending.clear()
+            }
+        }
+
+        fun kill() {
+            alive = false
+            DesktopAiWorkerClient.killProcessTree(process)
+            runCatching { process.outputStream.close() }
+        }
+    }
+
+    private val lock = Mutex()
+    @Volatile private var connection: Connection? = null
+    private val ids = AtomicLong()
+
+    /** Pid of the running worker, if any (tests). */
+    internal fun workerPid(): Long? = connection?.takeIf { it.alive && it.process.isAlive }?.process?.pid()
+
+    /** Kills the running worker, if any. */
+    internal suspend fun stop() {
+        lock.withLock {
+            connection?.kill()
+            connection = null
+        }
+    }
+
+    /**
+     * Runs [request] in the warm worker, starting it when none runs. Null when no worker JVM can be started here (no java
+     * binary or class path): the caller then runs the job another way.
+     */
+    suspend fun run(request: AiWorkerRequest, timeoutMs: Long): Result<AiWorkerResponse>? = withContext(Dispatchers.IO) {
+        for (attempt in 0..1) {
+            val id = ids.incrementAndGet()
+            val waiter = CompletableDeferred<AiWorkerResponse>()
+            val conn = lock.withLock {
+                val c = connection?.takeIf { it.alive && it.process.isAlive }
+                    ?: (start() ?: return@withContext null).also { connection = it }
+                c.pending[id] = waiter
+                if (c.send(id, request) && c.alive) {
+                    c
+                } else {
+                    c.pending.remove(id)
+                    c.kill()
+                    connection = null
+                    null
+                }
+            } ?: continue
+            try {
+                val resp = withTimeout(timeoutMs) { waiter.await() }
+                return@withContext if (resp.success) {
+                    Result.success(resp)
+                } else {
+                    Result.failure(IllegalStateException(resp.errorMessage ?: "Erro no processamento de IA."))
+                }
+            } catch (_: TimeoutCancellationException) {
+                lock.withLock { if (connection === conn) connection = null }
+                conn.kill()
+                return@withContext Result.failure(IllegalStateException("O processo de IA demorou demais para responder."))
+            } catch (gone: WorkerGone) {
+                // It had just left (idle) or crashed: one more try with a new worker.
+                lock.withLock { if (connection === conn) connection = null }
+                if (attempt == 1) return@withContext Result.failure(gone)
+            } finally {
+                conn.pending.remove(id)
+            }
+        }
+        Result.failure(IllegalStateException("Não foi possível iniciar o processo de IA."))
+    }
+
+    private fun start(): Connection? {
+        val workDir = DesktopPaths.workerDir.apply { mkdirs() }
+        val jobFile = File(workDir, "serve_${UUID.randomUUID()}.json")
+        val cmd = DesktopAiWorkerClient.workerCommand(jobFile, maxHeapMb, extraJvmArgs) ?: return null
+        val job = AiWorkerRequest(jobType = serverJobType, resultFilePath = "", serverIdleExitMs = idleExitMs)
+        return try {
+            jobFile.writeText(DesktopAiWorkerMain.json.encodeToString(AiWorkerRequest.serializer(), job), Charsets.UTF_8)
+            val pb = ProcessBuilder(cmd).redirectErrorStream(false)
+            pb.environment()["MALLOC_ARENA_MAX"] = "2"
+            Connection(DesktopAiWorkerClient.startWorker(pb), jobFile)
+        } catch (e: IOException) {
+            runCatching { jobFile.delete() }
+            null
+        }
     }
 }

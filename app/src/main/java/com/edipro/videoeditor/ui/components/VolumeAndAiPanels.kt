@@ -502,9 +502,14 @@ fun BottomEditorToolbar(
     activeTool: ActiveToolTab,
     onToolSelected: (ActiveToolTab) -> Unit,
     onAudioQuickAdd: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** True while a particle layer is selected: its "Partículas" tool leads the bar. */
+    showParticles: Boolean = false
 ) {
-    val tools = listOf(
+    val particleTool = if (showParticles) {
+        listOf(Triple(ActiveToolTab.PARTICLES, "Partículas", Icons.Default.AutoAwesome))
+    } else emptyList()
+    val tools = particleTool + listOf(
         Triple(ActiveToolTab.TRIM, "Recortar", Icons.Default.ContentCut),
         Triple(ActiveToolTab.TRANSFORM, "Transformar", Icons.Default.OpenWith),
         Triple(ActiveToolTab.CANVAS_BG, "Fundo Tela", Icons.Default.Wallpaper),
@@ -571,6 +576,7 @@ fun BottomEditorToolbar(
                     tab == ActiveToolTab.AI_VOICE -> EdiColors.AccentTeal
                     tab == ActiveToolTab.STEMS -> EdiColors.AccentPurple
                     tab == ActiveToolTab.VOICE_FX -> EdiColors.AccentAmber
+                    tab == ActiveToolTab.PARTICLES -> EdiColors.AccentAmber
                     else -> EdiColors.TextPrimary
                 }
 

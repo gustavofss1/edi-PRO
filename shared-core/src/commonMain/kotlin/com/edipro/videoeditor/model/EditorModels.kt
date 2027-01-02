@@ -592,6 +592,7 @@ enum class ActiveToolTab(val label: String) {
     CAPTIONS("Legendas"),
     LAYER("Camada"),
     EFFECTS("Efeitos"),
+    PARTICLES("Partículas"),
     MASK("Máscara"),
     BLEND("Mesclar"),
     CHROMA_KEY("Chroma Key"),

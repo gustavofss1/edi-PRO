@@ -72,6 +72,7 @@ import androidx.core.content.FileProvider
 import com.edipro.videoeditor.model.ActiveToolTab
 import com.edipro.videoeditor.model.AspectRatioPreset
 import com.edipro.videoeditor.model.ExportResolution
+import com.edipro.videoeditor.model.OverlayType
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.ui.components.AiVoiceToolPanel
 import com.edipro.videoeditor.ui.components.AnimationToolPanel
@@ -89,6 +90,7 @@ import com.edipro.videoeditor.ui.components.LayerAddItemDialog
 import com.edipro.videoeditor.ui.components.LayerToolPanel
 import com.edipro.videoeditor.ui.components.MaskToolPanel
 import com.edipro.videoeditor.ui.components.MultiTrackTimeline
+import com.edipro.videoeditor.ui.components.ParticleToolPanel
 import com.edipro.videoeditor.ui.components.PreviewViewport
 import com.edipro.videoeditor.ui.components.RelightToolPanel
 import com.edipro.videoeditor.ui.components.ScNetStemsToolPanel
@@ -242,6 +244,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
             },
             onDeleteOverlay = viewModel::deleteOverlayItem,
             onClearSelection = { viewModel.selectTarget(SelectionTarget.None) },
+            onParticleEmitterDragStart = { _, _ -> viewModel.markUndoCheckpoint() },
             modifier = Modifier.weight(if (isFullscreenPreview) 1f else if (state.activeTool != ActiveToolTab.NONE) 0.42f else 0.50f)
         )
 
@@ -651,6 +654,19 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     )
                 }
 
+                ActiveToolTab.PARTICLES -> ParticleToolPanel(
+                    state = state,
+                    onAddParticles = { type -> viewModel.addParticleOverlay(type = type) },
+                    onSetType = viewModel::setSelectedParticleType,
+                    onUpdate = { recordUndo, transform ->
+                        viewModel.updateSelectedParticles(recordUndo = recordUndo, transform = transform)
+                    },
+                    onSetDuration = { durationMs, recordUndo ->
+                        viewModel.setSelectedParticleDuration(durationMs = durationMs, recordUndo = recordUndo)
+                    },
+                    onClose = viewModel::closeActiveTool
+                )
+
                 else -> Unit
             }
 
@@ -658,7 +674,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
             BottomEditorToolbar(
                 activeTool = state.activeTool,
                 onToolSelected = viewModel::selectTool,
-                onAudioQuickAdd = { audioPicker.launch(arrayOf("audio/*")) }
+                onAudioQuickAdd = { audioPicker.launch(arrayOf("audio/*")) },
+                showParticles = state.selectedOverlayItem()?.second?.type == OverlayType.PARTICLES
             )
         }
     }
@@ -686,7 +703,10 @@ fun EditorScreen(viewModel: EditorViewModel) {
             onAddText = {
                 viewModel.addTextOverlay(trackId = pendingLayerId)
             },
-            onDismiss = viewModel::dismissAddMenuForLayer
+            onDismiss = viewModel::dismissAddMenuForLayer,
+            onAddParticles = { type ->
+                viewModel.addParticleOverlay(trackId = pendingLayerId, type = type)
+            }
         )
     }
 

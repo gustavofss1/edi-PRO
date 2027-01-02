@@ -29,6 +29,8 @@ import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayItem
 import com.edipro.videoeditor.model.OverlayTrack
 import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ParticleEmitterConfig
+import com.edipro.videoeditor.model.ParticleType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.ScNetModelVariant
 import com.edipro.videoeditor.model.SelectionTarget
@@ -189,6 +191,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         const val AUTO_CAPTIONS_TRACK_ID = "layer-auto-captions"
         const val AUTO_CAPTIONS_TRACK_NAME = "Legendas IA"
+
+        /** A new particle emitter runs this long on the timeline. */
+        const val PARTICLE_DEFAULT_DURATION_MS = 5_000L
+        const val PARTICLE_MIN_DURATION_MS = 500L
+        /** Same cap as any non-video layer (see trimSelectedBounds). */
+        const val PARTICLE_MAX_DURATION_MS = 60_000L
+        /** Emitters have no media: their "source" is long enough for any trim or split. */
+        const val PARTICLE_SOURCE_DURATION_MS = 600_000L
     }
 
     private val appContext = application.applicationContext
@@ -734,9 +744,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     val item = current.overlayTracks
                         .firstOrNull { it.id == target.trackId }
                         ?.items?.firstOrNull { it.id == target.itemId }
-                    if (item?.type == OverlayType.TEXT && current.activeTool == ActiveToolTab.NONE) {
-                        ActiveToolTab.TEXT
-                    } else current.activeTool
+                    when {
+                        item?.type == OverlayType.TEXT &&
+                            (current.activeTool == ActiveToolTab.NONE || current.activeTool == ActiveToolTab.PARTICLES) ->
+                            ActiveToolTab.TEXT
+                        item?.type == OverlayType.PARTICLES &&
+                            (current.activeTool == ActiveToolTab.NONE || current.activeTool == ActiveToolTab.TEXT) ->
+                            ActiveToolTab.PARTICLES
+                        else -> current.activeTool
+                    }
                 }
                 else -> current.activeTool
             }
@@ -863,6 +879,106 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Particle emitters ("Partículas")
+    // -------------------------------------------------------------------------
+
+    /**
+     * Adds a [type] particle emitter at the playhead on [trackId] (or the selected/first layer, creating one if the
+     * project has none), selects it and opens the Partículas panel. Undoable.
+     */
+    fun addParticleOverlay(trackId: String? = null, type: ParticleType = ParticleType.ENERGY) {
+        commitMutation { state ->
+            var tracks = state.overlayTracks
+            val resolvedTrackId = trackId?.takeIf { id -> tracks.any { it.id == id } }
+                ?: (state.selection as? SelectionTarget.OverlayItemTarget)?.trackId
+                ?: ((state.selection as? SelectionTarget.TrackOnlyTarget)?.trackRef as? TrackReference.LayerTrack)?.trackId
+                ?: tracks.firstOrNull()?.id
+                ?: run {
+                    val fresh = OverlayTrack(name = "Camada 1")
+                    tracks = listOf(fresh)
+                    fresh.id
+                }
+            val item = OverlayItem(
+                type = OverlayType.PARTICLES,
+                displayName = type.label,
+                startMs = state.playheadMs,
+                sourceDurationMs = PARTICLE_SOURCE_DURATION_MS,
+                trimStartMs = 0L,
+                trimEndMs = PARTICLE_DEFAULT_DURATION_MS,
+                // Confetti bursts up from low in the frame; every other effect starts at the centre.
+                offsetY = if (type == ParticleType.CONFETTI) 0.5f else 0f,
+                particles = ParticleEmitterConfig(type = type, seed = newParticleSeed())
+            )
+            state.copy(
+                overlayTracks = tracks.map { track ->
+                    if (track.id == resolvedTrackId) track.copy(items = track.items + item) else track
+                },
+                selection = SelectionTarget.OverlayItemTarget(resolvedTrackId, item.id),
+                activeTool = ActiveToolTab.PARTICLES,
+                pendingLayerTrackIdForAdd = null
+            )
+        }
+        showToast("Partículas adicionadas: ${type.label}")
+    }
+
+    /**
+     * Edits the selected particle emitter's settings. Pass [recordUndo] = true for the first change of a gesture
+     * (one undo step per slider drag) and false for the rest of it.
+     */
+    fun updateSelectedParticles(recordUndo: Boolean = true, transform: (ParticleEmitterConfig) -> ParticleEmitterConfig) {
+        val sel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        commitMutation(recordUndo = recordUndo) { state ->
+            state.copy(
+                overlayTracks = state.overlayTracks.map { t ->
+                    if (t.id != sel.trackId) t else t.copy(items = t.items.map { item ->
+                        if (item.id == sel.itemId && item.type == OverlayType.PARTICLES) {
+                            val cur = item.particles ?: ParticleEmitterConfig()
+                            val next = transform(cur).sanitized()
+                            item.copy(
+                                particles = next,
+                                displayName = if (next.type != cur.type) next.type.label else item.displayName
+                            )
+                        } else item
+                    })
+                }
+            )
+        }
+    }
+
+    /** Switches the selected emitter to [type] with that type's look (seed, timing and tracking are kept). */
+    fun setSelectedParticleType(type: ParticleType) {
+        updateSelectedParticles(recordUndo = true) { it.withType(type) }
+    }
+
+    /** How long the selected emitter runs on the timeline, from 0.5 s to 60 s (the start stays put). */
+    fun setSelectedParticleDuration(durationMs: Long, recordUndo: Boolean = true) {
+        val sel = _projectState.value.selection as? SelectionTarget.OverlayItemTarget ?: return
+        val dur = durationMs.coerceIn(PARTICLE_MIN_DURATION_MS, PARTICLE_MAX_DURATION_MS)
+        commitMutation(recordUndo = recordUndo) { state ->
+            state.copy(
+                overlayTracks = state.overlayTracks.map { t ->
+                    if (t.id != sel.trackId) t else t.copy(items = t.items.map { item ->
+                        if (item.id == sel.itemId && item.type == OverlayType.PARTICLES) {
+                            val end = item.trimStartMs + dur
+                            item.copy(trimEndMs = end, sourceDurationMs = maxOf(item.sourceDurationMs, end))
+                        } else item
+                    })
+                }
+            )
+        }
+    }
+
+    /** Saves the current project as one undo step before a continuous gesture (e.g. dragging an emitter). */
+    fun markUndoCheckpoint() {
+        undoStack.addLast(_projectState.value.copy(isPlaying = false))
+        if (undoStack.size > 50) undoStack.removeFirst()
+        redoStack.clear()
+        updateUndoRedoFlags()
+    }
+
+    private fun newParticleSeed(): Int = kotlin.random.Random.nextInt(1, Int.MAX_VALUE)
 
     // -------------------------------------------------------------------------
     // Dynamic Layers ("Nova Camada")
@@ -1046,7 +1162,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 is SelectionTarget.OverlayItemTarget -> {
                     val track = state.overlayTracks.firstOrNull { it.id == sel.trackId } ?: return@commitMutation state
                     val orig = track.items.firstOrNull { it.id == sel.itemId } ?: return@commitMutation state
-                    val copyItem = orig.copy(id = UUID.randomUUID().toString(), startMs = orig.endMs)
+                    // A duplicated emitter gets its own seed, so the copy does not repeat the same particles.
+                    val copyItem = orig.copy(
+                        id = UUID.randomUUID().toString(),
+                        startMs = orig.endMs,
+                        particles = orig.particles?.copy(seed = newParticleSeed())
+                    )
                     state.copy(
                         overlayTracks = state.overlayTracks.map { t ->
                             if (t.id == track.id) t.copy(items = t.items + copyItem) else t
@@ -1084,7 +1205,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         .flatMap { it.items.asSequence() }
                         .firstOrNull { it.id == sel.itemId }
                         ?: return@commitMutation state
-                    deletedLabel = if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+                    deletedLabel = overlayDeletedLabel(targetItem.type)
                     state.copy(
                         overlayTracks = state.overlayTracks.map { t ->
                             t.copy(items = t.items.filterNot { it.id == sel.itemId })
@@ -1113,8 +1234,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         deletedLabel?.let { label ->
-            showToast("$label excluído.")
+            showToast(deletedToast(label))
         }
+    }
+
+    private fun overlayDeletedLabel(type: OverlayType): String = when (type) {
+        OverlayType.TEXT -> "Texto"
+        OverlayType.PARTICLES -> "Partículas"
+        else -> "Camada"
+    }
+
+    /** "<label> excluído/excluída(s)." with the agreement Portuguese needs. */
+    private fun deletedToast(label: String): String = when (label) {
+        "Partículas" -> "Partículas excluídas."
+        "Camada" -> "Camada excluída."
+        else -> "$label excluído."
     }
 
     fun deleteOverlayItem(trackId: String? = null, itemId: String) {
@@ -1129,7 +1263,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     .firstOrNull { it.id == itemId }
                 ?: return@commitMutation state
 
-            deletedLabel = if (targetItem.type == OverlayType.TEXT) "Texto" else "Camada"
+            deletedLabel = overlayDeletedLabel(targetItem.type)
             val updatedTracks = state.overlayTracks.map { t ->
                 t.copy(items = t.items.filterNot { it.id == itemId })
             }
@@ -1144,7 +1278,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         deletedLabel?.let { label ->
-            showToast("$label excluído.")
+            showToast(deletedToast(label))
         }
     }
 

@@ -7,8 +7,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -51,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -115,12 +118,17 @@ internal fun ParticleTypeGrid(
 ) {
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         ParticleType.entries.chunked(5).forEach { row ->
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Tiles of a row share the height of the tallest one (a two-line name).
+            Row(
+                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 row.forEach { type ->
                     val isSel = type == selected
                     Column(
                         modifier = Modifier
                             .weight(1f)
+                            .fillMaxHeight()
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (isSel) EdiColors.AccentAmber.copy(alpha = 0.16f) else EdiColors.BgCard)
                             .border(
@@ -135,12 +143,15 @@ internal fun ParticleTypeGrid(
                     ) {
                         ParticleTypeBadge(type)
                         Spacer(Modifier.height(4.dp))
+                        // A long name ("Poeira mágica") wraps on narrow phones instead of being cut short.
                         Text(
                             text = type.label,
                             color = if (isSel) EdiColors.AccentAmber else EdiColors.TextPrimary,
                             fontSize = 10.sp,
+                            lineHeight = 12.sp,
                             fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

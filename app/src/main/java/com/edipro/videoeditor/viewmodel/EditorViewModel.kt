@@ -846,6 +846,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addTextOverlay(trackId: String? = null, initialText: String = "Seu texto aqui") {
+        // Close the layer "+" menu outside the undo step: undoing the add must not bring the menu back.
+        dismissAddMenuForLayer()
         commitMutation { state ->
             var tracks = state.overlayTracks
             val resolvedTrackId = trackId
@@ -889,6 +891,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
      * project has none), selects it and opens the Partículas panel. Undoable.
      */
     fun addParticleOverlay(trackId: String? = null, type: ParticleType = ParticleType.ENERGY) {
+        // Close the layer "+" menu outside the undo step: undoing the add must not bring the menu back.
+        dismissAddMenuForLayer()
         commitMutation { state ->
             var tracks = state.overlayTracks
             val resolvedTrackId = trackId?.takeIf { id -> tracks.any { it.id == id } }

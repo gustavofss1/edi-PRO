@@ -22,6 +22,7 @@ import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.core.net.toUri
 import androidx.media3.common.Effect
@@ -101,7 +102,7 @@ class VideoExportEngine(private val context: Context) {
             "EdiPRO_export_${System.currentTimeMillis()}.mp4"
         )
 
-        val compositedOverlay = TimelineCompositeBitmapOverlay(
+        var compositedOverlay = TimelineCompositeBitmapOverlay(
             context = context,
             state = state,
             canvasWidth = outWidth,
@@ -111,9 +112,11 @@ class VideoExportEngine(private val context: Context) {
             track.items.any { it.type == OverlayType.PARTICLES && it.particles != null }
         }
 
-        return try {
-            onProgress(0.02f, "Preparando faixas e camadas...")
-
+        /**
+         * The export as a Composition, with the layers in [overlay]. [premultipliedMix]: they are mixed by
+         * [PremultipliedOverlayEffect] (particle light adds to the video); otherwise by Media3's overlay mix.
+         */
+        fun buildComposition(overlay: TimelineCompositeBitmapOverlay, premultipliedMix: Boolean): Composition {
             val sequences = mutableListOf<EditedMediaItemSequence>()
 
             // Helper to schedule SCNet 4 stems for any clip
@@ -187,10 +190,10 @@ class VideoExportEngine(private val context: Context) {
                         Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
                     ),
                     // Particle light must add to the video, which Media3's overlay mix cannot do.
-                    if (hasParticles) {
-                        PremultipliedOverlayEffect(compositedOverlay)
+                    if (premultipliedMix) {
+                        PremultipliedOverlayEffect(overlay)
                     } else {
-                        OverlayEffect(listOf<TextureOverlay>(compositedOverlay))
+                        OverlayEffect(listOf<TextureOverlay>(overlay))
                     }
                 )
 
@@ -453,12 +456,39 @@ class VideoExportEngine(private val context: Context) {
                 }
             }
 
-            val composition = Composition.Builder(sequences).build()
+            return Composition.Builder(sequences).build()
+        }
 
-            runTransformerOnMainThread(
-                composition = composition,
-                outputFile = tempOutputFile,
-                onProgress = onProgress
+        return try {
+            onProgress(0.02f, "Preparando faixas e camadas...")
+            // Particle light needs the premultiplied mix. If that mix fails on this device, the export is redone
+            // once with Media3's own mix (particle light then partly covers the video instead of adding to it).
+            PremultipliedMixFallback.runWithStockMixRetry(
+                premultipliedFirst = hasParticles,
+                attempt = { premultipliedMix ->
+                    runTransformerOnMainThread(
+                        composition = buildComposition(compositedOverlay, premultipliedMix),
+                        outputFile = tempOutputFile,
+                        onProgress = onProgress,
+                        renderLabel = if (hasParticles && !premultipliedMix) {
+                            "Renderizando em modo compatível"
+                        } else {
+                            "Renderizando vídeo"
+                        }
+                    )
+                },
+                shouldRetry = { error ->
+                    PremultipliedMixFallback.shouldRetryWithStockMix(compositedOverlay, error) {
+                        it is ExportException &&
+                            it.errorCode == ExportException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
+                    }
+                },
+                beforeRetry = { error ->
+                    Log.w(LOG_TAG, "Premultiplied overlay mix failed; exporting again with Media3's overlay mix", error)
+                    compositedOverlay.releaseResources()
+                    compositedOverlay = TimelineCompositeBitmapOverlay(context, state, outWidth, outHeight)
+                    if (tempOutputFile.exists()) tempOutputFile.delete()
+                }
             )
 
             onProgress(0.96f, "Salvando vídeo na galeria...")
@@ -482,7 +512,8 @@ class VideoExportEngine(private val context: Context) {
     private suspend fun runTransformerOnMainThread(
         composition: Composition,
         outputFile: File,
-        onProgress: (progress: Float, status: String) -> Unit
+        onProgress: (progress: Float, status: String) -> Unit,
+        renderLabel: String = "Renderizando vídeo"
     ) = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine<Unit> { cont ->
             val handler = Handler(Looper.getMainLooper())
@@ -519,7 +550,7 @@ class VideoExportEngine(private val context: Context) {
                     val state = transformer.getProgress(progressHolder)
                     if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
                         val p = (progressHolder.progress / 100f).coerceIn(0.05f, 0.95f)
-                        onProgress(p, "Renderizando vídeo (${progressHolder.progress}%)...")
+                        onProgress(p, "$renderLabel (${progressHolder.progress}%)...")
                     }
                     handler.postDelayed(this, 180L)
                 }
@@ -531,7 +562,7 @@ class VideoExportEngine(private val context: Context) {
                 transformer.cancel()
             }
 
-            onProgress(0.05f, "Renderizando vídeo...")
+            onProgress(0.05f, "$renderLabel...")
             transformer.start(composition, outputFile.absolutePath)
             handler.postDelayed(poller, 180L)
         }
@@ -566,6 +597,10 @@ class VideoExportEngine(private val context: Context) {
             Uri.fromFile(dest)
         }
     }
+
+    private companion object {
+        const val LOG_TAG = "VideoExportEngine"
+    }
 }
 
 /**
@@ -587,6 +622,9 @@ private class TimelineCompositeBitmapOverlay(
      */
     @Volatile
     override var premultipliedOutput: Boolean = false
+
+    @Volatile
+    override var premultipliedMixFailed: Boolean = false
 
     /** Whether the frame being drawn has an opaque picture under the layers (set in [getBitmap]). */
     private var canvasIsOpaque = false

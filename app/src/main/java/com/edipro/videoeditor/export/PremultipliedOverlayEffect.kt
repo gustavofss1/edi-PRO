@@ -4,6 +4,7 @@ import android.content.Context
 import android.opengl.GLES20
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
@@ -15,14 +16,98 @@ import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.TextureOverlay
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * A full-frame overlay whose pixels can be handed out either in straight alpha (for Media3's own overlay mix)
  * or premultiplied, with colour above alpha where particles add light (for [PremultipliedOverlayEffect]).
  */
 internal interface PremultipliedOverlaySource {
-    /** Set by [PremultipliedOverlayEffect] before the first frame: true = premultiplied output. */
+    /** Set by [PremultipliedOverlayEffect] when it builds a program: true = premultiplied output. */
     var premultipliedOutput: Boolean
+
+    /**
+     * Set when the premultiplied mix failed on this device (program build, configure, draw or release). Later
+     * clips then use Media3's own mix, and a failed export is redone with it (see [PremultipliedMixFallback]).
+     */
+    var premultipliedMixFailed: Boolean
+}
+
+/**
+ * The fallback rules of [PremultipliedOverlayEffect]: Media3's own overlay mix takes over whenever the
+ * premultiplied mix fails. Pure Kotlin so the rules run in JVM tests.
+ */
+internal object PremultipliedMixFallback {
+
+    /**
+     * The premultiplied program when the frame is SDR and the mix has not failed yet in this export, built by
+     * [premultiplied]; otherwise, or when building it throws (shader compile or link error, missing attribute),
+     * Media3's program built by [stock]. Sets [PremultipliedOverlaySource.premultipliedOutput] to match.
+     */
+    fun <P> pickProgram(
+        source: PremultipliedOverlaySource,
+        useHdr: Boolean,
+        premultiplied: () -> P,
+        stock: () -> P,
+        onPremultipliedFailure: (Exception) -> Unit
+    ): P {
+        if (!useHdr && !source.premultipliedMixFailed) {
+            try {
+                val program = premultiplied()
+                source.premultipliedOutput = true
+                return program
+            } catch (e: Exception) {
+                source.premultipliedMixFailed = true
+                onPremultipliedFailure(e)
+            }
+        }
+        source.premultipliedOutput = false
+        return stock()
+    }
+
+    /**
+     * Whether an export that failed with [error] should be redone with Media3's own mix: the clip being mixed
+     * used the premultiplied mix, and either that mix failed or the frame chain it runs in did (the GPU side
+     * of an export, where a device-specific problem of the mix would surface). Never after cancellation.
+     */
+    fun shouldRetryWithStockMix(
+        source: PremultipliedOverlaySource,
+        error: Throwable,
+        isFrameProcessingError: (Throwable) -> Boolean
+    ): Boolean {
+        if (error is CancellationException) return false
+        if (!source.premultipliedOutput) return false
+        return source.premultipliedMixFailed || isFrameProcessingError(error)
+    }
+
+    /**
+     * Runs [attempt] with the premultiplied mix when [premultipliedFirst], then once more with Media3's own mix
+     * if that attempt fails and [shouldRetry] says so; [beforeRetry] runs in between (clean-up, status). A
+     * failed retry throws its own error, with the first one attached as suppressed.
+     */
+    suspend fun <R> runWithStockMixRetry(
+        premultipliedFirst: Boolean,
+        attempt: suspend (premultipliedMix: Boolean) -> R,
+        shouldRetry: (Throwable) -> Boolean,
+        beforeRetry: suspend (Throwable) -> Unit
+    ): R {
+        if (!premultipliedFirst) return attempt(false)
+        val firstError = try {
+            return attempt(true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!shouldRetry(e)) throw e
+            e
+        }
+        beforeRetry(firstError)
+        try {
+            return attempt(false)
+        } catch (e: Exception) {
+            if (e !is CancellationException && e !== firstError) e.addSuppressed(firstError)
+            throw e
+        }
+    }
 }
 
 /**
@@ -33,78 +118,90 @@ internal interface PremultipliedOverlaySource {
  * particle glow over the transparent canvas then adds to the video like on the desktop, instead of covering it
  * (which gives fire a dark rim and its light a grey haze over bright footage).
  *
- * The overlay bitmap must have the frame's size (the effect runs after Presentation). HDR input, or a device
- * that cannot build the program, falls back to Media3's OverlayEffect with a straight-alpha overlay.
+ * The overlay bitmap must have the frame's size (the effect runs after Presentation). HDR input, a device that
+ * cannot build the program, or an earlier failure of the mix in the same export falls back to Media3's
+ * OverlayEffect with a straight-alpha overlay; a failure while frames are being drawn fails that export, which
+ * the export engine then redoes once with Media3's mix ([PremultipliedMixFallback.runWithStockMixRetry]).
  */
 @OptIn(UnstableApi::class)
 internal class PremultipliedOverlayEffect<T>(private val overlay: T) : GlEffect
     where T : BitmapOverlay, T : PremultipliedOverlaySource {
 
-    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        if (!useHdr) {
-            try {
-                val program = PremultipliedOverlayShaderProgram(overlay)
-                overlay.premultipliedOutput = true
-                return program
-            } catch (e: Exception) {
-                // A driver that rejects the program: export with Media3's own mix rather than fail.
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        PremultipliedMixFallback.pickProgram(
+            source = overlay,
+            useHdr = useHdr,
+            premultiplied = { PremultipliedOverlayShaderProgram(overlay, overlay) },
+            stock = { OverlayEffect(listOf<TextureOverlay>(overlay)).toGlShaderProgram(context, useHdr) },
+            onPremultipliedFailure = { e ->
                 Log.w(TAG, "Premultiplied overlay mix unavailable; using Media3's overlay mix", e)
             }
-        }
-        overlay.premultipliedOutput = false
-        return OverlayEffect(listOf<TextureOverlay>(overlay)).toGlShaderProgram(context, useHdr)
-    }
+        )
 
     private companion object {
         const val TAG = "PremultipliedOverlay"
     }
 }
 
-/** The GL side of [PremultipliedOverlayEffect]; mirrors Media3's OverlayShaderProgram for one SDR overlay. */
+/**
+ * The GL side of [PremultipliedOverlayEffect]; mirrors Media3's OverlayShaderProgram for one SDR overlay. Any
+ * failure marks [source] as failed before it reaches Media3 (which then fails the export).
+ */
 @OptIn(UnstableApi::class)
-private class PremultipliedOverlayShaderProgram(private val overlay: TextureOverlay) :
-    BaseGlShaderProgram(/* useHighPrecisionColorComponents = */ false, /* texturePoolCapacity = */ 1) {
+private class PremultipliedOverlayShaderProgram(
+    private val overlay: TextureOverlay,
+    private val source: PremultipliedOverlaySource
+) : BaseGlShaderProgram(/* useHighPrecisionColorComponents = */ false, /* texturePoolCapacity = */ 1) {
 
-    private val glProgram: GlProgram = try {
-        GlProgram(VERTEX_SHADER, FRAGMENT_SHADER).also {
-            it.setBufferAttribute(
+    private val glProgram: GlProgram = buildProgram()
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size = guarded(C.TIME_UNSET) {
+        val size = Size(inputWidth, inputHeight)
+        overlay.configure(size)
+        size
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) = guarded(presentationTimeUs) {
+        glProgram.use()
+        // Draws this frame's layers (BitmapOverlay.getBitmap) and uploads them when they changed.
+        val overlayTexId = overlay.getTextureId(presentationTimeUs)
+        glProgram.setSamplerTexIdUniform("uVideoTexSampler", inputTexId, /* texUnitIndex = */ 0)
+        glProgram.setSamplerTexIdUniform("uOverlayTexSampler", overlayTexId, /* texUnitIndex = */ 1)
+        glProgram.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, /* first = */ 0, /* count = */ 4)
+        GlUtil.checkGlError()
+    }
+
+    override fun release() = guarded(C.TIME_UNSET) {
+        super.release()
+        glProgram.delete()
+        overlay.release()
+    }
+
+    private inline fun <R> guarded(presentationTimeUs: Long, block: () -> R): R = try {
+        block()
+    } catch (e: Exception) {
+        source.premultipliedMixFailed = true
+        throw e as? VideoFrameProcessingException ?: VideoFrameProcessingException(e, presentationTimeUs)
+    }
+
+    private fun buildProgram(): GlProgram {
+        val program = try {
+            GlProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        } catch (e: GlUtil.GlException) {
+            throw VideoFrameProcessingException(e)
+        }
+        try {
+            program.setBufferAttribute(
                 "aFramePosition",
                 GlUtil.getNormalizedCoordinateBounds(),
                 GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
             )
-        }
-    } catch (e: GlUtil.GlException) {
-        throw VideoFrameProcessingException(e)
-    }
-
-    override fun configure(inputWidth: Int, inputHeight: Int): Size {
-        val size = Size(inputWidth, inputHeight)
-        overlay.configure(size)
-        return size
-    }
-
-    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
-        try {
-            glProgram.use()
-            val overlayTexId = overlay.getTextureId(presentationTimeUs)
-            glProgram.setSamplerTexIdUniform("uVideoTexSampler", inputTexId, /* texUnitIndex = */ 0)
-            glProgram.setSamplerTexIdUniform("uOverlayTexSampler", overlayTexId, /* texUnitIndex = */ 1)
-            glProgram.bindAttributesAndUniforms()
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, /* first = */ 0, /* count = */ 4)
-            GlUtil.checkGlError()
-        } catch (e: GlUtil.GlException) {
-            throw VideoFrameProcessingException(e, presentationTimeUs)
-        }
-    }
-
-    override fun release() {
-        super.release()
-        try {
-            glProgram.delete()
-        } catch (e: GlUtil.GlException) {
+        } catch (e: Exception) {
+            runCatching { program.delete() }
             throw VideoFrameProcessingException(e)
         }
-        overlay.release()
+        return program
     }
 
     private companion object {

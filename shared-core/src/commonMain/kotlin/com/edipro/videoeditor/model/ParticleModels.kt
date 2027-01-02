@@ -76,7 +76,15 @@ enum class ParticleType(
         "Bolhas", "Bolhas de sabão que sobem e estouram",
         0xFFBFEFFFL, 0xFFFFFFFFL, -90f, 40f, 0.05f,
         glows = false, defaultLightOn = false, defaultLightIntensity = 0.5f, defaultLightRadius = 0.5f
-    )
+    );
+
+    /**
+     * True when the emission area is the frame itself rather than a spot (SNOW: its emitterRadius is a share of the
+     * canvas on each axis, 0.5 = the whole frame). Such an effect keeps its size when it is locked to a hand
+     * ([ParticleEmitterConfig.sizesByHand]): shrinking it with a small hand would pack the same flakes into a box around
+     * the hand instead of a snowfall over the picture.
+     */
+    val fillsFrame: Boolean get() = this == SNOW
 }
 
 /**
@@ -87,7 +95,11 @@ data class ParticleEmitterPose(
     /** Emitter centre, canvas px. */
     val x: Float,
     val y: Float,
-    /** Size/spread multiplier (layer scale × tracked-object scale). */
+    /**
+     * Size/spread multiplier: layer scale × tracked-object scale (for an emitter sized by a hand,
+     * [ParticleEmitterConfig.sizesByHand], the hand's base size [ParticleTrackData.handBaseScale] × its growth since the
+     * click).
+     */
     val scale: Float = 1f,
     /** Added to [ParticleEmitterConfig.directionDeg] (layer rotation + tracked rotation delta). */
     val rotationDeg: Float = 0f,
@@ -152,10 +164,18 @@ data class ParticleTrackData(
     val frameHeight: Int = 0,
     val mode: ParticleTrackMode = ParticleTrackMode.OBJECT,
     val anchor: ParticleAnchor = ParticleAnchor.POINT,
-    /** Object size at the moment the user clicked (same units as [ParticleTrackPoint.size]). */
+    /**
+     * Object size at the moment the user clicked (same units as [ParticleTrackPoint.size]: a fraction of the analysed
+     * frame's short side). For a HAND track it also sets the emitter's base size, see [handBaseScale] and
+     * [ParticleEmitterConfig.sizesByHand].
+     */
     val referenceSize: Float = 0.1f,
     val points: List<ParticleTrackPoint> = emptyList(),
-    /** Particles grow and shrink with the object (e.g. a hand coming closer to the camera). */
+    /**
+     * Particles grow and shrink with the object since the click (e.g. a hand coming closer to the camera). An emitter
+     * sized by a hand ([ParticleEmitterConfig.sizesByHand]) takes its base size from the clicked hand either way
+     * ([handBaseScale]).
+     */
     val followScale: Boolean = true,
     /** The emission direction turns with the object. */
     val followRotation: Boolean = false,
@@ -260,11 +280,42 @@ data class ParticleTrackData(
         )
     }
 
+    /**
+     * True for a usable HAND track. Its reference (click) frame is measured where the user clicked the hand (on every
+     * part of a split video or photo too), and its emitter takes its base size from the clicked hand's size on screen
+     * ([handBaseScale]) unless the effect fills the frame ([ParticleEmitterConfig.sizesByHand]). OBJECT tracks keep the
+     * preset size.
+     */
+    fun isHandTrack(): Boolean = isUsable() && mode == ParticleTrackMode.HAND
+
     companion object {
         /** A point below this confidence does not see the target (the tracker's lost and held frames have 0). */
         const val PRESENCE_MIN_CONFIDENCE = 0.05f
         /** Time (ms of media time) the emission takes to fade out when the target is lost, and back in when it is found. */
         const val PRESENCE_FADE_MS = 150L
+
+        /**
+         * On-screen size of the hand the particle presets are drawn for, in canvas short sides, measured like the
+         * tracker's hand size ([ParticleTrackPoint.size] of a HAND track: about the length from the wrist to the
+         * fingertips). It is the hand of the 9:16 demo: about 250 px wide and 430 px long on a 1080 px wide canvas.
+         */
+        const val HAND_REFERENCE_SHORT_SIDES = 0.40f
+        /** Smallest base size of an emitter locked to a hand: a tiny, distant hand still shows its effect. */
+        const val HAND_BASE_SCALE_MIN = 0.45f
+        /** Largest base size of an emitter locked to a hand: a close-up does not blow the effect up. */
+        const val HAND_BASE_SCALE_MAX = 1.6f
+
+        /**
+         * Base size of an emitter locked to a hand whose clicked size on screen is [handShortSides] canvas short sides
+         * (in the units of [HAND_REFERENCE_SHORT_SIDES]): 1 for the hand the presets are drawn for, proportional to the
+         * hand in between, kept within [HAND_BASE_SCALE_MIN]..[HAND_BASE_SCALE_MAX]. 1 when the size is unknown. The
+         * emitter's size multiplier ([ParticleEmitterConfig.size]) and the growth since the click
+         * ([followScale]) apply on top.
+         */
+        fun handBaseScale(handShortSides: Double): Float {
+            if (!handShortSides.isFinite() || handShortSides <= 0.0) return 1f
+            return (handShortSides / HAND_REFERENCE_SHORT_SIDES).toFloat().coerceIn(HAND_BASE_SCALE_MIN, HAND_BASE_SCALE_MAX)
+        }
     }
 
     /** Size of the object at [sourceTimeMs] relative to when the user clicked (1 = same size). */
@@ -382,6 +433,13 @@ data class ParticleEmitterConfig(
     val tracking: ParticleTrackData? = null
 ) {
     fun isTracked(): Boolean = tracking?.isUsable() == true
+
+    /**
+     * True when the emitter's base size comes from the clicked hand's size on screen ([ParticleTrackData.handBaseScale]):
+     * locked to a hand ([ParticleTrackData.isHandTrack]) with an effect drawn around a spot, not one that fills the frame
+     * ([ParticleType.fillsFrame]). [size] multiplies that base.
+     */
+    fun sizesByHand(): Boolean = tracking?.isHandTrack() == true && !type.fillsFrame
 
     /** Switch to another particle type, resetting the look to that type's defaults but keeping tracking and timing. */
     fun withType(newType: ParticleType): ParticleEmitterConfig = ParticleEmitterConfig(

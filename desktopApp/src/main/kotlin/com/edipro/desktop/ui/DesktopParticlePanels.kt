@@ -128,6 +128,14 @@ internal fun formatLayerLength(ms: Long): String {
 
 private fun percent(v: Float): String = "${(v * 100f).roundToInt()}%"
 
+/**
+ * Label of the size slider. An emitter locked to a hand takes its base size from the hand on screen
+ * (`ParticleEmitterConfig.sizesByHand`, `ParticleTrackData.handBaseScale`), so there the slider is a multiplier of that:
+ * 100% = in proportion to the hand. Snow fills the frame and keeps its own size, so its slider stays plain.
+ */
+internal fun particleSizeLabel(cfg: ParticleEmitterConfig): String =
+    if (cfg.sizesByHand()) "Tamanho (em relação à mão)" else "Tamanho"
+
 @Composable
 fun ParticlesInspector(controller: DesktopEditorController) {
     val state by controller.projectState.collectAsState()
@@ -818,7 +826,7 @@ private fun ParticleTuningCard(controller: DesktopEditorController, item: Overla
 
     StudioSectionCard("Ajustes") {
         StudioSliderRow("Quantidade", percent(cfg.amount), cfg.amount, 0.1f..3f, { v -> set("amount") { it.copy(amount = v) } })
-        StudioSliderRow("Tamanho", percent(cfg.size), cfg.size, 0.2f..3f, { v -> set("size") { it.copy(size = v) } })
+        StudioSliderRow(particleSizeLabel(cfg), percent(cfg.size), cfg.size, 0.2f..3f, { v -> set("size") { it.copy(size = v) } })
         StudioSliderRow("Brilho", percent(cfg.intensity), cfg.intensity, 0f..2f, { v -> set("intensity") { it.copy(intensity = v) } })
         StudioSliderRow("Velocidade", percent(cfg.speed), cfg.speed, 0.1f..3f, { v -> set("speed") { it.copy(speed = v) } })
         DirectionSliderRow(cfg.directionDeg) { v -> set("direction") { it.copy(directionDeg = v) } }

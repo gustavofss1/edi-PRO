@@ -1,0 +1,510 @@
+From 89203a15fd5c7de091dbdd7c0a22d1366b6fa95b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 12:26:18 +0000
+Subject: [PATCH] =?UTF-8?q?Part=C3=ADculas:=20tamanho=20pela=20m=C3=A3o=20?=
+ =?UTF-8?q?medido=20s=C3=B3=20no=20clipe=20clicado=20e=20nas=20suas=20part?=
+ =?UTF-8?q?es?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A correção anterior deixava qualquer clipe com o mesmo arquivo que
+mostrasse o quadro do clique servir de referência, com empate decidido
+pela ordem na timeline. Assim, depois de Duplicar [A][A'], dar zoom na
+cópia, clicar a mão nela e dividi-la antes do clique, a primeira parte
+media em A e a segunda nela mesma: o fogo mudava de tamanho (0,65 ->
+0,975) e de giro (10 graus) no corte. E um clipe que já não mostra o
+clique (cabeça aparada ou cortada e apagada) tirava o tamanho de outro
+uso do mesmo vídeo em qualquer lugar da timeline, inclusive camadas, e
+mudava quando esse outro clipe era editado ou apagado.
+
+Agora só as partes verdadeiras do clipe clicado substituem o clique:
+os clipes vizinhos na mesma trilha (principal, ou a mesma camada por
+ordem de tempo) com o mesmo arquivo e tipo cujos cortes se encaixam
+como a divisão os deixa (fim de um = início do outro; invertido ao
+contrário). Entre elas vale a que mostra o clique (o id clicado primeiro,
+senão a primeira na timeline). Sem clipe clicado ou sem parte que mostre
+o clique, vale a cadeia do próprio alvo; senão o próprio alvo, como antes
+do reparo. Nunca outro uso do arquivo, nunca empate por índice. Uma
+cópia achada pela mídia continua medida no clique enquanto o clipe
+clicado o mostra (teste da foto copiada).
+
+Custo: os elos e o índice por id são montados uma vez por projeto, sem
+varrer a timeline a cada falta de cache; o cache de referência passa de
+4 para 8 entradas. Com 6 emissores e 1500 pedaços do mesmo arquivo:
+18,55 -> 0,44 us por chamada.
+
+Sondas da revisão (antes -> depois): divisão ao lado da cópia 0,65/0,975
+-> 0,975/0,975 e giro 10 -> 0 graus; camada inferior 2x 0,585/0,45 ->
+0,45/0,45 e 1,125/0,5625 -> 0,5625/0,5625; cabeça aparada com outro uso
+zoom 1/2/3x 0,65/1,3/1,6 -> 0,65 em todos; cabeça cortada ao lado da
+cópia 2x/0,7x (mão pequena, acompanhar ligado) 0,25/0,643 -> 0,45.
+Iguais à regra anterior ao reparo nesses casos; divisões com zoom
+animado, Ken Burns, rotação, fotos, camada e clique na segunda parte
+seguem sem salto.
+
+Testes novos em ParticleHandSizeTest: cópia Duplicar com zoom clicada e
+dividida, mesmo vídeo numa camada inferior (também com a lista da camada
+fora de ordem), clipe inserido entre as partes ou antes do clipe
+clicado, e cabeça aparada/cortada com outro uso da mídia com zoom ou
+apagado.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01StthVcUoFUpFQDJzeowJ6K
+---
+ .../videoeditor/ai/ParticleTrackResolver.kt   | 238 ++++++++++++++----
+ .../videoeditor/ai/ParticleHandSizeTest.kt    | 127 ++++++++++
+ 2 files changed, 323 insertions(+), 42 deletions(-)
+
+diff --git a/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/ParticleTrackResolver.kt b/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/ParticleTrackResolver.kt
+index 95f9106..089db79 100644
+--- a/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/ParticleTrackResolver.kt
++++ b/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/ParticleTrackResolver.kt
+@@ -78,6 +78,9 @@ object ParticleTrackResolver {
+     private val HOLD_SEARCH_MS = longArrayOf(0L, 100L, 400L, 1200L)
+     private val HOLD_BOTH_WAYS = longArrayOf(1L, -1L)
+ 
++    /** Reference (click) measurements kept per project instance (a power of 2): one per emitter and target on screen. */
++    private const val REFERENCE_SLOTS = 8
++
+     /** A masked-out spot (coverage below this) is not pickable: the click goes to what is visible there. */
+     const val PICK_MIN_MASK_COVERAGE = 0.5f
+ 
+@@ -359,9 +362,20 @@ object ParticleTrackResolver {
+         private val overlayEnds: LongArray
+         private val mainMaps: Array<SourceMap?>
+         private val overlayMaps: Array<SourceMap?>
+-        val referenceSlots = arrayOfNulls<ReferenceData>(4)
++        /** Where each visible track's items start in [overlays] (one more entry: the end of the last track). */
++        private val overlayTrackStarts: IntArray
++        val referenceSlots = arrayOfNulls<ReferenceData>(REFERENCE_SLOTS)
+         var referenceNext = 0
+ 
++        /**
++         * Split-part links ([joinsAsParts]): the part just before / after each main clip on the main track, and each
++         * overlay on its own track, or -1. Built on the first hand-track reference lookup of this project.
++         */
++        private var mainLinks: PartLinks? = null
++        private var overlayLinks: PartLinks? = null
++        private var mainIds: IdIndex? = null
++        private var overlayIds: IdIndex? = null
++
+         init {
+             val n = clips.size
+             starts = LongArray(n)
+@@ -406,10 +420,14 @@ object ParticleTrackResolver {
+             }
+ 
+             val items = ArrayList<OverlayItem>()
++            val trackStarts = ArrayList<Int>()
+             for (track in project.overlayTracks) {
+                 if (!track.isVisible) continue
++                trackStarts.add(items.size)
+                 items.addAll(track.items)
+             }
++            trackStarts.add(items.size)
++            overlayTrackStarts = IntArray(trackStarts.size) { trackStarts[it] }
+             overlays = items.toTypedArray()
+             overlayStarts = LongArray(overlays.size) { overlays[it].startMs }
+             overlayDurations = LongArray(overlays.size) { project.effectiveDurationMs(overlays[it]) }
+@@ -490,6 +508,114 @@ object ParticleTrackResolver {
+         fun overlayMap(j: Int): SourceMap = overlayMaps[j] ?: sourceMap(
+             project, overlays[j].speedAutomation, overlays[j].rawTrimDurationMs, overlays[j].startMs
+         ).also { overlayMaps[j] = it }
++
++        /** Index of the main clip (or visible overlay, with [overlay]) with [id]; the first one with it. -1 if none. */
++        fun indexOfId(id: String, overlay: Boolean): Int {
++            val ids = if (overlay) {
++                overlayIds ?: IdIndex(overlays.map { it.id }).also { overlayIds = it }
++            } else {
++                mainIds ?: IdIndex(clips.map { it.id }).also { mainIds = it }
++            }
++            return ids.indexOf(id)
++        }
++
++        /** Split-part links of the main clips, or of the overlays with [overlay]. */
++        fun partLinks(overlay: Boolean): PartLinks {
++            if (!overlay) {
++                mainLinks?.let { return it }
++                val n = clips.size
++                val prev = IntArray(n) { -1 }
++                val next = IntArray(n) { -1 }
++                for (i in 0 until n - 1) {
++                    val a = clips[i]
++                    val b = clips[i + 1]
++                    if (joinsAsParts(
++                            a.uriString, b.uriString, a.kind == b.kind, a.kind == MediaKind.VIDEO, a.reversed, b.reversed,
++                            a.trimStartMs, a.trimEndMs, b.trimStartMs, b.trimEndMs
++                        )
++                    ) {
++                        next[i] = i + 1
++                        prev[i + 1] = i
++                    }
++                }
++                return PartLinks(prev, next).also { mainLinks = it }
++            }
++            overlayLinks?.let { return it }
++            val n = overlays.size
++            val prev = IntArray(n) { -1 }
++            val next = IntArray(n) { -1 }
++            for (k in 0 until overlayTrackStarts.size - 1) {
++                val from = overlayTrackStarts[k]
++                val to = overlayTrackStarts[k + 1]
++                // Neighbours in time on the track (stable for equal starts): any other item between two parts breaks them.
++                val order = (from until to).sortedBy { overlayStarts[it] }
++                for (q in 0 until order.size - 1) {
++                    val ja = order[q]
++                    val jb = order[q + 1]
++                    val a = overlays[ja]
++                    val b = overlays[jb]
++                    if (!isPickableOverlay(a) || !isPickableOverlay(b)) continue
++                    if (joinsAsParts(
++                            a.uriString, b.uriString, a.type == b.type, a.type == OverlayType.VIDEO, a.reversed, b.reversed,
++                            a.trimStartMs, a.trimEndMs, b.trimStartMs, b.trimEndMs
++                        )
++                    ) {
++                        next[ja] = jb
++                        prev[jb] = ja
++                    }
++                }
++            }
++            return PartLinks(prev, next).also { overlayLinks = it }
++        }
++    }
++
++    /** First index of each id in [ids] (built in the constructor, so it is safely shared between render threads). */
++    private class IdIndex(ids: List<String>) {
++        private val map = HashMap<String, Int>(ids.size * 2).also { m -> for (i in ids.indices.reversed()) m[ids[i]] = i }
++        fun indexOf(id: String): Int = map[id] ?: -1
++    }
++
++    /** Chains of split parts on a track: the part just before ([prev]) and after ([next]) each clip, or -1. */
++    private class PartLinks(val prev: IntArray, val next: IntArray) {
++        /** First part of the chain holding each clip (overlay links follow time, not the index order). */
++        val head = IntArray(prev.size).also { h ->
++            for (i in prev.indices) {
++                if (prev[i] >= 0) continue
++                var k = i
++                while (k >= 0) {
++                    h[k] = i
++                    k = next[k]
++                }
++            }
++        }
++    }
++
++    /**
++     * Whether clip b, right after clip a on the same track, continues it as ClipSplitHelper leaves the parts of a split:
++     * the same media and kind, the same direction, and b's trim starting where a's ends (for a reversed video, the part
++     * that plays first holds the end of the source, so b's trim ends where a's starts). A copy ("Duplicar"), another use
++     * of the file or a clip trimmed elsewhere in the media does not join.
++     */
++    private fun joinsAsParts(
++        uriA: String?,
++        uriB: String?,
++        sameKind: Boolean,
++        isVideo: Boolean,
++        reversedA: Boolean,
++        reversedB: Boolean,
++        trimStartA: Long,
++        trimEndA: Long,
++        trimStartB: Long,
++        trimEndB: Long
++    ): Boolean {
++        if (uriA.isNullOrBlank() || uriA != uriB || !sameKind) return false
++        val backwards = isVideo && reversedA
++        if (isVideo && reversedA != reversedB) return false
++        val loA = minOf(trimStartA, trimEndA)
++        val hiA = maxOf(trimStartA, trimEndA)
++        val loB = minOf(trimStartB, trimEndB)
++        val hiB = maxOf(trimStartB, trimEndB)
++        return if (backwards) loA == hiB else hiA == loB
+     }
+ 
+     // Test hooks: what the index answers, to check it against the ProjectState functions it replaces.
+@@ -560,7 +686,7 @@ object ParticleTrackResolver {
+         val startMs: Long get() = if (overlay != null) index.overlayStarts[overlayIndex] else index.starts[mainIndex]
+ 
+         /** Whether the clip shows media time [sourceMs] at some instant: it is inside its trim. An image always does. */
+-        fun shows(sourceMs: Long): Boolean = !isVideo || sourceMs in minOf(trimStartMs, trimEndMs)..maxOf(trimStartMs, trimEndMs)
++        fun shows(sourceMs: Long): Boolean = showsSource(isVideo, trimStartMs, trimEndMs, sourceMs)
+ 
+         fun contentTransform(): Affine2D? =
+             ClipPlacementMath.cameraShakeTransform(overlay?.videoEffect ?: clip!!.videoEffect, localMs)
+@@ -651,6 +777,10 @@ object ParticleTrackResolver {
+         }
+     }
+ 
++    /** Whether a clip with this trim shows media time [sourceMs] at some instant (inside its trim); an image always does. */
++    private fun showsSource(isVideo: Boolean, trimStartMs: Long, trimEndMs: Long, sourceMs: Long): Boolean =
++        !isVideo || sourceMs in minOf(trimStartMs, trimEndMs)..maxOf(trimStartMs, trimEndMs)
++
+     private fun isPickableOverlay(item: OverlayItem): Boolean =
+         (item.type == OverlayType.IMAGE || item.type == OverlayType.VIDEO) && !item.uriString.isNullOrBlank()
+ 
+@@ -1001,60 +1131,84 @@ object ParticleTrackResolver {
+             canvasAngleDeg = placement.canvasAngleDegOfSourceAngle(refPoint.angleDeg.toDouble()),
+             handScale = handBaseScale(tracking, pxPerSourcePx, sw, sh, canvasW, canvasH)
+         )
+-        index.referenceSlots[index.referenceNext and 3] = data
++        index.referenceSlots[index.referenceNext and (REFERENCE_SLOTS - 1)] = data
+         index.referenceNext++
+         return data
+     }
+ 
+     /**
+      * The clip where the user clicked the hand of a HAND track, whose placement there measures the track's reference
+-     * frame (the hand's size, zoom and angle on screen at the click): the clicked clip (id
+-     * [ParticleTrackData.targetClipId]; the first part of a split keeps it) while it is on the timeline and shows the
+-     * click's media time [clickSourceMs] (a photo shows it at any time); else [target] when it shows it; else the
+-     * nearest clip on the timeline of the same media and kind that shows it (the other part of a split clip, when the
+-     * click fell in that part), the first in timeline order on a tie. [target] when none does (that part was deleted):
+-     * its nearest end then stands for the click. Every part of a split video or photo then measures the same click.
++     * frame (the hand's size, zoom and angle on screen at the click). Only the clicked clip and its true split parts
++     * stand in for the click, never another use of the same file:
++     * - the part of the clicked clip (id [ParticleTrackData.targetClipId]; the first part of a split keeps it) that
++     *   shows the click's media time [clickSourceMs] (a photo shows it at any time): the clicked id itself when it does,
++     *   else the first such part in timeline order. The parts are the clips chained to it on its own track as a split
++     *   leaves them ([joinsAsParts]), so every part of a split video or photo measures the same click, and a copy made
++     *   with "Duplicar" (or any clip found by the track's media) is measured where the hand was clicked;
++     * - when the clicked clip is gone, or none of its parts shows the click any more (its head was trimmed or cut
++     *   off), the part of [target]'s own chain that shows it;
++     * - else [target] itself (its nearest end then stands for the click).
++     * The answer depends only on those chains, so editing or deleting another clip of the same media never changes it.
+      */
+     private fun clickMedia(target: Media, tracking: ParticleTrackData, clickSourceMs: Long): Media {
+-        val clickedId = tracking.targetClipId
+-        if (target.clipId == clickedId && target.shows(clickSourceMs)) return target
+         val uri = target.uri?.takeIf { it.isNotBlank() } ?: return target
+         val index = target.index
+-        val targetStart = target.startMs
+-        val targetEnd = targetStart + target.durationMs
+-        var clicked: Media? = null
+-        var nearest: Media? = null
+-        var nearestDist = Long.MAX_VALUE
+-        fun consider(m: Media, start: Long, durationMs: Long) {
+-            if (durationMs <= 0L || !m.shows(clickSourceMs)) return
+-            if (m.clipId == clickedId) {
+-                clicked = m
+-                return
+-            }
+-            val dist = maxOf(0L, start - targetEnd, targetStart - (start + durationMs))
+-            if (dist < nearestDist) {
+-                nearest = m
+-                nearestDist = dist
+-            }
++        val overlay = target.isOverlay
++        val own = if (overlay) target.overlayIndex else target.mainIndex
++        val clickedId = tracking.targetClipId
++        val clicked = if (target.clipId == clickedId) own else index.indexOfId(clickedId, overlay)
++        if (clicked >= 0 && sameMedia(index, overlay, clicked, own, uri)) {
++            partShowing(index, overlay, clicked, clickSourceMs, clickedId)?.let { return if (it == own) target else media(index, overlay, it) }
+         }
+-        if (target.isOverlay) {
+-            val type = target.overlay!!.type
+-            for (j in index.overlays.indices) {
+-                val o = index.overlays[j]
+-                if (j == target.overlayIndex || o.type != type || o.uriString != uri) continue
+-                consider(Media(index, -1, j, 0L, null), index.overlayStarts[j], index.overlayDurations[j])
+-            }
++        val links = index.partLinks(overlay)
++        // The clicked clip's chain is searched already when the target is one of its parts.
++        if (clicked < 0 || links.head[clicked] != links.head[own]) {
++            partShowing(index, overlay, own, clickSourceMs, clickedId)?.let { return if (it == own) target else media(index, overlay, it) }
++        }
++        return target
++    }
++
++    private fun media(index: TimelineIndex, overlay: Boolean, i: Int): Media =
++        if (overlay) Media(index, -1, i, 0L, null) else Media(index, i, -1, 0L, null)
++
++    /** Whether clip [i] has the media ([uri]) and kind of clip [own] (same main track or overlays). */
++    private fun sameMedia(index: TimelineIndex, overlay: Boolean, i: Int, own: Int, uri: String): Boolean =
++        if (overlay) {
++            val o = index.overlays[i]
++            o.uriString == uri && o.type == index.overlays[own].type
+         } else {
+-            val kind = target.clip!!.kind
+-            for (i in index.clips.indices) {
+-                val c = index.clips[i]
+-                if (i == target.mainIndex || c.kind != kind || c.uriString != uri) continue
+-                consider(Media(index, i, -1, 0L, null), index.starts[i], index.durations[i])
++            val c = index.clips[i]
++            c.uriString == uri && c.kind == index.clips[own].kind
++        }
++
++    /**
++     * The part of the chain holding clip [i] that shows media time [sourceMs]: the one with id [preferId] when it does
++     * (a photo's parts all do), else the first in timeline order (two video parts both show the frame at their cut).
++     * Null when none does. Parts with no duration are skipped.
++     */
++    private fun partShowing(index: TimelineIndex, overlay: Boolean, i: Int, sourceMs: Long, preferId: String): Int? {
++        val links = index.partLinks(overlay)
++        var first = -1
++        var k = links.head[i]
++        while (k >= 0) {
++            val shows: Boolean
++            val id: String
++            if (overlay) {
++                val o = index.overlays[k]
++                shows = index.overlayDurations[k] > 0L && showsSource(o.type == OverlayType.VIDEO, o.trimStartMs, o.trimEndMs, sourceMs)
++                id = o.id
++            } else {
++                val c = index.clips[k]
++                shows = index.durations[k] > 0L && showsSource(c.kind == MediaKind.VIDEO, c.trimStartMs, c.trimEndMs, sourceMs)
++                id = c.id
++            }
++            if (shows) {
++                if (id == preferId) return k
++                if (first < 0) first = k
+             }
++            k = links.next[k]
+         }
+-        clicked?.let { return it }
+-        if (target.shows(clickSourceMs)) return target
+-        return nearest ?: target
++        return first.takeIf { it >= 0 }
+     }
+ 
+     // ------------------------------------------------------------------------------------------------
+diff --git a/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/ParticleHandSizeTest.kt b/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/ParticleHandSizeTest.kt
+index 322f606..07004a3 100644
+--- a/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/ParticleHandSizeTest.kt
++++ b/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/ParticleHandSizeTest.kt
+@@ -617,6 +617,133 @@ class ParticleHandSizeTest {
+         }
+     }
+ 
++    /** Largest change of [f] between neighbouring ms in [from, to]. */
++    private fun maxStep(from: Long, to: Long, f: (Long) -> Float): Float {
++        var best = 0f
++        var prev = f(from)
++        for (t in from + 1..to) {
++            val v = f(t)
++            best = maxOf(best, abs(v - prev))
++            prev = v
++        }
++        return best
++    }
++
++    @Test
++    fun `a zoomed Duplicar copy clicked and split next to the original keeps one size and turn on both parts`() {
++        // "Duplicar" puts the copy right after the original: [A0][B]. The copy is zoomed 1.5x and turned 10 degrees (a
++        // replay), the hand is clicked on it at media 5 s, and it is split at its 3 s (before the click). The first part
++        // keeps the clicked id but no longer shows the click: it is measured on the other part of the split, not on A0.
++        val zoomed = ClipTransformData(baseScale = 1.5f, baseRotationDeg = 10f)
++        for (refSize in floatArrayOf(0.26f, 0.10f)) for (follow in listOf(false, true)) {
++            val what = "ref $refSize follow=$follow"
++            val item = emitter(handTrack(refSize, targetId = "B", clickMs = 5000L, followScale = follow).copy(followRotation = true), startMs = 8000L)
++            val whole = project(listOf(clip("A0"), clip("B", transform = zoomed)), listOf(item))
++            val sp = splitMain(whole, "B", 11_000L)
++            assertEquals(3, sp.mainClips.size, what)
++            val itemAlone = item.copy(startMs = 0L)
++            val alone = splitMain(project(listOf(clip("B", transform = zoomed)), listOf(itemAlone)), "B", 3000L)
++            for (t in (8000L until 16_000L step 41L) + (10_997L..11_003L)) {
++                val a = poseAt(whole, item, t - 8000L)
++                val b = poseAt(sp, item, t - 8000L)
++                assertEquals(a.scale, b.scale, 1e-4f, "$what: scale at $t ms")
++                assertEquals(a.rotationDeg, b.rotationDeg, 1e-3f, "$what: turn at $t ms")
++                assertEquals(poseAt(alone, itemAlone, t - 8000L).scale, b.scale, 1e-4f, "$what: scale at $t ms, as without the original")
++            }
++            assertTrue(maxStep(10_900L, 11_100L) { poseAt(sp, item, it - 8000L).scale } < 1e-4f, "$what: scale jumped at the cut")
++            assertTrue(maxStep(10_900L, 11_100L) { poseAt(sp, item, it - 8000L).rotationDeg } < 1e-3f, "$what: turn jumped at the cut")
++        }
++    }
++
++    @Test
++    fun `the same video on a lower layer does not size the parts of a split layer`() {
++        // The same video twice as layers: a zoomed 2x background copy on a lower track, the picture on top (clicked at
++        // media 5 s); the top layer is split at 3 s.
++        val bg = OverlayItem(
++            id = "G", type = OverlayType.VIDEO, uriString = uri, displayName = "fundo", startMs = 0L,
++            sourceDurationMs = 20_000L, trimEndMs = 8000L, transform = ClipTransformData(baseScale = 2f)
++        )
++        val fg = OverlayItem(
++            id = "F", type = OverlayType.VIDEO, uriString = uri, displayName = "mao", startMs = 0L,
++            sourceDurationMs = 20_000L, trimEndMs = 8000L
++        )
++        for (refSize in floatArrayOf(0.26f, 0.5f)) for (follow in listOf(false, true)) {
++            val what = "ref $refSize follow=$follow"
++            val item = emitter(handTrack(refSize, targetId = "F", overlay = true, clickMs = 5000L, followScale = follow))
++            fun st(withBg: Boolean) = ProjectState(
++                mainClips = listOf(clip("fundo", clipUri = "file:///media/outro.mp4")),
++                overlayTracks = listOfNotNull(
++                    if (withBg) OverlayTrack(id = "t0", name = "Fundo", items = listOf(bg)) else null,
++                    OverlayTrack(id = "tf", name = "Vídeo", items = listOf(fg)),
++                    OverlayTrack(id = "t1", name = "Camada 1", items = listOf(item))
++                )
++            )
++            val base = st(withBg = false)
++            val outcome = ClipSplitHelper.splitAtPlayhead(st(withBg = true).copy(playheadMs = 3000L, selection = SelectionTarget.OverlayItemTarget("tf", "F")))
++            assertIs<SplitOutcome.Success>(outcome, "$what: split rejected")
++            val sp = outcome.updatedState
++            // The parts are chained by time on their track, whatever the order of the track's list.
++            val listedBackwards = sp.copy(overlayTracks = sp.overlayTracks.map { if (it.id == "tf") it.copy(items = it.items.reversed()) else it })
++            for (t in (0L until 8000L step 41L) + (2997L..3003L)) {
++                assertEquals(poseAt(base, item, t).scale, poseAt(sp, item, t).scale, 1e-4f, "$what: scale at $t ms")
++                assertEquals(poseAt(base, item, t).scale, poseAt(listedBackwards, item, t).scale, 1e-4f, "$what: listed backwards, scale at $t ms")
++            }
++        }
++    }
++
++    @Test
++    fun `a clip inserted between the parts or before the clicked clip does not borrow another clip's size`() {
++        val zoomed = ClipTransformData(baseScale = 1.5f)
++        val other = clip("X", clipUri = "file:///media/outro.mp4", trimEnd = 500L)
++        for (refSize in floatArrayOf(0.26f, 0.10f)) for (follow in listOf(false, true)) {
++            val what = "ref $refSize follow=$follow"
++            val item = emitter(handTrack(refSize, targetId = "B", clickMs = 5000L, followScale = follow), startMs = 8000L, durationMs = 9000L)
++            val whole = project(listOf(clip("A0"), clip("B", transform = zoomed)), listOf(item))
++            val onB = poseAt(whole, item, 2000L).scale
++            // [A0][B1][X][B2]: the parts are no longer neighbours, so each is measured on itself, never on the copy A0.
++            val sp = splitMain(whole, "B", 11_000L)
++            val apart = sp.copy(mainClips = sp.mainClips.toMutableList().apply { add(2, other) })
++            assertEquals(onB, poseAt(apart, item, 2000L).scale, 1e-4f, "$what: B1 with a clip between the parts")
++            assertEquals(onB, poseAt(apart, item, 4500L).scale, 1e-4f, "$what: B2 with a clip between the parts")
++            // [A0][X][B1][B2]: the same as without X.
++            val shifted = item.copy(startMs = 8500L)
++            val withX = splitMain(project(listOf(clip("A0"), other, clip("B", transform = zoomed)), listOf(shifted)), "B", 11_500L)
++            for (local in longArrayOf(1000L, 2999L, 3000L, 5000L)) {
++                assertEquals(poseAt(sp, item, local).scale, poseAt(withX, shifted, local).scale, 1e-4f, "$what: X before the clicked clip, at $local ms")
++            }
++        }
++    }
++
++    @Test
++    fun `a clip that no longer shows the click is sized on itself, whatever other clips of the media do`() {
++        for (refSize in floatArrayOf(0.26f, 0.10f)) for (follow in listOf(false, true)) {
++            val what = "ref $refSize follow=$follow"
++            val item = emitter(handTrack(refSize, clickMs = 1000L, followScale = follow), durationMs = 5000L)
++            // Its own measure: the hand through the clip's own placement where it comes closest to the click (its start).
++            val a = clip("A", trimStart = 3000L, trimEnd = 8000L)
++            val own = project(listOf(a), listOf(item))
++            val k = ParticleTrackResolver.mainClipPlacement(own, a, 0L, 0L, 1080, 1920, cw, ch, pixelSnap = true).canvasPxPerSourcePx()
++            val expected = ParticleTrackData.handBaseScale(refSize * 1080.0 * k / cw)
++            assertEquals(expected, scaleAt(own, item, 1000L), 2e-3f, "$what: trimmed head, alone")
++            // The head trimmed past the click, with the same video used again later (C, media 0..5 s), zoomed or gone.
++            val x = clip("X", clipUri = "file:///media/outro.mp4", trimEnd = 20_000L)
++            for (zoom in floatArrayOf(1f, 2f, 3f)) {
++                val c = clip("C", trimStart = 0L, trimEnd = 5000L, transform = ClipTransformData(baseScale = zoom))
++                assertEquals(expected, scaleAt(project(listOf(a, x, c), listOf(item)), item, 1000L), 2e-3f, "$what: C zoomed $zoom")
++            }
++            assertEquals(expected, scaleAt(project(listOf(a, x), listOf(item)), item, 1000L), 2e-3f, "$what: C deleted")
++            // [A][A-copia] as Duplicar makes them; A split at 3 s and its head (the clicked part) deleted; the copy zoomed.
++            for (zoom in floatArrayOf(1f, 2f, 0.7f)) {
++                val whole = clip("A")
++                val parts = splitMain(project(listOf(whole, whole.copy(id = "A-copia", transform = ClipTransformData(baseScale = zoom))), listOf(item)), "A", 3000L)
++                val headCut = parts.copy(mainClips = parts.mainClips.filterNot { it.id == "A" })
++                assertEquals(expected, scaleAt(headCut, item, 1000L), 2e-3f, "$what: head cut next to a copy zoomed $zoom")
++                val copyGone = headCut.copy(mainClips = headCut.mainClips.filterNot { it.id == "A-copia" })
++                assertEquals(expected, scaleAt(copyGone, item, 1000L), 2e-3f, "$what: head cut, copy deleted")
++            }
++        }
++    }
++
+     @Test
+     fun `the size survives a project round trip`() {
+         val grow: (Long) -> Float = { t -> 0.15f + 0.05f * (t.coerceIn(0L, 8000L) / 8000f) }
+-- 
+2.43.0
+

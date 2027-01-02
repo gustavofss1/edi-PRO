@@ -1,0 +1,650 @@
+diff --git a/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopParticleCompositor.kt b/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopParticleCompositor.kt
+index 3b93acf..05e599d 100644
+--- a/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopParticleCompositor.kt
++++ b/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopParticleCompositor.kt
+@@ -79,6 +79,14 @@ internal object DesktopParticleCompositor {
+      */
+     const val DEPTH_BODY_STRENGTH = 2.3f
+ 
++    /**
++     * Strength of the scene share of the light ([DEPTH_BACKGROUND_SHARE]) where the effect floats over the background
++     * ([RelightNearField.backgroundStrength]): nothing of the subject lies right next to the body, so the sky or the far
++     * wall under it only takes a soft glow, not the body's strength meant for the finger or the hand next to it. It
++     * is blended towards the body's strength as the effect comes onto the subject (the finger under a flame keeps it).
++     */
++    const val DEPTH_FLOATING_STRENGTH = 0.7f
++
+     /**
+      * [RelightNearField.behindScale] with an analysed depth: what lies behind the subject (the wall, the sky) is much
+      * farther from a light right next to the subject than the subject is thick, so it gets (almost) none of the light,
+@@ -399,7 +407,7 @@ internal object DesktopParticleCompositor {
+             )
+             val nearField = if (depth) body.copy(strength = DEPTH_BODY_STRENGTH * nearGain, behindScale = DEPTH_BEHIND_SCALE) else body
+             val list = out ?: ArrayList<VirtualLight3D>(lights.size * 2).also { out = it }
+-            fun add(zone: RelightTargetZone, share: Float, suffix: String) {
++            fun add(zone: RelightTargetZone, share: Float, suffix: String, field: RelightNearField) {
+                 val i = intensity * share
+                 if (!(i > MIN_INTENSITY)) return
+                 list.add(
+@@ -415,15 +423,17 @@ internal object DesktopParticleCompositor {
+                         intensity = i,
+                         radius = radius.toFloat(),
+                         softness = LIGHT_SOFTNESS,
+-                        nearField = nearField
++                        nearField = field
+                     )
+                 )
+             }
+             if (depth) {
+-                add(RelightTargetZone.FOREGROUND, 1f - DEPTH_BACKGROUND_SHARE, "")
+-                add(RelightTargetZone.FULL_SCENE, DEPTH_BACKGROUND_SHARE, "-scene")
++                // The subject share lights only the subject, with the body's strength; the scene share also reaches
++                // the background, with the body's strength only where the effect sits on the subject.
++                add(RelightTargetZone.FOREGROUND, 1f - DEPTH_BACKGROUND_SHARE, "", nearField)
++                add(RelightTargetZone.FULL_SCENE, DEPTH_BACKGROUND_SHARE, "-scene", nearField.copy(backgroundStrength = DEPTH_FLOATING_STRENGTH))
+             } else {
+-                add(RelightTargetZone.FULL_SCENE, 1f, "")
++                add(RelightTargetZone.FULL_SCENE, 1f, "", nearField)
+             }
+         }
+         return out ?: emptyList()
+diff --git a/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopParticleCompositorTest.kt b/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopParticleCompositorTest.kt
+index 896ec4f..d507246 100644
+--- a/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopParticleCompositorTest.kt
++++ b/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopParticleCompositorTest.kt
+@@ -471,11 +471,16 @@ class DesktopParticleCompositorTest {
+         assertEquals(1f, near.strength)
+         assertEquals(0.5f, near.behindScale)
+         // With an analysed depth both the subject light and the soft scene light come from the same body, higher above
+-        // the surface and stronger right next to it; what lies behind the subject is farther from it.
++        // the surface and stronger right next to it; what lies behind the subject is farther from it. The scene light
++        // keeps only a soft strength where the effect floats over the background.
+         val depth = DesktopParticleCompositor.layerLights(listOf(flame), placement, 640, 360, DesktopParticleCompositor.LightSurface.ANALYSED_DEPTH)
+         assertEquals(2, depth.size)
+         val depthNear = requireNotNull(depth[0].nearField)
+-        assertTrue(depth.all { it.nearField == depthNear })
++        assertEquals(RelightTargetZone.FOREGROUND, depth[0].targetZone)
++        assertNull(depthNear.backgroundStrength)
++        assertEquals(RelightTargetZone.FULL_SCENE, depth[1].targetZone)
++        assertEquals(depthNear.copy(backgroundStrength = DesktopParticleCompositor.DEPTH_FLOATING_STRENGTH), depth[1].nearField)
++        assertNull(near.backgroundStrength)
+         assertEquals(near.coreRadius, depthNear.coreRadius)
+         assertEquals(near.anchorX, depthNear.anchorX)
+         assertEquals(near.anchorY, depthNear.anchorY)
+@@ -692,6 +697,123 @@ class DesktopParticleCompositorTest {
+         }
+     }
+ 
++    /** Light on / light off of an effect of [type] at canvas ([x], [y]) over [clip] (9:16, [w] x [h]), see [emitter]. */
++    private fun litPair(clip: MainClip, type: ParticleType, x: Double, y: Double, w: Int, h: Int, t: Long): Pair<IntArray, IntArray> {
++        val cfg = ParticleEmitterConfig(type = type, seed = 3)
++        val ox = (x / w * 2.0 - 1.0).toFloat()
++        val oy = (y / h * 2.0 - 1.0).toFloat()
++        val on = pixels(engine.renderPreviewFrame(project(clip, emitter(cfg, offsetX = ox, offsetY = oy), aspect = P), t, h))
++        val off = pixels(
++            engine.renderPreviewFrame(project(clip, emitter(cfg.copy(light = cfg.light.copy(enabled = false)), offsetX = ox, offsetY = oy), aspect = P), t, h)
++        )
++        return on to off
++    }
++
++    /** True where the particles themselves are drawn over [plain] (the picture without the effect). */
++    private fun coveredByParticles(plain: IntArray, off: IntArray, i: Int): Boolean =
++        abs(channel(plain[i], 16) - channel(off[i], 16)) + abs(channel(plain[i], 8) - channel(off[i], 8)) +
++            abs(channel(plain[i], 0) - channel(off[i], 0)) > 24
++
++    @Test
++    fun analysedDepthEffectFloatingOverTheSkyOnlyGivesItASoftGlow() {
++        // A sky far back (depth 0.05-0.10) with a person low on the left; the effect floats over the sky, untracked.
++        // Nothing of the subject is next to it, so the body's strength (meant for the finger next to the effect) must
++        // not paint a disc on the sky: it keeps the soft glow of the scene share (the levels before the body strength
++        // came in, 114e6fa: median 1.013 / 1.002 / 1.054, p90 1.061 / 1.035 / 1.128 for fire / sparks / energy).
++        val w = 270
++        val h = 480
++        val raw = FloatArray(w * h)
++        val rgb = IntArray(w * h)
++        for (y in 0 until h) for (x in 0 until w) {
++            val ex = (x + 0.5 - 0.22 * w) / (0.30 * w)
++            val ey = (y + 0.5 - 0.86 * h) / (0.30 * h)
++            val e2 = ex * ex + ey * ey
++            val i = y * w + x
++            if (e2 < 1.0) {
++                val dome = sqrt(1.0 - e2)
++                raw[i] = (0.72 + 0.1 * dome).toFloat()
++                val k = 0.8 + 0.2 * dome
++                rgb[i] = (0xFF shl 24) or ((190 * k).toInt() shl 16) or ((140 * k).toInt() shl 8) or (115 * k).toInt()
++            } else {
++                val t = y.toDouble() / (h - 1)
++                raw[i] = (0.05 + 0.05 * t).toFloat()
++                rgb[i] = (0xFF shl 24) or ((120 + 70 * t).toInt() shl 16) or ((170 + 45 * t).toInt() shl 8) or (225 + 15 * t).toInt()
++            }
++        }
++        val depthFile = File(dir, "sky_floating_depth.png")
++        DesktopRelightDepth.writeDepthPng(raw, w, h, depthFile)
++        val pic = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
++        pic.setRGB(0, 0, w, h, rgb, 0, w)
++        val picFile = File(dir, "sky_floating.png")
++        ImageIO.write(pic, "png", picFile)
++        val clip = mainClip(picFile, relight = RelightData(enabled = false, hasAiDepthMap = true, depthImagePath = depthFile.absolutePath))
++        val t = 2500L
++        val plain = pixels(engine.renderPreviewFrame(project(clip, aspect = P), t, h))
++        val ex = 0.70 * w
++        val ey = 0.30 * h
++        val short = minOf(w, h).toDouble()
++        // Upper limits of the median and the 90th percentile of the sky gain within 0.35 short side of the effect.
++        val limits = mapOf(
++            ParticleType.FIRE to (1.03 to 1.055),
++            ParticleType.SPARKS to (1.02 to 1.035),
++            ParticleType.ENERGY to (1.045 to 1.10)
++        )
++        for ((type, limit) in limits) {
++            val (on, off) = litPair(clip, type, ex, ey, w, h, t)
++            assertNeverDarker("$type over the sky", on, off)
++            val gains = ArrayList<Double>()
++            for (y in 0 until h) for (x in 0 until w) {
++                val i = y * w + x
++                if (raw[i] > 0.3f || coveredByParticles(plain, off, i)) continue
++                if (hypot(x - ex, y - ey) / short >= 0.35) continue
++                gains += linearLuma(on[i]) / max(linearLuma(off[i]), 1e-4)
++            }
++            val med = median(gains)
++            val p90 = gains[(gains.size * 9) / 10]
++            assertTrue("$type: the sky around the effect median $med, p90 $p90", med <= limit.first && p90 <= limit.second)
++            if (type == ParticleType.ENERGY) assertTrue("the energy ball still glows on the sky (p90 $p90)", p90 > 1.01)
++        }
++    }
++
++    @Test
++    fun analysedDepthLightLeavesASilhouetteGradually() {
++        // The effect moves right from the tip of the raised finger, 1 px per frame, off the finger and onto the wall far
++        // behind it. While it is on the finger the wall behind gets (almost) nothing; once it floats over the wall, the
++        // wall takes the soft scene light. The hand-over must be gradual (about one body radius): no 1 px step of the
++        // wall light may be larger than 35 % of the whole change, or than 3 times the larger of the steps next to it
++        // plus 3 % of the whole change (at 6c4f2e3 one step carried 85 % of it: 15165 -> 208126 of about 228000).
++        val w = 270
++        val h = 480
++        val scene = fingerScene(w, h)
++        val pic = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
++        pic.setRGB(0, 0, w, h, scene.rgb, 0, w)
++        val picFile = File(dir, "crossing_scene.png")
++        ImageIO.write(pic, "png", picFile)
++        val depthFile = File(dir, "crossing_scene_depth.png")
++        DesktopRelightDepth.writeDepthPng(scene.depth, w, h, depthFile)
++        val clip = mainClip(picFile, relight = RelightData(enabled = false, hasAiDepthMap = true, depthImagePath = depthFile.absolutePath))
++        val t = 2500L
++        val plain = pixels(engine.renderPreviewFrame(project(clip, aspect = P), t, h))
++        for (type in listOf(ParticleType.FIRE, ParticleType.SPARKS)) {
++            val sums = (12..36).map { dx ->
++                val (on, off) = litPair(clip, type, scene.tipX + dx, scene.tipY, w, h, t)
++                var sum = 0L
++                for (i in on.indices) {
++                    if (scene.depth[i] > 0.3f || coveredByParticles(plain, off, i)) continue
++                    sum += (channel(on[i], 16) - channel(off[i], 16)) + (channel(on[i], 8) - channel(off[i], 8)) + (channel(on[i], 0) - channel(off[i], 0))
++                }
++                sum.toDouble()
++            }
++            val range = sums.max() - sums.min()
++            assertTrue("$type: the wall takes the light once the effect floats over it ($sums)", range > 20_000.0)
++            val steps = sums.zipWithNext { a, b -> abs(b - a) }
++            for ((k, step) in steps.withIndex()) {
++                val next = max(steps.getOrElse(k - 1) { 0.0 }, steps.getOrElse(k + 1) { 0.0 })
++                assertTrue("$type: step $k of the wall light $step of $range ($sums)", step <= 0.35 * range && step <= 3.0 * next + 0.03 * range)
++            }
++        }
++    }
++
+     @Test
+     fun reducedLightOfALargePhotoMatchesTheFullResolutionLight() {
+         val w = 1200
+diff --git a/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/Relight3DRenderer.kt b/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/Relight3DRenderer.kt
+index 567430b..985b643 100644
+--- a/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/Relight3DRenderer.kt
++++ b/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/ai/Relight3DRenderer.kt
+@@ -4,13 +4,17 @@ import com.edipro.videoeditor.model.RelightData
+ import com.edipro.videoeditor.model.RelightLightType
+ import com.edipro.videoeditor.model.RelightTargetZone
+ import com.edipro.videoeditor.model.VirtualLight3D
++import kotlin.math.PI
+ import kotlin.math.abs
+ import kotlin.math.ceil
++import kotlin.math.cos
++import kotlin.math.exp
+ import kotlin.math.floor
+ import kotlin.math.max
+ import kotlin.math.min
+ import kotlin.math.pow
+ import kotlin.math.roundToInt
++import kotlin.math.sin
+ import kotlin.math.sqrt
+ object Relight3DRenderer {
+ 
+@@ -642,39 +646,60 @@ object Relight3DRenderer {
+                         val vz = near.height[li] + max(0f, near.surfaceDepth[li] - pz - NearFieldLights.SURFACE_TOLERANCE) * near.behindScale[li]
+                         val flat2 = vx * vx + vy * vy
+                         val dist2 = flat2 + vz * vz
+-                        // Beyond the light's end it adds exactly nothing (the pixels between the light bounds and its
+-                        // round end skip the shading).
+-                        if (dist2 >= radius * radius) continue
+-                        val dist = sqrt(dist2).coerceAtLeast(0.001f)
+-                        val invD = 1f / dist
+-                        val dnx = vx * invD
+-                        val dny = vy * invD
+-                        val dnz = vz * invD
+-
+-                        // Strongest right under the body, about 1/d² beyond it, ending smoothly at the radius; times the
+-                        // body's own strength (after the intensity limit).
+-                        val core2 = near.core2[li]
+-                        val ratio = (dist / radius).coerceIn(0f, 1f)
+-                        val window = 1f - ratio * ratio
+-                        val atten = near.strength[li] * core2 / (dist2 + core2) * window * window
+-                        // Relief: 3D shading close to the light, eased towards a flat surface with the same falloff.
+-                        val relief = core2 / (flat2 + core2)
+-                        val wrap = 0.18f + soft * 0.40f
+-                        val flatL = ((dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
+-                        val reliefL = ((nx * dnx + ny * dny + nz * dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
+-                        val ndotl = flatL + (reliefL - flatL) * relief
+-
+-                        val hz = dnz + 1f
+-                        val invHLen = 1f / sqrt(dnx * dnx + dny * dny + hz * hz)
+-                        val flatH = hz * invHLen
+-                        val reliefH = (nx * dnx + ny * dny + nz * hz).coerceAtLeast(0f) * invHLen
+-                        val ndoth = flatH + (reliefH - flatH) * relief
+-                        val h2 = ndoth * ndoth
+-                        val spec = h2 * h2 * h2 * (0.28f * (1.1f - soft * 0.45f))
+-
+-                        val power = atten * intensity * zoneMask
+-                        diffuseFactor = ndotl * power
+-                        specRimFactor = spec * power
++                        // A light only partly on a closer surface (it is leaving a silhouette): the rest of its light
++                        // is that of a light right over the surface under the body (see NearFieldLights.cover), so
++                        // the surface behind the silhouette takes it gradually, never in one step.
++                        val cover = near.cover[li]
++                        val vzFree = if (cover < 1f) {
++                            near.height[li] + max(0f, near.freeDepth[li] - pz - NearFieldLights.SURFACE_TOLERANCE) * near.behindScale[li]
++                        } else vz
++                        if (vzFree != vz) {
++                            // vzFree < vz: the free light is the closer one.
++                            if (flat2 + vzFree * vzFree >= radius * radius) continue
++                            val core2 = near.core2[li]
++                            val relief = core2 / (flat2 + core2)
++                            val wrap = 0.18f + soft * 0.40f
++                            val onSurface = nearFieldShade(vx, vy, vz, flat2, radius, core2, relief, wrap, soft, nx, ny, nz)
++                            val free = nearFieldShade(vx, vy, vzFree, flat2, radius, core2, relief, wrap, soft, nx, ny, nz)
++                            val rest = 1f - cover
++                            val power = near.strength[li] * intensity * zoneMask
++                            diffuseFactor = (Float.fromBits((onSurface ushr 32).toInt()) * cover + Float.fromBits((free ushr 32).toInt()) * rest) * power
++                            specRimFactor = (Float.fromBits(onSurface.toInt()) * cover + Float.fromBits(free.toInt()) * rest) * power
++                        } else {
++                            // Beyond the light's end it adds exactly nothing (the pixels between the light bounds and its
++                            // round end skip the shading).
++                            if (dist2 >= radius * radius) continue
++                            val dist = sqrt(dist2).coerceAtLeast(0.001f)
++                            val invD = 1f / dist
++                            val dnx = vx * invD
++                            val dny = vy * invD
++                            val dnz = vz * invD
++
++                            // Strongest right under the body, about 1/d² beyond it, ending smoothly at the radius; times the
++                            // body's own strength (after the intensity limit).
++                            val core2 = near.core2[li]
++                            val ratio = (dist / radius).coerceIn(0f, 1f)
++                            val window = 1f - ratio * ratio
++                            val atten = near.strength[li] * core2 / (dist2 + core2) * window * window
++                            // Relief: 3D shading close to the light, eased towards a flat surface with the same falloff.
++                            val relief = core2 / (flat2 + core2)
++                            val wrap = 0.18f + soft * 0.40f
++                            val flatL = ((dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
++                            val reliefL = ((nx * dnx + ny * dny + nz * dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
++                            val ndotl = flatL + (reliefL - flatL) * relief
++
++                            val hz = dnz + 1f
++                            val invHLen = 1f / sqrt(dnx * dnx + dny * dny + hz * hz)
++                            val flatH = hz * invHLen
++                            val reliefH = (nx * dnx + ny * dny + nz * hz).coerceAtLeast(0f) * invHLen
++                            val ndoth = flatH + (reliefH - flatH) * relief
++                            val h2 = ndoth * ndoth
++                            val spec = h2 * h2 * h2 * (0.28f * (1.1f - soft * 0.45f))
++
++                            val power = atten * intensity * zoneMask
++                            diffuseFactor = ndotl * power
++                            specRimFactor = spec * power
++                        }
+                     } else when (lType[li]) {
+                         typeDir -> {
+                             // Directional studio/sun light pointing from handle toward scene center
+@@ -909,6 +934,48 @@ object Relight3DRenderer {
+         return (window * window) / (1f + 1.85f * dist * dist)
+     }
+ 
++    /**
++     * Diffuse and specular terms (high and low 32 bits of the result, float bits) of a near-field light at ([vx], [vy],
++     * [vz]) from the pixel, without its strength, intensity and zone: the same shading as the near-field branch of the
++     * render loop. 0 beyond the light's [radius].
++     */
++    private fun nearFieldShade(
++        vx: Float,
++        vy: Float,
++        vz: Float,
++        flat2: Float,
++        radius: Float,
++        core2: Float,
++        relief: Float,
++        wrap: Float,
++        soft: Float,
++        nx: Float,
++        ny: Float,
++        nz: Float
++    ): Long {
++        val dist2 = flat2 + vz * vz
++        if (dist2 >= radius * radius) return 0L
++        val dist = sqrt(dist2).coerceAtLeast(0.001f)
++        val invD = 1f / dist
++        val dnx = vx * invD
++        val dny = vy * invD
++        val dnz = vz * invD
++        val ratio = (dist / radius).coerceIn(0f, 1f)
++        val window = 1f - ratio * ratio
++        val atten = core2 / (dist2 + core2) * window * window
++        val flatL = ((dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
++        val reliefL = ((nx * dnx + ny * dny + nz * dnz + wrap) / (1f + wrap)).coerceIn(0f, 1f)
++        val ndotl = flatL + (reliefL - flatL) * relief
++        val hz = dnz + 1f
++        val invHLen = 1f / sqrt(dnx * dnx + dny * dny + hz * hz)
++        val flatH = hz * invHLen
++        val reliefH = (nx * dnx + ny * dny + nz * hz).coerceAtLeast(0f) * invHLen
++        val ndoth = flatH + (reliefH - flatH) * relief
++        val h2 = ndoth * ndoth
++        val spec = h2 * h2 * h2 * (0.28f * (1.1f - soft * 0.45f))
++        return ((ndotl * atten).toRawBits().toLong() shl 32) or ((spec * atten).toRawBits().toLong() and 0xFFFFFFFFL)
++    }
++
+     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+         val span = (edge1 - edge0).takeIf { abs(it) > 1e-5f } ?: 1e-5f
+         val t = ((x - edge0) / span).coerceIn(0f, 1f)
+@@ -1011,8 +1078,20 @@ internal class NearFieldLights private constructor(n: Int) {
+     val strength = FloatArray(n)
+     /** [com.edipro.videoeditor.model.RelightNearField.behindScale]. */
+     val behindScale = FloatArray(n)
+-    /** Depth of the surface under the light: the closest surface around the body (both ends). */
++    /**
++     * Depth of the surface under the light: the closest surface around the body (both ends), when it is part of the
++     * subject (see [cover]); otherwise [freeDepth].
++     */
+     val surfaceDepth = FloatArray(n)
++    /** Depth of the surface right under the body (the closer of its two ends). */
++    val freeDepth = FloatArray(n)
++    /**
++     * How much the light sits on the subject around it (1 = the subject lies right under or next to the body, 0 = no
++     * subject within [SURFACE_REACH] body radii). The light is this much a light over [surfaceDepth] (what lies
++     * clearly farther back is farther from it) and the rest a light over [freeDepth]: an effect leaving a silhouette
++     * hands its light over to the wall behind gradually, over about one body radius, instead of in one frame.
++     */
++    val cover = FloatArray(n)
+     /**
+      * Depth split of the light's foreground / background zones: the render's split, moved back to just behind the
+      * surface the light sits on when that surface is part of the subject. A thin part of the subject next to the
+@@ -1046,9 +1125,38 @@ internal class NearFieldLights private constructor(n: Int) {
+         /** The light's surface counts as part of the subject from this far (depth) in front of the split. */
+         const val SUBJECT_REACH = 0.22f
+ 
+-        /** Grid around each end of the body where the surface depth is looked up: 5 x 5 points, core / 4 apart. */
+-        private const val SURFACE_TAPS = 2
+-        private const val SURFACE_STEP = 0.25f
++        /**
++         * Around each end of the body the surface is looked up at [SURFACE_POINTS] points spread evenly over a disc
++         * [SURFACE_REACH] body radii across (a sunflower spiral: a straight silhouette crosses them one at a time, not
++         * a row at once), weighted towards the end. The light sits fully on the subject ([cover] 1) once the subject
++         * covers [FULL_COVER] of that weight (a thin finger under a flame does), less and less as it leaves the disc.
++         */
++        private const val SURFACE_POINTS = 256
++        private const val SURFACE_REACH = 1.75f
++        private const val FULL_COVER = 0.12f
++
++        /** How strongly the closest points of the subject set its depth ([surfaceDepth]), per unit of depth. */
++        private const val CLOSEST_BIAS = 40f
++
++        /** Spiral points (x, y in body radii) and their weights (summing to 1). */
++        private val spiralX = FloatArray(SURFACE_POINTS)
++        private val spiralY = FloatArray(SURFACE_POINTS)
++        private val spiralW = FloatArray(SURFACE_POINTS)
++
++        init {
++            val golden = (PI * (3.0 - sqrt(5.0))).toFloat()
++            var total = 0f
++            for (i in 0 until SURFACE_POINTS) {
++                val r = sqrt((i + 0.5f) / SURFACE_POINTS)
++                val a = i * golden
++                spiralX[i] = SURFACE_REACH * r * cos(a)
++                spiralY[i] = SURFACE_REACH * r * sin(a)
++                val fall = 1f - r * r
++                spiralW[i] = fall * fall
++                total += spiralW[i]
++            }
++            for (i in 0 until SURFACE_POINTS) spiralW[i] /= total
++        }
+ 
+         /** Near-field data of [lights] (unpacked in the same order as [type] / [lx] / [ly]); null when none has one. */
+         fun unpack(
+@@ -1087,51 +1195,89 @@ internal class NearFieldLights private constructor(n: Int) {
+                 o.invLen2[i] = if (len2 > 1e-10f) 1f / len2 else 0f
+                 o.core2[i] = core * core
+                 o.height[i] = h
+-                o.strength[i] = if (nf.strength.isFinite()) nf.strength.coerceIn(0f, MAX_STRENGTH) else 1f
+                 o.behindScale[i] = if (nf.behindScale.isFinite()) nf.behindScale.coerceIn(0f, MAX_BEHIND_SCALE) else 0.5f
+-                val surface = max(
+-                    closestDepth(au, av, core, aspect, width, height, fw, fh, depth),
+-                    closestDepth(lx[i], ly[i], core, aspect, width, height, fw, fh, depth)
+-                )
++                val probe = SurfaceProbe()
++                probe.add(au, av, core, aspect, width, height, fw, fh, depth, depthSplit)
++                probe.add(lx[i], ly[i], core, aspect, width, height, fw, fh, depth, depthSplit)
++                val free = probe.free
++                val cover = (probe.coverage / FULL_COVER).coerceIn(0f, 1f)
++                val surface = if (cover > 0f && probe.weight > 0f) max(free, (probe.depthSum / probe.weight).coerceIn(0f, 1f)) else free
++                o.freeDepth[i] = free
+                 o.surfaceDepth[i] = surface
+-                // 0 when the surface is clearly background (the effect floats over it), 1 from the split on.
+-                val e = ((surface - (depthSplit - SUBJECT_REACH)) / SUBJECT_REACH).coerceIn(0f, 1f)
+-                val onSubject = e * e * (3f - 2f * e)
+-                o.subjectSplit[i] = depthSplit - onSubject * max(0f, depthSplit - (surface - SUBJECT_MARGIN))
++                o.cover[i] = cover
++                // Light over the subject around it, blended with a light over the surface under the body.
++                val onNear = onSubject(surface, depthSplit)
++                val onFree = onSubject(free, depthSplit)
++                val splitNear = depthSplit - onNear * max(0f, depthSplit - (surface - SUBJECT_MARGIN))
++                val splitFree = depthSplit - onFree * max(0f, depthSplit - (free - SUBJECT_MARGIN))
++                o.subjectSplit[i] = if (cover >= 1f) splitNear else splitFree + (splitNear - splitFree) * cover
++                val sitting = if (cover >= 1f) onNear else onFree + (onNear - onFree) * cover
++                val strength = if (nf.strength.isFinite()) nf.strength.coerceIn(0f, MAX_STRENGTH) else 1f
++                val floating = nf.backgroundStrength
++                // The body's strength where it sits on the subject, the background strength where it floats over the
++                // background (exactly either at the ends).
++                val bg = if (floating == null || !floating.isFinite()) strength else floating.coerceIn(0f, MAX_STRENGTH)
++                o.strength[i] = when {
++                    sitting >= 1f -> strength
++                    sitting <= 0f -> bg
++                    else -> bg + (strength - bg) * sitting
++                }
+             }
+             return out
+         }
+ 
+-        /** Largest depth (closest surface) on a small grid around ([u], [v]); points outside the picture use its edge. */
+-        private fun closestDepth(
+-            u: Float,
+-            v: Float,
+-            core: Float,
+-            aspect: Float,
+-            width: Int,
+-            height: Int,
+-            fw: Int,
+-            fh: Int,
+-            depth: FloatArray
+-        ): Float {
+-            val stepV = core * SURFACE_STEP
+-            val stepU = stepV / aspect
++        /** 0 when [surface] is clearly background (an effect floats over it), 1 from the split on. */
++        private fun onSubject(surface: Float, depthSplit: Float): Float {
++            val e = ((surface - (depthSplit - SUBJECT_REACH)) / SUBJECT_REACH).coerceIn(0f, 1f)
++            return e * e * (3f - 2f * e)
++        }
++
++        /** Bilinear depth at ([u], [v]) (light x / y, clamped to the picture): continuous as the light moves. */
++        private fun depthAt(u: Float, v: Float, width: Int, height: Int, fw: Int, fh: Int, depth: FloatArray): Float {
+             val spanX = max(1, width - 1).toFloat()
+             val spanY = max(1, height - 1).toFloat()
+-            val toFx = fw.toFloat() / max(1, width).toFloat()
+-            val toFy = fh.toFloat() / max(1, height).toFloat()
+-            var best = 0f
+-            for (j in -SURFACE_TAPS..SURFACE_TAPS) {
+-                val sv = (v + j * stepV).coerceIn(0f, 1f)
+-                val fy = ((sv * spanY + 0.5f) * toFy - 0.5f).roundToInt().coerceIn(0, fh - 1)
+-                for (k in -SURFACE_TAPS..SURFACE_TAPS) {
+-                    val su = (u + k * stepU).coerceIn(0f, 1f)
+-                    val fx = ((su * spanX + 0.5f) * toFx - 0.5f).roundToInt().coerceIn(0, fw - 1)
+-                    val d = depth[fy * fw + fx]
+-                    if (d > best) best = d
+-                }
++            val fx = ((u.coerceIn(0f, 1f) * spanX + 0.5f) * (fw.toFloat() / max(1, width).toFloat()) - 0.5f).coerceIn(0f, (fw - 1).toFloat())
++            val fy = ((v.coerceIn(0f, 1f) * spanY + 0.5f) * (fh.toFloat() / max(1, height).toFloat()) - 0.5f).coerceIn(0f, (fh - 1).toFloat())
++            val x0 = fx.toInt()
++            val y0 = fy.toInt()
++            val x1 = min(fw - 1, x0 + 1)
++            val y1 = min(fh - 1, y0 + 1)
++            val wx = fx - x0
++            val wy = fy - y0
++            val top = depth[y0 * fw + x0] + (depth[y0 * fw + x1] - depth[y0 * fw + x0]) * wx
++            val bottom = depth[y1 * fw + x0] + (depth[y1 * fw + x1] - depth[y1 * fw + x0]) * wx
++            return top + (bottom - top) * wy
++        }
++    }
++
++    /**
++     * The surface around the two ends of a light's body: the surface right under it ([free]), how much of the disc
++     * around each end a subject (depth at or in front of the split) covers ([coverage], the larger of the two ends) and
++     * that subject's depth, its closest points first ([depthSum] / [weight]). Everything changes continuously as the
++     * light moves, whatever the sharpness of the silhouette.
++     */
++    private class SurfaceProbe {
++        var free = 0f
++        var coverage = 0f
++        var depthSum = 0f
++        var weight = 0f
++
++        fun add(u: Float, v: Float, core: Float, aspect: Float, width: Int, height: Int, fw: Int, fh: Int, depth: FloatArray, depthSplit: Float) {
++            free = max(free, depthAt(u, v, width, height, fw, fh, depth).coerceIn(0f, 1f))
++            val lo = depthSplit - SUBJECT_REACH
++            val scaleU = core / aspect
++            var covered = 0f
++            for (k in 0 until SURFACE_POINTS) {
++                val d = depthAt(u + spiralX[k] * scaleU, v + spiralY[k] * core, width, height, fw, fh, depth).coerceIn(0f, 1f)
++                val e = ((d - lo) / SUBJECT_REACH).coerceIn(0f, 1f)
++                if (e <= 0f) continue
++                val q = spiralW[k] * (e * e * (3f - 2f * e))
++                covered += q
++                val closest = q * exp(CLOSEST_BIAS * (d - 1f))
++                depthSum += closest * d
++                weight += closest
+             }
+-            return best.coerceIn(0f, 1f)
++            coverage = max(coverage, covered)
+         }
+     }
+ }
+diff --git a/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/model/RelightModels.kt b/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/model/RelightModels.kt
+index 01299ed..4ec7e4d 100644
+--- a/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/model/RelightModels.kt
++++ b/shared-core/src/commonMain/kotlin/com/edipro/videoeditor/model/RelightModels.kt
+@@ -321,7 +321,14 @@ data class RelightNearField(
+      * sky) much farther back than the subject is thick, so the light of a small source next to the subject hardly
+      * reaches it; a relief guessed from the picture itself is not a distance and keeps the studio value.
+      */
+-    val behindScale: Float = 0.5f
++    val behindScale: Float = 0.5f,
++    /**
++     * [strength] where the body floats over the background instead of sitting on the subject (no part of the subject
++     * closer than the depth split lies under or next to it): an effect over the sky or a far wall has nothing right next
++     * to it, so the body's extra strength would only paint a disc on the background. In between it is blended by how
++     * much the body sits on the subject. Null = [strength] everywhere.
++     */
++    val backgroundStrength: Float? = null
+ )
+ 
+ /**
+@@ -579,6 +586,7 @@ data class RelightData(
+                 h = 31 * h + (near.anchorY * 200f).toInt()
+                 h = 31 * h + (near.strength * 100f).toInt()
+                 h = 31 * h + (near.behindScale * 100f).toInt()
++                near.backgroundStrength?.let { h = 31 * h + (it * 100f).toInt() + 7 }
+             }
+         }
+         return h
+diff --git a/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/RelightNearFieldTest.kt b/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/RelightNearFieldTest.kt
+index 988d998..8aae082 100644
+--- a/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/RelightNearFieldTest.kt
++++ b/shared-core/src/commonTest/kotlin/com/edipro/videoeditor/ai/RelightNearFieldTest.kt
+@@ -288,6 +288,56 @@ class RelightNearFieldTest {
+         assertContentEquals(render(listOf(light)), render(listOf(light.copy(nearField = nf.copy(behindScale = 1.5f)))))
+     }
+ 
++    @Test
++    fun backgroundStrengthAppliesWhereTheBodyFloatsOverTheBackground() {
++        // A subject (depth 0.9) on the left half, a far wall (0.1) on the right half.
++        val fw = 200
++        val fh = 150
++        val depth = FloatArray(fw * fh) { i -> if (i % fw < fw / 2) 0.9f else 0.1f }
++        val normals = FloatArray(fw * fh * 3) { if (it % 3 == 2) 1f else 0f }
++        val field = RelightDepthField(fw, fh, depth, normals)
++        fun light(x: Float, strength: Float, floating: Float?) = nearLight(x = x, core = 0.05f).let {
++            it.copy(nearField = requireNotNull(it.nearField).copy(strength = strength, behindScale = 1.5f, backgroundStrength = floating))
++        }
++        // On the subject the body keeps its strength; over the wall, far from the subject, the background strength.
++        assertContentEquals(render(listOf(light(0.3f, 2f, null)), field = field), render(listOf(light(0.3f, 2f, 0.7f)), field = field))
++        assertContentEquals(render(listOf(light(0.85f, 0.7f, null)), field = field), render(listOf(light(0.85f, 2f, 0.7f)), field = field))
++        val strong = added(render(listOf(light(0.85f, 2f, null)), field = field), 0.85f, 0.5f, 0.06f)
++        val floating = added(render(listOf(light(0.85f, 2f, 0.7f)), field = field), 0.85f, 0.5f, 0.06f)
++        assertTrue(floating > 0 && floating * 2 < strong, "the wall under a floating body: $floating vs $strong")
++        // A broken background strength lights like the body's own strength.
++        assertContentEquals(render(listOf(light(0.85f, 2f, null)), field = field), render(listOf(light(0.85f, 2f, Float.NaN)), field = field))
++    }
++
++    @Test
++    fun lightLeavingASilhouetteHandsItsLightToTheWallGradually() {
++        // A subject (depth 0.9) left of u = 0.5 with a sharp edge, a far wall (0.1) beyond; a body far from the subject
++        // lights the wall, one on the subject leaves it (almost) dark. Moving the light off the subject 0.4 px at a time,
++        // the light on the wall changes gradually: no step carries more than 35 % of the change, or more than 3 times
++        // the steps next to it (plus 3 % of the change).
++        val fw = 200
++        val fh = 150
++        val depth = FloatArray(fw * fh) { i -> if (i % fw < fw / 2) 0.9f else 0.1f }
++        val normals = FloatArray(fw * fh * 3) { if (it % 3 == 2) 1f else 0f }
++        val field = RelightDepthField(fw, fh, depth, normals)
++        val wallFrom = (0.52f * (w - 1)).roundToInt()
++        val sums = (0..70).map { k ->
++            val x = 0.47f + k * 0.001f
++            val l = nearLight(x = x, core = 0.03f, intensity = 2f)
++            val lit = render(listOf(l.copy(nearField = requireNotNull(l.nearField).copy(strength = 2f, behindScale = 1.5f))), field = field)
++            var sum = 0.0
++            for (y in 0 until h) for (px in wallFrom until w) sum += red(lit[y * w + px]) - 90
++            sum
++        }
++        val range = sums.max() - sums.min()
++        assertTrue(range > 1000.0 && sums.first() * 20 < sums.last(), "the wall takes the light once the body is over it: $sums")
++        val steps = sums.zipWithNext { a, b -> abs(b - a) }
++        for ((k, step) in steps.withIndex()) {
++            val next = max(steps.getOrElse(k - 1) { 0.0 }, steps.getOrElse(k + 1) { 0.0 })
++            assertTrue(step <= 0.35 * range && step <= 3.0 * next + 0.03 * range, "step $k: $step of $range ($sums)")
++        }
++    }
++
+     @Test
+     fun nearFieldIsPartOfThePreviewKey() {
+         val plain = RelightData(lights = listOf(nearLight().copy(nearField = null)))
+@@ -300,6 +350,8 @@ class RelightNearFieldTest {
+         val behind = RelightData(lights = listOf(nearLight().copy(nearField = nf.copy(behindScale = 1.5f))))
+         assertTrue(near.visualSignature(0L) != stronger.visualSignature(0L), "so is its strength")
+         assertTrue(near.visualSignature(0L) != behind.visualSignature(0L), "and how far what lies behind is")
++        val floating = RelightData(lights = listOf(nearLight().copy(nearField = nf.copy(backgroundStrength = 0.7f))))
++        assertTrue(near.visualSignature(0L) != floating.visualSignature(0L), "and its strength over the background")
+     }
+ 
+     private companion object {

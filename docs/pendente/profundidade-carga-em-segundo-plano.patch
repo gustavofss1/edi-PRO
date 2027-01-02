@@ -1,0 +1,579 @@
+From 32370e410161f6726f2ab9a2c6ab9b56e78a50c9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 12:15:19 +0000
+Subject: [PATCH] =?UTF-8?q?Profundidade=20antiga:=20leitura=20antecipada?=
+ =?UTF-8?q?=20s=C3=B3=20como=20melhor=20esfor=C3=A7o?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Falha ao entregar a tarefa ao executor (por exemplo, sem thread nativa)
+  não deixa mais a tarefa registrada sem rodar: a entrada é removida, o
+  quadro atual carrega normalmente e os próximos não travam para sempre.
+- loadGrid chama a leitura antecipada dentro de runCatching: um problema
+  nela nunca derruba o quadro que já foi decodificado.
+- awaitReadAhead roda no próprio chamador uma tarefa ainda não iniciada
+  (FutureTask.run antes de get); se já começou ou terminou, run não faz
+  nada, então o mapa continua sendo refeito uma vez só.
+- A thread de leitura antecipada fica em prioridade normal (explícita)
+  no Android e no desktop; antes, no Android, prioridade 4 virava nice 10
+  e cpuset de segundo plano enquanto a renderização esperava por ela.
+- Ganchos internos só para testes (executor e leitura de pixels no
+  Android, onde BitmapFactory é um stub na JVM).
+- Testes novos no desktop e na JVM de testes do Android: executor que
+  falha, tarefa enfileirada e não iniciada, várias renderizações pedindo
+  o mesmo quadro (uma decodificação só) e prioridade da thread.
+
+Mapas de 16 bits: caminho inalterado.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01StthVcUoFUpFQDJzeowJ6K
+---
+ .../videoeditor/ai/AndroidRelightDepth.kt     |  55 +++++-
+ .../AndroidRelightReadAheadTest.kt            | 170 ++++++++++++++++++
+ .../desktop/media/DesktopRelightDepth.kt      |  39 +++-
+ .../desktop/DesktopRelightReadAheadTest.kt    | 159 ++++++++++++++++
+ 4 files changed, 409 insertions(+), 14 deletions(-)
+ create mode 100644 app/src/test/java/com/edipro/videoeditor/AndroidRelightReadAheadTest.kt
+ create mode 100644 desktopApp/src/test/kotlin/com/edipro/desktop/DesktopRelightReadAheadTest.kt
+
+diff --git a/app/src/main/java/com/edipro/videoeditor/ai/AndroidRelightDepth.kt b/app/src/main/java/com/edipro/videoeditor/ai/AndroidRelightDepth.kt
+index 7c9dc6b..c455009 100644
+--- a/app/src/main/java/com/edipro/videoeditor/ai/AndroidRelightDepth.kt
++++ b/app/src/main/java/com/edipro/videoeditor/ai/AndroidRelightDepth.kt
+@@ -8,6 +8,7 @@ import java.io.File
+ import java.io.FileOutputStream
+ import java.util.concurrent.Callable
+ import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.Executor
+ import java.util.concurrent.ExecutorService
+ import java.util.concurrent.Executors
+ import java.util.concurrent.Future
+@@ -58,7 +59,22 @@ object AndroidRelightDepth {
+ 
+     private class DecodedDepth(val grid: RelightDepthGrid, val legacy: Boolean)
+ 
++    /** ARGB pixels of a depth file (tests only: BitmapFactory is a stub on the JVM of the unit tests). */
++    internal class ArgbPixels(val pixels: IntArray, val width: Int, val height: Int)
++
++    /** Tests only: reads the pixels of a depth file in place of BitmapFactory. */
++    @Volatile
++    internal var argbReaderOverride: ((String) -> ArgbPixels?)? = null
++
+     private fun decodeDepthFile(path: String): DecodedDepth? {
++        argbReaderOverride?.let { read ->
++            val px = read(path) ?: return null
++            val w = px.width
++            val h = px.height
++            if (w <= 0 || h <= 0 || px.pixels.size < w * h) return null
++            val grid = RelightDepthGrid(w, h, RelightDepthCodec.decodeArgbGrid(px.pixels, w, h))
++            return DecodedDepth(grid, RelightDepthCodec.isLegacyGray(px.pixels, w * h))
++        }
+         val opts = BitmapFactory.Options().apply {
+             inPreferredConfig = Bitmap.Config.ARGB_8888
+             inScaled = false
+@@ -143,7 +159,8 @@ object AndroidRelightDepth {
+     fun loadGrid(path: String): RelightDepthGrid? {
+         val key = gridKey(path) ?: return null
+         val grid = gridCache.get(key) ?: awaitReadAhead(key) ?: decodeAndCache(key) ?: return null
+-        File(key.path).parent?.let { if (it in legacyFolders) readAhead(key.path) }
++        // Best effort: a read-ahead that cannot be handed off never fails the frame that is already decoded.
++        File(key.path).parent?.let { if (it in legacyFolders) runCatching { readAhead(key.path) } }
+         return grid
+     }
+ 
+@@ -165,34 +182,58 @@ object AndroidRelightDepth {
+      * first frame read is rebuilt on the render thread.
+      */
+     private val legacyFolders = ConcurrentHashMap.newKeySet<String>()
+-    private val readingAhead = ConcurrentHashMap<String, Future<*>>()
++    private val readingAhead = ConcurrentHashMap<String, FutureTask<Unit>>()
++
++    /**
++     * One thread for the maps read ahead, created on the first legacy frame.
++     * Normal priority: a render thread can wait for it (see [awaitReadAhead]), and on Android a lower Java priority
++     * means nice 10 and the background cpuset, so the wait could be longer than the decode it saves.
++     */
+     private val readAheadThread: ExecutorService by lazy {
+         Executors.newSingleThreadExecutor { r ->
+             Thread(r, "edipro-depth-read-ahead").apply {
+                 isDaemon = true
+-                priority = Thread.NORM_PRIORITY - 1
++                // Set, not inherited from whichever thread happens to create it.
++                priority = Thread.NORM_PRIORITY
+             }
+         }
+     }
+ 
++    /** Tests only: replaces [readAheadThread] (for example by an executor that fails or never runs its tasks). */
++    @Volatile
++    internal var readAheadExecutorOverride: Executor? = null
++
+     private fun readAhead(path: String) {
+         val next = RelightDepthCodec.nextVideoFramePath(path) ?: return
+         val key = gridKey(next) ?: return
+         if (readingAhead.containsKey(key.path) || gridCache.get(key) != null) return
+-        val task = FutureTask<Unit> {
++        lateinit var task: FutureTask<Unit>
++        task = FutureTask<Unit> {
+             try {
+                 if (gridCache.get(key) == null) decodeAndCache(key)
+             } finally {
+-                readingAhead.remove(key.path)
++                readingAhead.remove(key.path, task)
+             }
+         }
+-        if (readingAhead.putIfAbsent(key.path, task) == null) readAheadThread.execute(task)
++        if (readingAhead.putIfAbsent(key.path, task) != null) return
++        try {
++            (readAheadExecutorOverride ?: readAheadThread).execute(task)
++        } catch (t: Throwable) {
++            // The hand-off failed (for example no native thread could be created): nothing will run the task, so it
++            // must not stay registered. A render that already took it runs it itself (see [awaitReadAhead]).
++            readingAhead.remove(key.path, task)
++        }
+     }
+ 
+-    /** A map being rebuilt ahead is waited for instead of being rebuilt a second time on the render thread. */
++    /**
++     * A map being rebuilt ahead is waited for instead of being rebuilt a second time on the render thread. A task that
++     * has not started yet (still queued, or never handed off) is run here: `FutureTask.run` does nothing when the task
++     * has already started or finished, so the map is still rebuilt only once, and a render never waits on a queue.
++     */
+     private fun awaitReadAhead(key: GridKey): RelightDepthGrid? {
+         val task = readingAhead[key.path] ?: return gridCache.get(key)
+         try {
++            task.run()
+             task.get()
+         } catch (e: InterruptedException) {
+             Thread.currentThread().interrupt()
+diff --git a/app/src/test/java/com/edipro/videoeditor/AndroidRelightReadAheadTest.kt b/app/src/test/java/com/edipro/videoeditor/AndroidRelightReadAheadTest.kt
+new file mode 100644
+index 0000000..31226b4
+--- /dev/null
++++ b/app/src/test/java/com/edipro/videoeditor/AndroidRelightReadAheadTest.kt
+@@ -0,0 +1,170 @@
++package com.edipro.videoeditor
++
++import com.edipro.videoeditor.ai.AndroidRelightDepth
++import com.edipro.videoeditor.ai.RelightDepthCodec
++import com.edipro.videoeditor.ai.RelightDepthGrid
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++import java.io.File
++import java.util.Collections
++import java.util.concurrent.Callable
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.Executor
++import java.util.concurrent.Executors
++import java.util.concurrent.Future
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.TimeoutException
++import java.util.concurrent.atomic.AtomicInteger
++import kotlin.math.roundToInt
++import kotlin.math.sin
++
++/**
++ * The next frame of a legacy 8-bit depth analysis is rebuilt ahead on a background thread (see AndroidRelightDepth);
++ * that must stay best effort: a failed hand-off, a queued task or many renders asking for the same frame never fail,
++ * hang or decode it twice. BitmapFactory is a stub here, so the maps' pixels come from memory.
++ */
++class AndroidRelightReadAheadTest {
++
++    private val w = 64
++    private val h = 48
++    private val dirs = ArrayList<File>()
++    private val pixels = ConcurrentHashMap<String, IntArray>()
++    private val reads = ConcurrentHashMap<String, AtomicInteger>()
++    private val renders = Executors.newCachedThreadPool { r -> Thread(r, "test-render").apply { isDaemon = true } }
++
++    @Before
++    fun setUp() {
++        AndroidRelightDepth.argbReaderOverride = { path ->
++            reads.getOrPut(path) { AtomicInteger() }.incrementAndGet()
++            pixels[path]?.let { AndroidRelightDepth.ArgbPixels(it, w, h) }
++        }
++    }
++
++    @After
++    fun tearDown() {
++        AndroidRelightDepth.argbReaderOverride = null
++        AndroidRelightDepth.readAheadExecutorOverride = null
++        AndroidRelightDepth.clearCaches()
++        renders.shutdownNow()
++        dirs.forEach { it.deleteRecursively() }
++    }
++
++    /** A legacy analysis folder: [frames] smooth 8-bit gray maps (a moving bump over a ramp), R = G = B. */
++    private fun legacyFolder(frames: Int): File {
++        val dir = File(System.getProperty("java.io.tmpdir"), "edipro_read_ahead_${System.nanoTime()}").apply { mkdirs() }
++        dirs += dir
++        for (k in 0 until frames) {
++            val px = IntArray(w * h) { i ->
++                val x = (i % w).toFloat()
++                val y = (i / w).toFloat()
++                val dx = (x - 20f - 3f * k) / 9f
++                val dy = (y - 24f) / 9f
++                val bump = 0.5f / (1f + dx * dx + dy * dy)
++                val v = ((0.15f + 0.3f * y / h + bump + 0.02f * sin(x / 5f)) * 255f).roundToInt().coerceIn(0, 255)
++                (0xFF shl 24) or (v shl 16) or (v shl 8) or v
++            }
++            val file = frame(dir, k)
++            file.writeBytes(byteArrayOf(k.toByte())) // loadGrid keys its cache on an existing file
++            pixels[file.absolutePath] = px
++        }
++        return dir
++    }
++
++    private fun frame(dir: File, k: Int) = File(dir, String.format("depth_%05d.png", k))
++
++    private fun readsOf(file: File): Int = reads[file.absolutePath]?.get() ?: 0
++
++    /** loadGrid on another "render" thread; a hang fails the test instead of blocking it. */
++    private fun load(file: File, timeoutMs: Long = 10_000L): RelightDepthGrid? {
++        val f = renders.submit(Callable { AndroidRelightDepth.loadGrid(file.absolutePath) })
++        return try {
++            f.get(timeoutMs, TimeUnit.MILLISECONDS)
++        } catch (e: TimeoutException) {
++            throw AssertionError("loadGrid(${file.name}) did not return within $timeoutMs ms", e)
++        }
++    }
++
++    private fun assertDecodesLikeTheCodec(file: File, grid: RelightDepthGrid?) {
++        assertNotNull("${file.name} must load", grid)
++        val px = pixels.getValue(file.absolutePath)
++        assertTrue(RelightDepthCodec.isLegacyGray(px))
++        val direct = RelightDepthCodec.decodeArgbGrid(px, w, h)
++        assertEquals(w, grid!!.width)
++        assertEquals(h, grid.height)
++        for (i in direct.indices) assertEquals("${file.name} texel $i", direct[i].toRawBits(), grid.values[i].toRawBits())
++    }
++
++    @Test(timeout = 60_000L)
++    fun aFailedHandOffNeverFailsTheFrameNorHangsTheNextOnes() {
++        val dir = legacyFolder(5)
++        val handOffs = AtomicInteger()
++        // What ThreadPoolExecutor.execute does when the worker thread cannot be started (pthread_create failed).
++        AndroidRelightDepth.readAheadExecutorOverride = Executor {
++            handOffs.incrementAndGet()
++            throw OutOfMemoryError("pthread_create (1040KB stack) failed: Try again")
++        }
++        for (k in 0 until 3) assertDecodesLikeTheCodec(frame(dir, k), load(frame(dir, k)))
++        assertTrue("the read-ahead was attempted (${handOffs.get()} hand-offs)", handOffs.get() >= 3)
++        AndroidRelightDepth.readAheadExecutorOverride = null
++        for (k in 3 until 5) assertDecodesLikeTheCodec(frame(dir, k), load(frame(dir, k)))
++        for (k in 0 until 5) assertEquals("frame $k decoded once", 1, readsOf(frame(dir, k)))
++    }
++
++    @Test(timeout = 60_000L)
++    fun aQueuedTaskThatHasNotStartedIsRunByTheRenderThatNeedsIt() {
++        val dir = legacyFolder(3)
++        val queued = Collections.synchronizedList(ArrayList<Runnable>())
++        AndroidRelightDepth.readAheadExecutorOverride = Executor { queued += it }
++        assertDecodesLikeTheCodec(frame(dir, 0), load(frame(dir, 0)))
++        assertEquals("frame 1 is queued ahead", 1, queued.size)
++        val g1 = load(frame(dir, 1), timeoutMs = 5_000L)
++        assertDecodesLikeTheCodec(frame(dir, 1), g1)
++        val task = queued[0]
++        assertTrue("the render ran the queued task itself", (task as Future<*>).isDone)
++        task.run()
++        assertSame(g1, AndroidRelightDepth.loadGrid(frame(dir, 1).absolutePath))
++        assertEquals("frame 1 decoded once", 1, readsOf(frame(dir, 1)))
++    }
++
++    @Test(timeout = 60_000L)
++    fun manyRendersAskingForAFrameReadAheadDecodeItOnce() {
++        for (realThread in listOf(false, true)) {
++            AndroidRelightDepth.clearCaches()
++            val dir = legacyFolder(3)
++            val queued = Collections.synchronizedList(ArrayList<Runnable>())
++            // Either a queue that never runs its tasks (the renders run it) or the real read-ahead thread.
++            AndroidRelightDepth.readAheadExecutorOverride = if (realThread) null else Executor { queued += it }
++            assertDecodesLikeTheCodec(frame(dir, 0), load(frame(dir, 0)))
++            val start = CountDownLatch(1)
++            val results = (0 until 8).map {
++                renders.submit(Callable {
++                    start.await()
++                    AndroidRelightDepth.loadGrid(frame(dir, 1).absolutePath)
++                })
++            }
++            start.countDown()
++            val grids = results.map { it.get(10, TimeUnit.SECONDS) }
++            assertDecodesLikeTheCodec(frame(dir, 1), grids[0])
++            for (g in grids) assertSame("real read-ahead thread=$realThread", grids[0], g)
++            assertEquals("frame 1 decoded once (real read-ahead thread=$realThread)", 1, readsOf(frame(dir, 1)))
++        }
++    }
++
++    @Test(timeout = 60_000L)
++    fun theReadAheadThreadRunsAtNormalPriority() {
++        val dir = legacyFolder(3)
++        assertNotNull(load(frame(dir, 0)))
++        assertNotNull(load(frame(dir, 1)))
++        val t = Thread.getAllStackTraces().keys.firstOrNull { it.name == "edipro-depth-read-ahead" }
++        assertNotNull("the read-ahead thread exists", t)
++        assertTrue("daemon", t!!.isDaemon)
++        // Render threads wait for it: below NORM_PRIORITY, ART would give it nice 10 and the background cpuset.
++        assertEquals(Thread.NORM_PRIORITY, t.priority)
++    }
++}
+diff --git a/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopRelightDepth.kt b/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopRelightDepth.kt
+index 7532957..6ca91ef 100644
+--- a/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopRelightDepth.kt
++++ b/desktopApp/src/main/kotlin/com/edipro/desktop/media/DesktopRelightDepth.kt
+@@ -14,6 +14,7 @@ import java.awt.image.IndexColorModel
+ import java.io.File
+ import java.util.concurrent.Callable
+ import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.Executor
+ import java.util.concurrent.ExecutorService
+ import java.util.concurrent.Executors
+ import java.util.concurrent.Future
+@@ -208,7 +209,8 @@ object DesktopRelightDepth {
+     fun loadGrid(path: String): RelightDepthGrid? {
+         val key = gridKey(path) ?: return null
+         val grid = gridCache.get(key) ?: awaitReadAhead(key) ?: decodeAndCache(key) ?: return null
+-        File(key.path).parent?.let { if (it in legacyFolders) readAhead(key.path) }
++        // Best effort: a read-ahead that cannot be handed off never fails the frame that is already decoded.
++        File(key.path).parent?.let { if (it in legacyFolders) runCatching { readAhead(key.path) } }
+         return grid
+     }
+ 
+@@ -229,34 +231,57 @@ object DesktopRelightDepth {
+      * a background thread and the render thread finds it in the cache. New 16-bit maps are read as before.
+      */
+     private val legacyFolders = ConcurrentHashMap.newKeySet<String>()
+-    private val readingAhead = ConcurrentHashMap<String, Future<*>>()
++    private val readingAhead = ConcurrentHashMap<String, FutureTask<Unit>>()
++
++    /**
++     * One thread for the maps read ahead, created on the first legacy frame.
++     * Normal priority: a render thread can wait for it (see [awaitReadAhead]). Daemon: it never keeps the JVM alive.
++     */
+     private val readAheadThread: ExecutorService by lazy {
+         Executors.newSingleThreadExecutor { r ->
+             Thread(r, "edipro-depth-read-ahead").apply {
+                 isDaemon = true
+-                priority = Thread.NORM_PRIORITY - 1
++                // Set, not inherited from whichever thread happens to create it.
++                priority = Thread.NORM_PRIORITY
+             }
+         }
+     }
+ 
++    /** Tests only: replaces [readAheadThread] (for example by an executor that fails or never runs its tasks). */
++    @Volatile
++    internal var readAheadExecutorOverride: Executor? = null
++
+     private fun readAhead(path: String) {
+         val next = RelightDepthCodec.nextVideoFramePath(path) ?: return
+         val key = gridKey(next) ?: return
+         if (readingAhead.containsKey(key.path) || gridCache.get(key) != null) return
+-        val task = FutureTask<Unit> {
++        lateinit var task: FutureTask<Unit>
++        task = FutureTask<Unit> {
+             try {
+                 if (gridCache.get(key) == null) decodeAndCache(key)
+             } finally {
+-                readingAhead.remove(key.path)
++                readingAhead.remove(key.path, task)
+             }
+         }
+-        if (readingAhead.putIfAbsent(key.path, task) == null) readAheadThread.execute(task)
++        if (readingAhead.putIfAbsent(key.path, task) != null) return
++        try {
++            (readAheadExecutorOverride ?: readAheadThread).execute(task)
++        } catch (t: Throwable) {
++            // The hand-off failed (for example no native thread could be created): nothing will run the task, so it
++            // must not stay registered. A render that already took it runs it itself (see [awaitReadAhead]).
++            readingAhead.remove(key.path, task)
++        }
+     }
+ 
+-    /** A map being rebuilt ahead is waited for instead of being rebuilt a second time on the render thread. */
++    /**
++     * A map being rebuilt ahead is waited for instead of being rebuilt a second time on the render thread. A task that
++     * has not started yet (still queued, or never handed off) is run here: `FutureTask.run` does nothing when the task
++     * has already started or finished, so the map is still rebuilt only once, and a render never waits on a queue.
++     */
+     private fun awaitReadAhead(key: GridKey): RelightDepthGrid? {
+         val task = readingAhead[key.path] ?: return gridCache.get(key)
+         try {
++            task.run()
+             task.get()
+         } catch (e: InterruptedException) {
+             Thread.currentThread().interrupt()
+diff --git a/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopRelightReadAheadTest.kt b/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopRelightReadAheadTest.kt
+new file mode 100644
+index 0000000..1bb59da
+--- /dev/null
++++ b/desktopApp/src/test/kotlin/com/edipro/desktop/DesktopRelightReadAheadTest.kt
+@@ -0,0 +1,159 @@
++package com.edipro.desktop
++
++import com.edipro.desktop.media.DesktopRelightDepth
++import com.edipro.videoeditor.ai.RelightDepthGrid
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertSame
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.awt.image.BufferedImage
++import java.io.File
++import java.util.Collections
++import java.util.concurrent.Callable
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.Executor
++import java.util.concurrent.Executors
++import java.util.concurrent.Future
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.TimeoutException
++import java.util.concurrent.atomic.AtomicInteger
++import javax.imageio.ImageIO
++import kotlin.math.roundToInt
++import kotlin.math.sin
++
++/**
++ * The next frame of a legacy 8-bit depth analysis is rebuilt ahead on a background thread; that must stay best effort:
++ * a failed hand-off, a queued task or many renders asking for the same frame never fail, hang or decode it twice.
++ */
++class DesktopRelightReadAheadTest {
++
++    private val w = 64
++    private val h = 48
++    private val dirs = ArrayList<File>()
++    private val renders = Executors.newCachedThreadPool { r -> Thread(r, "test-render").apply { isDaemon = true } }
++
++    @After
++    fun tearDown() {
++        DesktopRelightDepth.readAheadExecutorOverride = null
++        DesktopRelightDepth.clearCaches()
++        renders.shutdownNow()
++        dirs.forEach { it.deleteRecursively() }
++    }
++
++    /** A legacy analysis folder: [frames] smooth 8-bit gray maps `depth_00000.png`, ... (a moving bump over a ramp). */
++    private fun legacyFolder(frames: Int): File {
++        val dir = File(System.getProperty("java.io.tmpdir"), "edipro_read_ahead_${System.nanoTime()}").apply { mkdirs() }
++        dirs += dir
++        for (k in 0 until frames) {
++            val img = BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY)
++            val codes = IntArray(w * h) { i ->
++                val x = (i % w).toFloat()
++                val y = (i / w).toFloat()
++                val dx = (x - 20f - 3f * k) / 9f
++                val dy = (y - 24f) / 9f
++                val bump = 0.5f / (1f + dx * dx + dy * dy)
++                ((0.15f + 0.3f * y / h + bump + 0.02f * sin(x / 5f)) * 255f).roundToInt().coerceIn(0, 255)
++            }
++            img.raster.setSamples(0, 0, w, h, 0, codes)
++            ImageIO.write(img, "png", frame(dir, k))
++        }
++        return dir
++    }
++
++    private fun frame(dir: File, k: Int) = File(dir, String.format("depth_%05d.png", k))
++
++    /** loadGrid on another "render" thread; a hang fails the test instead of blocking it. */
++    private fun load(file: File, timeoutMs: Long = 10_000L): RelightDepthGrid? {
++        val f = renders.submit(Callable { DesktopRelightDepth.loadGrid(file.absolutePath) })
++        return try {
++            f.get(timeoutMs, TimeUnit.MILLISECONDS)
++        } catch (e: TimeoutException) {
++            throw AssertionError("loadGrid(${file.name}) did not return within $timeoutMs ms", e)
++        }
++    }
++
++    private fun assertDecodesLikeAFreshRead(file: File, grid: RelightDepthGrid?) {
++        assertNotNull("${file.name} must load", grid)
++        val direct = requireNotNull(DesktopRelightDepth.readDepthPng(file))
++        assertEquals(direct.width, grid!!.width)
++        assertEquals(direct.height, grid.height)
++        for (i in direct.values.indices) {
++            assertEquals("${file.name} texel $i", direct.values[i].toRawBits(), grid.values[i].toRawBits())
++        }
++    }
++
++    @Test(timeout = 60_000L)
++    fun aFailedHandOffNeverFailsTheFrameNorHangsTheNextOnes() {
++        val dir = legacyFolder(5)
++        val handOffs = AtomicInteger()
++        // What ThreadPoolExecutor.execute does when the worker thread cannot be started.
++        DesktopRelightDepth.readAheadExecutorOverride = Executor {
++            handOffs.incrementAndGet()
++            throw OutOfMemoryError("unable to create native thread: possibly out of memory or process/resource limits reached")
++        }
++        for (k in 0 until 3) assertDecodesLikeAFreshRead(frame(dir, k), load(frame(dir, k)))
++        assertTrue("the read-ahead was attempted (${handOffs.get()} hand-offs)", handOffs.get() >= 3)
++        // A healthy executor again: reading ahead resumes for the rest of the clip.
++        DesktopRelightDepth.readAheadExecutorOverride = null
++        for (k in 3 until 5) assertDecodesLikeAFreshRead(frame(dir, k), load(frame(dir, k)))
++    }
++
++    @Test(timeout = 60_000L)
++    fun aQueuedTaskThatHasNotStartedIsRunByTheRenderThatNeedsIt() {
++        val dir = legacyFolder(3)
++        val queued = Collections.synchronizedList(ArrayList<Runnable>())
++        // A queue that never gets to its tasks (a busy or starved read-ahead thread).
++        DesktopRelightDepth.readAheadExecutorOverride = Executor { queued += it }
++        assertDecodesLikeAFreshRead(frame(dir, 0), load(frame(dir, 0)))
++        assertEquals("frame 1 is queued ahead", 1, queued.size)
++        val g1 = load(frame(dir, 1), timeoutMs = 5_000L)
++        assertDecodesLikeAFreshRead(frame(dir, 1), g1)
++        val task = queued[0]
++        assertTrue("the render ran the queued task itself", (task as Future<*>).isDone)
++        // When the queue finally gets to it, it is a no-op, and the map stays the one decoded by the render.
++        task.run()
++        assertSame(g1, DesktopRelightDepth.loadGrid(frame(dir, 1).absolutePath))
++    }
++
++    @Test(timeout = 60_000L)
++    fun manyRendersAskingForAFrameReadAheadDecodeItOnce() {
++        for (realThread in listOf(false, true)) {
++            DesktopRelightDepth.clearCaches()
++            val dir = legacyFolder(3)
++            val queued = Collections.synchronizedList(ArrayList<Runnable>())
++            // Either a queue that never runs its tasks (the renders run it) or the real read-ahead thread.
++            DesktopRelightDepth.readAheadExecutorOverride = if (realThread) null else Executor { queued += it }
++            assertDecodesLikeAFreshRead(frame(dir, 0), load(frame(dir, 0)))
++            val threads = 8
++            val start = CountDownLatch(1)
++            val results = (0 until threads).map {
++                renders.submit(Callable {
++                    start.await()
++                    DesktopRelightDepth.loadGrid(frame(dir, 1).absolutePath)
++                })
++            }
++            start.countDown()
++            val grids = results.map { it.get(10, TimeUnit.SECONDS) }
++            assertDecodesLikeAFreshRead(frame(dir, 1), grids[0])
++            // One decode: every render got the very same grid instance (a second decode would return its own).
++            for (g in grids) assertSame("real read-ahead thread=$realThread", grids[0], g)
++            // The queue never ran frame 1: a render did (frame 2 is queued ahead after it).
++            if (!realThread) assertTrue("frame 1 ran on a render", (queued[0] as Future<*>).isDone)
++        }
++    }
++
++    @Test(timeout = 60_000L)
++    fun theReadAheadThreadIsADaemonAtNormalPriority() {
++        val dir = legacyFolder(3)
++        DesktopRelightDepth.readAheadExecutorOverride = null
++        assertNotNull(load(frame(dir, 0)))
++        assertNotNull(load(frame(dir, 1)))
++        val t = Thread.getAllStackTraces().keys.firstOrNull { it.name == "edipro-depth-read-ahead" }
++        assertNotNull("the read-ahead thread exists", t)
++        assertTrue("daemon", t!!.isDaemon)
++        // A render thread can wait for it: it must not run below the render threads.
++        assertEquals(Thread.NORM_PRIORITY, t.priority)
++    }
++}
+-- 
+2.43.0
+

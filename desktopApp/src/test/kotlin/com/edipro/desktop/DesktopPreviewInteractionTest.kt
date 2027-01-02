@@ -27,6 +27,7 @@ import com.edipro.desktop.media.RenderedLayerPlacement
 import com.edipro.desktop.platform.DesktopProjectRepository
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.ParticleCanvasHand
+import com.edipro.desktop.state.ParticleEmitterHandle
 import com.edipro.desktop.state.ParticleHandDetectUiState
 import com.edipro.desktop.state.ParticlePickUiState
 import com.edipro.desktop.state.ParticleTrackingService
@@ -40,8 +41,14 @@ import com.edipro.desktop.ui.RelightBulbOverlay
 import com.edipro.desktop.ui.frameRectOnStage
 import com.edipro.desktop.ui.pickHint
 import com.edipro.desktop.ui.pickTargetAt
+import com.edipro.desktop.ui.deletePillCorner
+import com.edipro.desktop.ui.pillBesideFrame
+import com.edipro.desktop.ui.pillFitsOutsideFrame
 import com.edipro.desktop.ui.pillPlacement
+import com.edipro.desktop.ui.roomBesideFrame
+import com.edipro.desktop.ui.trackingPillStage
 import com.edipro.desktop.ui.placementsForFrame
+import com.edipro.desktop.ui.quietEmitterHandle
 import com.edipro.videoeditor.ai.HandTrackMath
 import com.edipro.videoeditor.ai.ParticleTrackResolver
 import com.edipro.videoeditor.model.*
@@ -240,14 +247,78 @@ class DesktopPreviewInteractionTest {
         assertEquals("Clique nela ou em um objeto", found.detail)
         assertEquals("2 mãos detectadas", pickHint(pick, layer(syntheticHand(), syntheticHand())).text)
         // A message of the search becomes a bold first sentence over a quiet rest.
-        val none = pickHint(pick, ParticleHandDetectUiState(message = "Nenhuma mão neste quadro. Clique no objeto que a partícula vai seguir."))
-        assertEquals("Nenhuma mão neste quadro", none.text)
-        assertEquals("Clique no objeto que a partícula vai seguir", none.detail)
+        val none = pickHint(pick, ParticleHandDetectUiState(message = "Não achei a mão sozinho. Clique na ponta do dedo ou no objeto."))
+        assertEquals("Não achei a mão sozinho", none.text)
+        assertEquals("Clique na ponta do dedo ou no objeto", none.detail)
         val miss = pickHint(pick.copy(missNote = "Aqui não há vídeo nem foto para seguir. Clique sobre a pessoa ou o objeto."), oneHand)
         assertEquals(PickHintTone.WARNING, miss.tone)
         assertEquals("Aqui não há vídeo nem foto para seguir", miss.text)
         assertEquals("Clique sobre a pessoa ou o objeto", miss.detail)
         assertNull(pickHint(pick, ParticleHandDetectUiState(message = "Sem mãos.")).detail)
+    }
+
+    /** E2E-8: a 9:16 frame as tall as the stage, with room beside it: the pills go beside it, not on the picture. */
+    @Test
+    fun `pílula vai ao lado do quadro em pé quando o palco tem espaço dos lados`() {
+        val stage = Rect(0f, 0f, 1300f, 700f)
+        val margin = 8f
+        val zoomControl = Rect(4f, 4f, 150f, 44f)
+        val tall = Rect(453f, 0f, 847f, 700f)
+        assertFalse(pillFitsOutsideFrame(tall, stage, 44f, preferBottom = false, margin = margin))
+        assertFalse(pillFitsOutsideFrame(tall, stage, 40f, preferBottom = true, margin = margin))
+        assertEquals(1300f - 847f - 16f, roomBesideFrame(tall, stage, margin), 0.01f)
+        val beside = assertNotNullPlacement(pillBesideFrame(tall, stage, 320f, 52f, margin, zoomControl))
+        assertEquals(tall.right + margin, beside.x, 0.01f)
+        assertEquals(tall.top + margin, beside.y, 0.01f)
+        assertFalse("sobre o quadro", Rect(beside, Size(320f, 52f)).overlaps(tall))
+        // No room on the right (frame pushed right): the left side, below the zoom control when they would meet.
+        val right = Rect(850f, 0f, 1244f, 700f)
+        val left = assertNotNullPlacement(pillBesideFrame(right, stage, 320f, 52f, margin, zoomControl))
+        assertEquals(right.left - margin - 320f, left.x, 0.01f)
+        assertFalse(Rect(left, Size(320f, 52f)).overlaps(zoomControl))
+        // A 16:9 frame with room above keeps the margin above it; a stage with no room on the sides has no side spot.
+        assertTrue(pillFitsOutsideFrame(Rect(50f, 130f, 950f, 570f), Rect(0f, 0f, 1000f, 700f), 44f, false, margin))
+        assertNull(pillBesideFrame(Rect(303f, 0f, 697f, 700f), Rect(0f, 0f, 1000f, 700f), 320f, 52f, margin, zoomControl))
+    }
+
+    /** E2E-7 (nit): the tracking pill shows the percentage, so the worker's frame count leaves its label. */
+    @Test
+    fun `pílula do rastreamento não repete a contagem de quadros`() {
+        assertEquals("Rastreando a mão", trackingPillStage("Rastreando a mão 41/125"))
+        assertEquals("Lendo o vídeo…", trackingPillStage("Lendo o vídeo… 12/125"))
+        assertEquals("Suavizando o trajeto…", trackingPillStage("Suavizando o trajeto…"))
+        assertEquals("Rastreando…", trackingPillStage(""))
+    }
+
+    /** E2E-3: the delete pill no longer sits on a fire held up high on the right: it takes the corner away from it. */
+    @Test
+    fun `pílula de excluir vai para o canto longe da partícula`() {
+        assertEquals(Alignment.TopEnd, deletePillCorner(null))
+        assertEquals(Alignment.BottomStart, deletePillCorner(Offset(0.7f, 0.15f)))
+        assertEquals(Alignment.BottomEnd, deletePillCorner(Offset(0.3f, 0.15f)))
+        assertEquals(Alignment.TopStart, deletePillCorner(Offset(0.8f, 0.6f)))
+        assertEquals(Alignment.TopEnd, deletePillCorner(Offset(0.2f, 0.7f)))
+    }
+
+    /** E2E-3: a tracked emitter on its target gets the light handle, so the fire on the fingertip stays visible. */
+    @Test
+    fun `alça leve na partícula presa ao alvo`() {
+        val h = ParticleEmitterHandle(
+            trackId = "t", itemId = "p", type = ParticleType.FIRE, colorArgb = 0xFFFF8800, x = 10f, y = 10f, scale = 1f,
+            rotationDeg = 0f, areaRadiusPx = 4f, tracked = true, onTarget = true, selected = true
+        )
+        assertTrue(quietEmitterHandle(h, hovered = false, dimmed = false, progress = null))
+        // Full handle while it is hovered or dragged, during a track, off its target, or when it is not tracked.
+        assertFalse(quietEmitterHandle(h, hovered = true, dimmed = false, progress = null))
+        assertFalse(quietEmitterHandle(h, hovered = false, dimmed = true, progress = null))
+        assertFalse(quietEmitterHandle(h, hovered = false, dimmed = false, progress = 0.4f))
+        assertFalse(quietEmitterHandle(h.copy(onTarget = false), hovered = false, dimmed = false, progress = null))
+        assertFalse(quietEmitterHandle(h.copy(tracked = false, onTarget = false), hovered = false, dimmed = false, progress = null))
+    }
+
+    private fun assertNotNullPlacement(o: Offset?): Offset {
+        assertNotNull(o)
+        return o!!
     }
 
     @Test

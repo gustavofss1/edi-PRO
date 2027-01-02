@@ -156,7 +156,10 @@ object ParticleSystem {
         if (canvasW <= 0 || canvasH <= 0) return ParticleFrame.empty(canvasW, canvasH)
         val cfg = ParticleTuning.safeConfig(config)
         val current = poseAtLocalMs(localMs)
-        val alpha = if (current.opacity.isFinite()) current.opacity.coerceIn(0f, 1f) else 0f
+        val emission = ParticleTuning.emissionOf(current)
+        var alpha = if (current.opacity.isFinite()) current.opacity.coerceIn(0f, 1f) else 0f
+        // An effect that is all attached to the emitter (the energy orb, the lightning bolts) goes out with it.
+        if (ParticleTuning.attachedToEmitter(cfg.type)) alpha *= emission
         if (!current.visible || alpha <= 0f || cfg.intensity <= 0f || !current.x.isFinite() || !current.y.isFinite()) {
             return ParticleFrame.empty(canvasW, canvasH)
         }
@@ -178,7 +181,7 @@ object ParticleSystem {
             unit = unit,
             canvasW = canvasW,
             canvasH = canvasH,
-            current = ParticleTuning.safePose(current),
+            current = ParticleTuning.emitterGlowPose(cfg.type, ParticleTuning.safePose(current), emission),
             poses = poses,
             out = list
         )
@@ -200,7 +203,11 @@ object ParticleSystem {
      * the flame body; lightning: pulled towards the active bolts), colour = light colour or particle
      * colour, radius in canvas px, intensity with the type's modulation (fire flicker, lightning strikes
      * in sync with the bolts, energy pulse, shimmer for magic dust and embers), scaled down with the
-     * emitter intensity below 1 (so it goes dark with the particles).
+     * emitter intensity below 1 (so it goes dark with the particles) and with the pose's emission (a tracked
+     * target that is lost: the light goes out with the new particles and comes back with them).
+     *
+     * The reach is [com.edipro.videoeditor.model.ParticleLightConfig.radius] times the canvas short side (times the pose
+     * scale), the unit of every particle size, so the light keeps its size relative to the particles in 9:16 and 16:9.
      */
     fun lightAt(
         config: ParticleEmitterConfig,
@@ -218,11 +225,12 @@ object ParticleSystem {
         val tSec = ParticleTuning.simClockMs(ParticleTuning.clampSimMs(simOriginMs), localMs) / 1000.0
         val scale = p.scale.coerceIn(0.25f, 4f)
         val color = cfg.light.colorArgb ?: cfg.colorArgb
-        val radius = cfg.light.radius * canvasH * scale
+        val radius = cfg.light.radius * unit * scale
         val lit = ParticleEffects.lightModulation(cfg, tSec, unit, p)
         val flicker = cfg.light.flicker
         var intensity = cfg.light.intensity * (1f - flicker + flicker * lit.modulation) * lit.startup
         intensity *= if (p.visible) p.opacity.coerceIn(0f, 1f) else 0f
+        intensity *= ParticleTuning.emissionOf(p)
         // The light fades out with the particles: an emitter at intensity 0 draws nothing and casts nothing.
         intensity *= cfg.intensity.coerceIn(0f, 1f)
         if (!intensity.isFinite()) intensity = 0f
@@ -244,6 +252,8 @@ internal class ParticlePoseSample {
     var rotationDeg = 0f
     var opacity = 1f
     var visible = true
+    /** [ParticleEmitterPose.emission] at this instant (0..1). */
+    var emission = 1f
 }
 
 /**
@@ -299,6 +309,7 @@ internal class ParticlePoseCache(
         out.rotationDeg = tmp.rotationDeg + shortestDeg(out.rotationDeg - tmp.rotationDeg) * w
         out.opacity = tmp.opacity + (out.opacity - tmp.opacity) * w
         out.visible = if (w >= 0.5f) out.visible else tmp.visible
+        out.emission = tmp.emission + (out.emission - tmp.emission) * w
     }
 
     private inner class Grid(val stepMs: Long, fromMs: Long, toMs: Long, private val finer: Grid?) {
@@ -311,6 +322,7 @@ internal class ParticlePoseCache(
         val rs = FloatArray(n)
         val os = FloatArray(n)
         val vis = BooleanArray(n)
+        val es = FloatArray(n)
         private val filled = BooleanArray(n)
 
         /** True when instant [ms] (a multiple of this grid's step) lies inside the grid. */
@@ -325,7 +337,7 @@ internal class ParticlePoseCache(
                     // Shared instant: reuse the finer grid's sample instead of asking again.
                     val j = f.fetch(ms / f.stepMs)
                     xs[idx] = f.xs[j]; ys[idx] = f.ys[j]; ss[idx] = f.ss[j]
-                    rs[idx] = f.rs[j]; os[idx] = f.os[j]; vis[idx] = f.vis[j]
+                    rs[idx] = f.rs[j]; os[idx] = f.os[j]; vis[idx] = f.vis[j]; es[idx] = f.es[j]
                 } else {
                     val p = ParticleTuning.safePose(poseAtLocalMs(ms - simOriginMs))
                     calls++
@@ -335,6 +347,7 @@ internal class ParticlePoseCache(
                     rs[idx] = p.rotationDeg
                     os[idx] = p.opacity
                     vis[idx] = p.visible
+                    es[idx] = ParticleTuning.emissionOf(p)
                 }
                 filled[idx] = true
             }
@@ -353,6 +366,7 @@ internal class ParticlePoseCache(
             out.rotationDeg = rs[a] + shortestDeg(rs[b] - rs[a]) * frac
             out.opacity = os[a] + (os[b] - os[a]) * frac
             out.visible = if (frac < 0.5f) vis[a] else vis[b]
+            out.emission = es[a] + (es[b] - es[a]) * frac
         }
     }
 
@@ -414,8 +428,21 @@ internal class ParticleSimContext(
         vec2[1] *= radius
     }
 
+    /**
+     * Emitter pose at a particle's birth. A particle born while the emitter's emission is below 1 (a tracked target that
+     * is lost or being found again) is born only with that probability: the pose comes back not visible otherwise, which
+     * every effect treats as "not born". The draw is a hash of the birth time, so each particle is decided once and for
+     * all from its own spawn time (the same at every frame and render), and the stream thins out smoothly as the emission
+     * fades.
+     */
     fun birthPose(birthSec: Double): ParticlePoseSample {
         poses.at(birthSec, pose)
+        val e = pose.emission
+        if (pose.visible && e < 1f) {
+            if (!(e > 0f) || ParticleNoise.u01(ParticleNoise.hash(seed, ParticleTuning.S_EMISSION, birthSec.toRawBits()), 0) >= e) {
+                pose.visible = false
+            }
+        }
         return pose
     }
 
@@ -493,16 +520,36 @@ internal object ParticleTuning {
 
     fun safePose(p: ParticleEmitterPose): ParticleEmitterPose {
         val ok = p.x.isFinite() && p.y.isFinite() && p.scale.isFinite() && p.rotationDeg.isFinite() && p.opacity.isFinite()
-        if (ok && p.scale in 0.01f..50f) return p
+        if (ok && p.scale in 0.01f..50f && p.emission in 0f..1f) return p
         return ParticleEmitterPose(
             x = if (p.x.isFinite()) p.x else 0f,
             y = if (p.y.isFinite()) p.y else 0f,
             scale = if (p.scale.isFinite()) p.scale.coerceIn(0.01f, 50f) else 1f,
             rotationDeg = if (p.rotationDeg.isFinite()) p.rotationDeg else 0f,
             opacity = if (p.opacity.isFinite()) p.opacity else 0f,
-            visible = p.visible && ok
+            visible = p.visible && ok,
+            emission = emissionOf(p)
         )
     }
+
+    /** Random stream of the emission draw of [ParticleSimContext.birthPose] (apart from the effects' own streams). */
+    const val S_EMISSION = 97
+
+    /** [ParticleEmitterPose.emission] clamped to 0..1 (a broken value counts as full emission). */
+    fun emissionOf(p: ParticleEmitterPose): Float = if (p.emission.isFinite()) p.emission.coerceIn(0f, 1f) else 1f
+
+    /**
+     * Types whose whole look is attached to the emitter at the current time (drawn around the current pose, nothing
+     * flies off on its own): the layer fades with the emission instead of thinning out births.
+     */
+    fun attachedToEmitter(type: ParticleType): Boolean = type == ParticleType.ENERGY || type == ParticleType.LIGHTNING
+
+    /**
+     * The current pose as the effects see it. Sparks draw a hot spot at the emitter (their only use of the current pose):
+     * it shrinks away with the emission, like the new sparks it stands for; every other effect gets the pose as is.
+     */
+    fun emitterGlowPose(type: ParticleType, p: ParticleEmitterPose, emission: Float): ParticleEmitterPose =
+        if (type == ParticleType.SPARKS && emission < 1f) p.copy(scale = max(0.01f, p.scale * emission)) else p
 
     /** Longest particle life of the emitter (how far back in time births must be visited). */
     fun maxLifeSec(cfg: ParticleEmitterConfig): Double {

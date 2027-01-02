@@ -31,6 +31,11 @@ object DesktopRelightDepth {
 
     private const val GRID_CACHE_BYTES = 64L * 1024L * 1024L
     private const val FIELD_CACHE_BYTES = 112L * 1024L * 1024L
+    /**
+     * Fields of video frames: each frame has its own guide, so they are rarely reused beyond the paused frame; a few
+     * of them only (they used to fill the 112 MB cache during playback and export and stay in the heap).
+     */
+    private const val VIDEO_FIELD_CACHE_BYTES = 24L * 1024L * 1024L
     private const val BLEND_STEPS = 64
     private const val FALLBACK_LONG_SIDE = 192
 
@@ -164,12 +169,17 @@ object DesktopRelightDepth {
 
     private val gridCache = ByteLru<GridKey, RelightDepthGrid>(GRID_CACHE_BYTES) { it.byteSize }
     private val fieldCache = ByteLru<Any, RelightDepthField>(FIELD_CACHE_BYTES) { it.byteSize }
+    private val videoFieldCache = ByteLru<Any, RelightDepthField>(VIDEO_FIELD_CACHE_BYTES) { it.byteSize }
 
-    /** Drops every cached grid and field (for example after a project is closed). */
+    /** Drops every cached grid and field (for example after a project is closed or an export ends). */
     fun clearCaches() {
         gridCache.clear()
         fieldCache.clear()
+        videoFieldCache.clear()
     }
+
+    /** Depth frames of a video analysis (`depth_00042.png`), as opposed to the one of a photo (`depth_photo.png`). */
+    private fun isVideoDepthFrame(path: String): Boolean = !path.endsWith("depth_photo.png")
 
     private fun gridKey(path: String): GridKey? {
         val f = File(path)
@@ -199,15 +209,20 @@ object DesktopRelightDepth {
 
     /**
      * Removes leftovers of interrupted analyses and, above [budgetBytes], the least recently used analysis folders under
-     * [root] (see [RelightCachePolicy]); [protectedNames] are never touched. Returns the number of folders removed.
+     * [root] (see [RelightCachePolicy]); [protectedNames] are never touched, nor any folder a saved project in
+     * [projectsDir] still points at (its Luz 3D would silently fall back to the synthetic depth). Returns the number of
+     * folders removed.
      */
     fun sweepAnalysisCache(
         root: File,
         protectedNames: Set<String>,
         budgetBytes: Long = RelightCachePolicy.DESKTOP_BUDGET_BYTES,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        projectsDir: File? = savedProjectsDir()
     ): Int {
         val folders = root.listFiles { f -> f.isDirectory } ?: return 0
+        val inProjects = foldersUsedByProjects(folders.map { it.name }, projectsDir)
+        if (inProjects.isNotEmpty()) return sweepAnalysisCache(root, protectedNames + inProjects, budgetBytes, nowMs, projectsDir = null)
         val entries = ArrayList<RelightCachePolicy.Entry>(folders.size)
         for (folder in folders) {
             var size = 0L
@@ -218,13 +233,18 @@ object DesktopRelightDepth {
                     if (!hasDepth && f.parentFile == folder && RelightCachePolicy.isDepthFrameName(f.name)) hasDepth = true
                 }
             }
-            entries.add(RelightCachePolicy.Entry(folder.name, size, folder.lastModified(), hasDepth))
-            // A scratch folder left inside a finished analysis (the process died before deleting it).
             val tmp = File(folder, RelightCachePolicy.TEMP_FOLDER_NAME)
-            if (hasDepth && folder.name !in protectedNames && tmp.isDirectory &&
+            val finished = File(folder, RelightCachePolicy.COMPLETE_MARKER_NAME).isFile
+            // Scratch frames without the completion marker: the analysis was cancelled or killed (regress E2E-7).
+            val interrupted = hasDepth && tmp.isDirectory && !finished
+            entries.add(RelightCachePolicy.Entry(folder.name, size, folder.lastModified(), hasDepth, interrupted))
+            // A scratch folder left inside a finished analysis (the process died before deleting it).
+            if (hasDepth && finished && folder.name !in protectedNames && tmp.isDirectory &&
                 nowMs - tmp.lastModified() > RelightCachePolicy.STALE_INCOMPLETE_MS
             ) {
+                val used = folder.lastModified()
                 runCatching { tmp.deleteRecursively() }
+                runCatching { folder.setLastModified(used) }
             }
         }
         val doomed = RelightCachePolicy.selectForDeletion(entries, nowMs, budgetBytes, protectedNames)
@@ -237,6 +257,32 @@ object DesktopRelightDepth {
             }
         }
         return removed
+    }
+
+    /** Where the desktop app saves projects (the same place as DesktopPaths.projectsDir), without creating it. */
+    private fun savedProjectsDir(): File? = runCatching {
+        val xdg = System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() }
+        val base = if (xdg != null) File(xdg) else File(System.getProperty("user.home") ?: ".", ".local/share")
+        File(base, "EdiPRO/projects").takeIf { it.isDirectory }
+    }.getOrNull()
+
+    /**
+     * Names among [folderNames] that a saved project (`*.json` in [projectsDir]) mentions, as a path segment of its
+     * depth frames. A plain text search: cheap, and it never misses a reference because of a format change.
+     */
+    internal fun foldersUsedByProjects(folderNames: List<String>, projectsDir: File?): Set<String> {
+        if (projectsDir == null || folderNames.isEmpty()) return emptySet()
+        val files = projectsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return emptySet()
+        val left = folderNames.toMutableSet()
+        val used = HashSet<String>()
+        for (f in files) {
+            if (left.isEmpty()) break
+            val text = runCatching { f.readText() }.getOrNull() ?: continue
+            val hit = left.filter { name -> text.contains("/$name/") || text.contains("/$name\"") || text.contains("\\$name") }
+            used += hit
+            left -= hit.toSet()
+        }
+        return used
     }
 
     /**
@@ -303,14 +349,15 @@ object DesktopRelightDepth {
                     maxWorking = maxWorkingLongSide,
                     guideHash = guideHash
                 )
-                fieldCache.get(key)?.let { return it }
+                val cache = if (isVideoDepthFrame(request.pathA)) videoFieldCache else fieldCache
+                cache.get(key)?.let { return it }
                 val grid = resolveGrid(request)
                 if (grid != null) {
                     val field = Relight3DRenderer.prepareDepthField(
                         grid.values, grid.width, grid.height, guidePixels, width, height, reliefStrength, maxWorkingLongSide,
                         parallel = fieldParallel
                     )
-                    fieldCache.put(key, field)
+                    cache.put(key, field)
                     return field
                 }
             }

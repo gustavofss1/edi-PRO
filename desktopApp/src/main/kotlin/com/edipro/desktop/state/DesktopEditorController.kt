@@ -1,6 +1,7 @@
 package com.edipro.desktop.state
 
 import com.edipro.desktop.ai.AiWorkerRequest
+import com.edipro.desktop.ai.AiWorkerResponse
 import com.edipro.desktop.ai.DesktopAiWorkerClient
 import com.edipro.desktop.ai.DesktopAiWorkerMain
 import com.edipro.desktop.ai.DesktopModelManager
@@ -28,6 +29,7 @@ import com.edipro.videoeditor.data.FreezeFrameHelper
 import com.edipro.videoeditor.model.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -45,10 +47,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.imageio.ImageIO
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 enum class DesktopScreenMode {
     PROJECTS_HOME,
@@ -193,6 +197,71 @@ data class ParticleTrackUiState(
     val lastResult: String? = null
 )
 
+/** Longest source range the tracker follows at its full rate (it thins out frames past this: 1800 frames at most). */
+internal const val TRACK_FULL_RATE_MAX_MS = 60_000L
+/** Slack kept around the emitter's window on a long clip, so moving or stretching it a little stays tracked. */
+internal const val TRACK_WINDOW_MIN_MARGIN_MS = 3_000L
+
+/**
+ * Source range the tracking job covers for [emitter] following [picked]. A clip of at most [TRACK_FULL_RATE_MAX_MS]
+ * is tracked whole, as before. On a longer clip the job covers the media the clip shows while the emitter is on
+ * screen (both the desktop timing and the forwards android timing), the clicked frame, and a margin of half that span
+ * (at least [TRACK_WINDOW_MIN_MARGIN_MS]) on each side: a 5 s emitter on a 3-minute clip used to make the tracker read
+ * the whole clip at 10 fps. Past the range, the emitter holds the nearest tracked point.
+ */
+internal fun particleTrackSourceRange(st: ProjectState, emitter: OverlayItem, picked: PickedTarget): Pair<Long, Long> {
+    val trimLo = minOf(picked.trimStartMs, picked.trimEndMs)
+    val trimHi = maxOf(picked.trimStartMs, picked.trimEndMs)
+    if (trimHi - trimLo <= TRACK_FULL_RATE_MAX_MS) return trimLo to trimHi
+    val from = emitter.startMs
+    val to = maxOf(from, st.effectiveEndMs(emitter))
+    var lo = picked.sourceTimeMs.coerceIn(trimLo, trimHi)
+    var hi = lo
+    val overlay = if (picked.isOverlay) st.overlayTracks.asSequence().flatMap { it.items.asSequence() }.firstOrNull { it.id == picked.clipId } else null
+    val main = if (picked.isOverlay) null else st.mainClips.firstOrNull { it.id == picked.clipId }
+    val mainStart = main?.let { st.mainClipStartMs(it.id) } ?: 0L
+    val mainEnd = main?.let { mainStart + st.effectiveDurationMs(it, mainStart) } ?: 0L
+    val steps = 240
+    for (i in 0..steps) {
+        val t = from + (to - from) * i / steps
+        for (honourReverse in booleanArrayOf(true, false)) {
+            val src = when {
+                overlay != null -> {
+                    if (t < overlay.startMs || t > st.effectiveEndMs(overlay)) continue
+                    ParticleTrackResolver.overlaySourceTimeMs(st, overlay, t - overlay.startMs, honourReverse)
+                }
+                main != null -> {
+                    if (t < mainStart || t > mainEnd) continue
+                    ParticleTrackResolver.mainClipSourceTimeMs(st, main, mainStart, t - mainStart, honourReverse)
+                }
+                else -> continue
+            }.coerceIn(trimLo, trimHi)
+            if (src < lo) lo = src
+            if (src > hi) hi = src
+        }
+    }
+    val margin = maxOf(TRACK_WINDOW_MIN_MARGIN_MS, (hi - lo) / 2)
+    return (lo - margin).coerceAtLeast(trimLo) to (hi + margin).coerceAtMost(trimHi)
+}
+
+/**
+ * The features that run one heavy AI job in the shared slot (one worker at a time). A new job stops the running one;
+ * the stopped feature's panel says so and each panel's "Cancelar" stops only its own job.
+ */
+enum class AiFeature(val label: String) {
+    VOICE_ENHANCE("Aprimorar voz"),
+    VOICE_FX("Efeito de voz"),
+    STEMS("Separação de faixas"),
+    BG_REMOVAL("Remoção de fundo"),
+    FRAME_INTERPOLATION("Interpolação de quadros"),
+    RELIGHT("Análise da Luz 3D"),
+    CAPTIONS("Legendas automáticas"),
+    SMART_CUT("Análise de cortes"),
+    ENHANCE("Melhoria de imagem"),
+    REFRAME("Reenquadramento"),
+    PARTICLE_TRACK("Rastreamento da partícula")
+}
+
 /** A particle emitter as the preview draws it: position now (canvas px) and its look. */
 data class ParticleEmitterHandle(
     val trackId: String,
@@ -279,7 +348,9 @@ class DesktopEditorController(
     val repository: DesktopProjectRepository = DesktopProjectRepository(),
     val models: DesktopModelManager = DesktopModelManager(),
     /** Tracking service for "Travar em mão/objeto"; null = the real [DesktopParticleTracker]. */
-    particleTracking: ParticleTrackingService? = null
+    particleTracking: ParticleTrackingService? = null,
+    /** Runs one isolated AI worker job (request, max heap MB, progress); null = the real worker JVM. */
+    private val aiWorker: (suspend (AiWorkerRequest, Int, (Float, String) -> Unit) -> Result<AiWorkerResponse>)? = null
 ) {
     companion object {
         const val AUTO_CAPTIONS_TRACK_ID = "layer-auto-captions"
@@ -293,18 +364,20 @@ class DesktopEditorController(
          * Pick mode searches the frame on screen at once; after a playhead move it waits until the playhead has
          * rested this long, so stepping or scrubbing through frames does not start (and kill) a worker per frame.
          */
-        private const val HAND_DETECT_SETTLE_MS = 450L
+        private const val HAND_DETECT_SETTLE_MS = 200L
         /** Hands found per frame (clip file + source time): coming back to a frame shows them without a new search. */
         private const val HAND_DETECT_CACHE_FRAMES = 48
         private const val MAX_HAND_DETECT_LAYERS = 3
         /** Shown on an emitter whose tracking job was stopped because the emitter was deleted. */
         const val TRACK_EMITTER_REMOVED = "O rastreamento parou porque a camada saiu do projeto."
+        /** Shown on an emitter whose track was stopped by another AI feature. */
+        const val TRACK_INTERRUPTED = "O rastreamento parou porque outra IA começou. Clique de novo na mão ou no objeto."
+        const val TRACK_QUEUED = "Rastreamento na fila: começa quando o atual terminar."
+        const val NO_HAND_FOUND_MESSAGE = "Não achei a mão sozinho. Clique na ponta do dedo ou no objeto."
         private const val DETECT_FAILED_MESSAGE = "Não deu para procurar mãos agora. Clique na mão ou no objeto mesmo assim."
         private const val DETECT_LOW_MEMORY_MESSAGE = "Pouca memória livre para procurar mãos. Clique na mão ou no objeto mesmo assim."
         private const val TRACK_FAILED_MESSAGE = "O rastreamento falhou. Tente de novo ou clique em outro ponto."
         private const val TRACK_LOW_MEMORY_MESSAGE = "Faltou memória para rastrear. Feche outros programas e tente de novo."
-        /** Pointer within this share of the hand size from the palm centre = over the palm. */
-        private const val PALM_HOVER_FRACTION = 0.3f
         /** A pick click within this share of the hand size from the palm centre is a click on the hand. */
         private const val PICK_ON_HAND_FRACTION = 0.55f
         private const val TRACK_PATH_MAX_SAMPLES = 400L
@@ -336,6 +409,9 @@ class DesktopEditorController(
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+    private val _bannerOffersUndo = MutableStateFlow(false)
+    /** The banner reports a deletion: it shows "Desfazer" ([undoFromBanner]), and an undo dismisses it. */
+    val bannerOffersUndo: StateFlow<Boolean> = _bannerOffersUndo.asStateFlow()
 
     private val _exportState = MutableStateFlow(ExportUiState())
     val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
@@ -413,7 +489,12 @@ class DesktopEditorController(
     private val redoStack = ArrayDeque<ProjectState>()
     private var autoSaveJob: Job? = null
     private var playbackJob: Job? = null
+    @Volatile
     private var activeAiJob: Job? = null
+    /** The job each feature runs in the shared AI slot (removed when it ends); guards its panel reset by identity. */
+    private val aiFeatureJobs = ConcurrentHashMap<AiFeature, Job>()
+    /** Serialises the shared AI slot and the particle track queue. */
+    private val aiSlotLock = Any()
     private var exportJob: Job? = null
     private var bannerJob: Job? = null
     private var updateJob: Job? = null
@@ -437,6 +518,13 @@ class DesktopEditorController(
     /** The tracking job started by the last pick click. */
     val particleTrack: StateFlow<ParticleTrackUiState> = _particleTrack.asStateFlow()
 
+    /** A pick on another emitter while a track runs: it waits for the running one instead of stopping it. */
+    private class QueuedParticleTrack(val emitterId: String, val req: ParticleTrackRequest, val hint: ParticleTrackModeHint)
+    private val queuedTracks = ArrayList<QueuedParticleTrack>()
+    private val _particleTrackQueue = MutableStateFlow<List<String>>(emptyList())
+    /** Emitters whose track waits for the running one, in order. */
+    val particleTrackQueue: StateFlow<List<String>> = _particleTrackQueue.asStateFlow()
+
     private val _mediaFrameSizes = MutableStateFlow<Map<String, Pair<Int, Int>>>(emptyMap())
     /**
      * Frame size per media uri as the compositor decodes it (auto-rotated; video probed at up to 640 px, so only the
@@ -446,6 +534,7 @@ class DesktopEditorController(
     val mediaFrameSizes: StateFlow<Map<String, Pair<Int, Int>>> = _mediaFrameSizes.asStateFlow()
 
     private var handDetectJob: Job? = null
+    private var handPrefetchJob: Job? = null
     private var pickResolveJob: Job? = null
     private var particleTrackJob: Job? = null
     /** Bumped for every tracking job and cancel: a superseded job never touches the state. */
@@ -608,7 +697,12 @@ class DesktopEditorController(
     fun shutdown() {
         stopPlayback()
         cancelParticleTargetPick()
-        activeAiJob?.cancel()
+        synchronized(aiSlotLock) {
+            queuedTracks.clear()
+            _particleTrackQueue.value = emptyList()
+            aiFeatureJobs.values.forEach { it.cancel() }
+            activeAiJob?.cancel()
+        }
         exportJob?.cancel()
         if (_screenMode.value == DesktopScreenMode.EDITOR) {
             runCatching {
@@ -620,16 +714,33 @@ class DesktopEditorController(
     }
 
     fun notifyUser(msg: String) {
+        showBanner(msg, offersUndo = false)
+    }
+
+    /** A deletion notice: stays a little longer and offers "Desfazer". */
+    private fun notifyDeleted(msg: String) {
+        showBanner(msg, offersUndo = true)
+    }
+
+    private fun showBanner(msg: String, offersUndo: Boolean) {
+        _bannerOffersUndo.value = offersUndo
         _statusBanner.value = msg
         bannerJob?.cancel()
         bannerJob = scope.launch {
-            delay(4_500L)
-            if (_statusBanner.value == msg) _statusBanner.value = null
+            delay(if (offersUndo) 7_000L else 4_500L)
+            if (_statusBanner.value == msg) dismissBanner()
         }
     }
 
     fun dismissBanner() {
         _statusBanner.value = null
+        _bannerOffersUndo.value = false
+    }
+
+    /** "Desfazer" on a deletion notice. */
+    fun undoFromBanner() {
+        dismissBanner()
+        undo()
     }
 
     fun selectTool(tool: DesktopToolTab) {
@@ -924,6 +1035,8 @@ class DesktopEditorController(
         if (undoStack.isEmpty()) return
         stopPlayback()
         cancelParticleTargetPick()
+        // The deletion notice is answered: it goes.
+        if (_bannerOffersUndo.value) dismissBanner()
         redoStack.addLast(_projectState.value.copy(isPlaying = false))
         _projectState.value = undoStack.removeLast()
         updateUndoFlags()
@@ -1001,7 +1114,34 @@ class DesktopEditorController(
     }
 
     fun stepFrame(deltaFrames: Int) {
-        seekTo(_projectState.value.playheadMs + deltaFrames * 33L)
+        val st = _projectState.value
+        seekTo(st.playheadMs + (deltaFrames * frameStepMsAt(st, st.playheadMs)).roundToLong())
+    }
+
+    /** Frame rate (fps) of each video file, probed once in the background; 30 until it is known. */
+    private val mediaFps = ConcurrentHashMap<String, Float>()
+    private val mediaFpsProbes = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * One frame of the main-track video under [timeMs], in project ms (its own frame rate over its speed), so the
+     * arrow keys step one real frame of a 25 or 60 fps clip; 1000/30 for photos and until the rate is probed.
+     */
+    internal fun frameStepMsAt(st: ProjectState, timeMs: Long): Double {
+        val clip = st.activeMainClipAt(timeMs)?.first?.takeIf { it.kind == MediaKind.VIDEO } ?: return 1000.0 / 30.0
+        val fps = mediaFps[clip.uriString]
+        if (fps == null) {
+            if (mediaFpsProbes.add(clip.uriString)) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val file = DesktopMediaEngine.resolveLocalFile(clip.uriString)
+                        if (file.isFile) mediaFps[clip.uriString] = DesktopMediaEngine.probeMedia(file).fps
+                    }
+                }
+            }
+            return 1000.0 / 30.0
+        }
+        val speed = clip.speedAutomation.baseSpeed.takeIf { it.isFinite() && it > 0.05f } ?: 1f
+        return 1000.0 / fps.coerceIn(10f, 120f) / speed
     }
 
     fun zoomTimeline(multiplier: Float) {
@@ -1621,7 +1761,7 @@ class DesktopEditorController(
         revalidateParticlePick()
         val trackStopped = cancelTrackOfRemovedEmitter()
         if (label != null) {
-            notifyUser(if (trackStopped) "$label O rastreamento foi cancelado." else label)
+            notifyDeleted(if (trackStopped) "$label O rastreamento foi cancelado." else label)
         }
     }
 
@@ -1649,7 +1789,7 @@ class DesktopEditorController(
         }
         revalidateParticlePick()
         val trackStopped = cancelTrackOfRemovedEmitter()
-        notifyUser(deletedOverlayMessage(targetItem) + if (trackStopped) " O rastreamento foi cancelado." else "")
+        notifyDeleted(deletedOverlayMessage(targetItem) + if (trackStopped) " O rastreamento foi cancelado." else "")
     }
 
     fun duplicateSelected() {
@@ -2815,24 +2955,96 @@ class DesktopEditorController(
         }
     }
 
+    /** Stops every AI job (and the particle track queue); each panel shows "Cancelado". */
     fun cancelActiveAiJob() {
-        activeAiJob?.cancel()
-        activeAiJob = null
-        _voiceAiState.update { it.copy(isProcessing = false, processingStage = "Cancelado") }
-        _voiceFxState.update { it.copy(isProcessing = false) }
-        _stemState.update { it.copy(isSeparating = false, separationStage = "Cancelado") }
-        _bgRemovalState.update { it.copy(isProcessing = false, stageText = "Cancelado") }
-        _speedUiState.update { it.copy(isInterpolating = false, stageText = "Cancelado") }
-        _relightState.update { it.copy(isAnalyzing = false, stageText = "Cancelado") }
-        _captionState.update { it.copy(isTranscribing = false, stageText = "Cancelado") }
-        _smartCutState.update { it.copy(isAnalyzing = false, stageText = "Cancelado") }
-        _enhanceState.update { it.copy(isProcessing = false, stageText = "Cancelado") }
-        _reframeState.update { it.copy(isTracking = false, stageText = "Cancelado") }
-        particleTrackSeq++
-        particleTrackJob = null
+        synchronized(aiSlotLock) {
+            queuedTracks.clear()
+            _particleTrackQueue.value = emptyList()
+            for (feature in AiFeature.entries) {
+                if (feature == AiFeature.PARTICLE_TRACK) continue
+                aiFeatureJobs.remove(feature)?.cancel()
+                markAiFeatureStopped(feature, "Cancelado")
+            }
+            activeAiJob?.cancel()
+            activeAiJob = null
+            particleTrackSeq++
+            particleTrackJob?.cancel()
+            particleTrackJob = null
+        }
         // Only a running track is marked cancelled: a finished one keeps its result and error.
         _particleTrack.update { if (it.isTracking) it.copy(isTracking = false, stage = "Cancelado") else it }
         notifyUser("Processamento de IA cancelado.")
+    }
+
+    /** The "Cancelar" of one feature's panel: stops that feature's job only (another running job keeps going). */
+    fun cancelAiJob(feature: AiFeature) {
+        if (feature == AiFeature.PARTICLE_TRACK) {
+            cancelParticleTracking()
+            return
+        }
+        synchronized(aiSlotLock) {
+            val job = aiFeatureJobs.remove(feature)
+            job?.cancel()
+            if (job != null && activeAiJob === job) activeAiJob = null
+        }
+        markAiFeatureStopped(feature, "Cancelado")
+        notifyUser("Processamento de IA cancelado.")
+    }
+
+    /**
+     * Runs [block] as [feature]'s job in the shared AI slot. The job running there is stopped first, and its panel
+     * says it was interrupted; when this job ends cancelled, its own panel leaves the busy state (unless a newer job
+     * of the same feature owns it by then).
+     */
+    private fun launchAiJob(feature: AiFeature, block: suspend CoroutineScope.() -> Unit): Job = synchronized(aiSlotLock) {
+        stopRunningAiJobs(next = feature)
+        val job = scope.launch(start = CoroutineStart.LAZY, block = block)
+        aiFeatureJobs[feature] = job
+        activeAiJob = job
+        job.invokeOnCompletion { cause ->
+            if (aiFeatureJobs.remove(feature, job) && cause is CancellationException) markAiFeatureStopped(feature, "Interrompido")
+        }
+        job.start()
+        job
+    }
+
+    /** Stops what runs in the shared AI slot before a [next] job starts; a different feature's stop is announced. */
+    private fun stopRunningAiJobs(next: AiFeature): Unit = synchronized(aiSlotLock) {
+        for ((feature, job) in aiFeatureJobs.entries.toList()) {
+            if (!job.isActive) continue
+            if (feature == AiFeature.PARTICLE_TRACK) {
+                // A track of another emitter waits in the queue instead; the same emitter's re-pick replaces it quietly.
+                if (next != AiFeature.PARTICLE_TRACK) interruptParticleTracking()
+                continue
+            }
+            job.cancel()
+            if (feature != next) notifyUser("${feature.label}: parou porque outra IA começou.")
+        }
+        activeAiJob?.let { j -> if (j.isActive && aiFeatureJobs.values.none { it === j }) j.cancel() }
+    }
+
+    private suspend fun runAiWorkerJob(
+        request: AiWorkerRequest,
+        maxHeapMb: Int = 2048,
+        onProgress: (Float, String) -> Unit
+    ): Result<AiWorkerResponse> =
+        aiWorker?.invoke(request, maxHeapMb, onProgress) ?: DesktopAiWorkerClient.runIsolatedJob(request, maxHeapMb, onProgress)
+
+    /** [feature]'s panel leaves the busy state with [stage] as its last line. */
+    private fun markAiFeatureStopped(feature: AiFeature, stage: String) {
+        when (feature) {
+            AiFeature.VOICE_ENHANCE -> _voiceAiState.update { it.copy(isProcessing = false, processingStage = stage) }
+            AiFeature.VOICE_FX -> _voiceFxState.update { it.copy(isProcessing = false, statusText = stage) }
+            AiFeature.STEMS -> _stemState.update { it.copy(isSeparating = false, separationStage = stage) }
+            AiFeature.BG_REMOVAL -> _bgRemovalState.update { it.copy(isProcessing = false, stageText = stage) }
+            AiFeature.FRAME_INTERPOLATION -> _speedUiState.update { it.copy(isInterpolating = false, stageText = stage) }
+            AiFeature.RELIGHT -> _relightState.update { it.copy(isAnalyzing = false, stageText = stage) }
+            AiFeature.CAPTIONS -> _captionState.update { it.copy(isTranscribing = false, stageText = stage) }
+            AiFeature.SMART_CUT -> _smartCutState.update { it.copy(isAnalyzing = false, stageText = stage) }
+            AiFeature.ENHANCE -> _enhanceState.update { it.copy(isProcessing = false, stageText = stage) }
+            AiFeature.REFRAME -> _reframeState.update { it.copy(isTracking = false, stageText = stage) }
+            AiFeature.PARTICLE_TRACK -> Unit // its job keeps its own state (see launchParticleTrack)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2857,10 +3069,9 @@ class DesktopEditorController(
 
     fun runVoiceEnhance() {
         val target = resolveActiveAudioTarget() ?: run { notifyUser("Importe um vídeo ou áudio primeiro."); return }
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.VOICE_ENHANCE) {
             _voiceAiState.update { it.copy(isProcessing = true, processingProgress = 0.02f, processingStage = "Iniciando MossFormer2...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_VOICE_ENHANCE,
                     resultFilePath = "",
@@ -2892,10 +3103,9 @@ class DesktopEditorController(
             notifyUser("Efeito de voz removido.")
             return
         }
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.VOICE_FX) {
             _voiceFxState.update { it.copy(selectedEffect = effect, isProcessing = true, progress = 0.05f, statusText = "Aplicando ${effect.label}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_VOICE_FX,
                     resultFilePath = "",
@@ -2954,10 +3164,9 @@ class DesktopEditorController(
             _stemState.update { it.copy(lastError = "RAM disponível (${mem.availableMb} MB) abaixo do recomendado para SCNet-Large (~3.3 GB). Use 'SCNet Celular (45 MB)'.") }
             return
         }
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.STEMS) {
             _stemState.update { it.copy(isSeparating = true, separationProgress = 0.02f, separationStage = "Iniciando ${variant.shortLabel}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_SCNET,
                     resultFilePath = "",
@@ -3036,10 +3245,9 @@ class DesktopEditorController(
         val target = resolveActiveVisualTarget() ?: run { notifyUser("Importe um vídeo ou foto primeiro."); return }
         val variant = _bgRemovalState.value.selectedVariant
         val bgMode = target.cutout?.bgMode ?: CutoutBackgroundMode.TRANSPARENT
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.BG_REMOVAL) {
             _bgRemovalState.update { it.copy(isProcessing = true, progress = 0.02f, stageText = "Iniciando ${variant.shortLabel}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_BG_REMOVAL,
                     resultFilePath = "",
@@ -3125,10 +3333,9 @@ class DesktopEditorController(
         val rifeSpeed = ReversePlaybackMath.rifeGenerationCurve(
             target.speedAutomation, (target.trimEndMs - target.trimStartMs).coerceAtLeast(0L), reversed
         )
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.FRAME_INTERPOLATION) {
             _speedUiState.update { it.copy(isInterpolating = true, progress = 0.02f, stageText = "Iniciando ${variant.shortLabel}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_RIFE,
                     resultFilePath = "",
@@ -3237,10 +3444,9 @@ class DesktopEditorController(
     fun runRelightDepthAnalysis() {
         val target = resolveActiveVisualTarget() ?: run { notifyUser("Selecione um vídeo ou foto primeiro."); return }
         val variant = _relightState.value.selectedVariant
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.RELIGHT) {
             _relightState.update { it.copy(isAnalyzing = true, progress = 0.02f, stageText = "Iniciando ${variant.shortLabel}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_RELIGHT,
                     resultFilePath = "",
@@ -3317,10 +3523,9 @@ class DesktopEditorController(
         val target = resolveActiveAudioTarget() ?: run { notifyUser("Importe um vídeo ou áudio com fala primeiro."); return }
         val stVal = _captionState.value
         val variant = stVal.selectedVariant
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.CAPTIONS) {
             _captionState.update { it.copy(isTranscribing = true, progress = 0.02f, stageText = "Iniciando ${variant.shortLabel}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_WHISPER,
                     resultFilePath = "",
@@ -3397,10 +3602,9 @@ class DesktopEditorController(
     fun runSilenceDetection() {
         val target = resolveActiveAudioTarget() ?: run { notifyUser("Importe um vídeo com fala primeiro."); return }
         val cfg = _smartCutState.value
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.SMART_CUT) {
             _smartCutState.update { it.copy(isAnalyzing = true, progress = 0.05f, stageText = "Analisando silêncios...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_SILERO_VAD,
                     resultFilePath = "",
@@ -3443,10 +3647,9 @@ class DesktopEditorController(
     fun runBeatDetection() {
         val target = resolveActiveAudioTarget() ?: run { notifyUser("Importe uma música ou vídeo com áudio primeiro."); return }
         val cfg = _smartCutState.value
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.SMART_CUT) {
             _smartCutState.update { it.copy(isAnalyzing = true, progress = 0.05f, stageText = "Detectando BPM e batidas...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_AUTO_BEATS,
                     resultFilePath = "",
@@ -3524,10 +3727,9 @@ class DesktopEditorController(
     fun runSuperResolution() {
         val target = resolveActiveVisualTarget() ?: run { notifyUser("Selecione um vídeo ou foto primeiro."); return }
         val variant = _enhanceState.value.selectedVariant
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.ENHANCE) {
             _enhanceState.update { it.copy(isProcessing = true, progress = 0.02f, stageText = "Iniciando ${variant.shortLabel}...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_SUPER_RES,
                     resultFilePath = "",
@@ -3598,10 +3800,9 @@ class DesktopEditorController(
     fun runAutoReframe() {
         val target = resolveActiveVisualTarget() ?: run { notifyUser("Selecione um vídeo ou foto primeiro."); return }
         val cfg = _reframeState.value
-        activeAiJob?.cancel()
-        activeAiJob = scope.launch {
+        launchAiJob(AiFeature.REFRAME) {
             _reframeState.update { it.copy(isTracking = true, progress = 0.02f, stageText = "Iniciando YuNet Face IA...", lastError = null) }
-            val res = DesktopAiWorkerClient.runIsolatedJob(
+            val res = runAiWorkerJob(
                 AiWorkerRequest(
                     jobType = DesktopAiWorkerMain.JOB_AUTO_REFRAME,
                     resultFilePath = "",
@@ -4175,6 +4376,12 @@ class DesktopEditorController(
     fun preferredParticleType(st: ProjectState = _projectState.value): ParticleType =
         selectedParticleEmitter(st)?.second?.particles?.type ?: lastParticleType
 
+    /** "na foto" when only photos are on screen at the playhead, else "no vídeo" (the pick invitations). */
+    fun particlePickMediaPlace(st: ProjectState = _projectState.value): String {
+        val media = visibleMediaAt(st, st.playheadMs)
+        return if (media.isNotEmpty() && media.none { it.isVideo }) "na foto" else "no vídeo"
+    }
+
     /** "Camada", "Texto" or "Partícula", for labels such as the preview's delete pill. */
     fun overlayItemKindLabel(item: OverlayItem): String = when (item.type) {
         OverlayType.TEXT -> "Texto"
@@ -4224,23 +4431,47 @@ class DesktopEditorController(
     }
 
     /**
-     * Adds a particle emitter of [type] at the playhead (5 s, centred) on the selected layer track, or the first
-     * one, selects it and opens the Partículas tool.
+     * Length of a new emitter starting at [startMs]: 5 s, cut at the end of the main track when the video ends sooner
+     * (so it does not run on over nothing); 5 s when the playhead is past the end or there is no video.
+     */
+    internal fun newParticleDurationMs(st: ProjectState, startMs: Long): Long {
+        val room = st.mainTrackDurationMs() - startMs
+        return if (room >= PARTICLE_MIN_DURATION_MS) min(PARTICLE_DEFAULT_DURATION_MS, room) else PARTICLE_DEFAULT_DURATION_MS
+    }
+
+    /**
+     * Layer track for a new emitter over [startMs, endMs): the selected (or first) usable track when that span is free
+     * there, else the first other usable track where it is free; null = none is free (a new track is added), so two
+     * emitters never stack on one track.
+     */
+    private fun freeParticleTrackId(st: ProjectState, startMs: Long, endMs: Long): String? {
+        fun usable(tr: OverlayTrack) = tr.id != AUTO_CAPTIONS_TRACK_ID && tr.isVisible
+        fun free(tr: OverlayTrack) = tr.items.none { it.startMs < endMs && st.effectiveEndMs(it) > startMs }
+        val preferred = particleTargetTrackId(st)
+        val ordered = st.overlayTracks.filter { it.id == preferred } + st.overlayTracks.filter { it.id != preferred }
+        return ordered.firstOrNull { usable(it) && free(it) }?.id
+    }
+
+    /**
+     * Adds a particle emitter of [type] at the playhead (5 s or up to the end of the video, centred) on the selected
+     * layer track when it is free there, else on another free layer track or a new one; selects it and opens the
+     * Partículas tool.
      */
     fun addParticleOverlay(type: ParticleType = preferredParticleType()) {
         stopPlayback()
+        val start = _projectState.value.playheadMs
         val item = OverlayItem(
             type = OverlayType.PARTICLES,
             uriString = null,
             displayName = type.label,
-            startMs = _projectState.value.playheadMs,
+            startMs = start,
             sourceDurationMs = PARTICLE_SOURCE_DURATION_MS,
             trimStartMs = 0L,
-            trimEndMs = PARTICLE_DEFAULT_DURATION_MS,
+            trimEndMs = newParticleDurationMs(_projectState.value, start),
             particles = ParticleEmitterConfig(type = type, seed = newParticleSeed())
         )
         commitMutation { st ->
-            val existing = particleTargetTrackId(st)
+            val existing = freeParticleTrackId(st, item.startMs, item.startMs + item.trimEndMs)
             val tracks = if (existing != null) st.overlayTracks
             else st.overlayTracks + OverlayTrack(name = "Camada ${st.overlayTracks.size + 1}")
             val targetId = existing ?: tracks.last().id
@@ -4252,6 +4483,38 @@ class DesktopEditorController(
         lastParticleType = type
         cancelParticleTargetPick()
         _activeTool.value = DesktopToolTab.PARTICLES
+        prefetchParticleHands()
+    }
+
+    /**
+     * A new emitter is usually followed by "Clique na mão ou objeto": the hand worker starts now and the frame on screen
+     * is searched in the background, so pick mode shows its hands at once instead of about a second later. Skipped while
+     * another AI job runs (pick mode waits for it too).
+     */
+    private fun prefetchParticleHands() {
+        val st = _projectState.value
+        if (st.isPlaying || activeAiJob?.isActive == true) return
+        val targets = visibleMediaAt(st, st.playheadMs).take(MAX_HAND_DETECT_LAYERS)
+        if (targets.isEmpty()) return
+        handPrefetchJob?.cancel()
+        handPrefetchJob = scope.launch {
+            for (m in targets) {
+                if (synchronized(handDetectCache) { handDetectCache.containsKey(handDetectKey(m)) }) continue
+                val file = DesktopMediaEngine.resolveLocalFile(m.uri)
+                if (!file.exists()) continue
+                // The pick overlay maps the hands through the frame size, as after a search of its own.
+                withContext(Dispatchers.IO) { frameSizeOf(m.uri, m.isVideo, m.sourceMs) }
+                val res = try {
+                    particleTracker.detectHands(file.absolutePath, m.isVideo, m.sourceMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    continue
+                }
+                val hands = res.getOrNull()?.filter { it.landmarksUv.size >= HandTrackMath.LANDMARK_COUNT * 2 } ?: continue
+                synchronized(handDetectCache) { handDetectCache[handDetectKey(m)] = hands }
+            }
+        }
     }
 
     /** Selects emitter [itemId]; with [revealAtPlayhead] the playhead jumps to its start when it is outside the layer. */
@@ -4332,6 +4595,7 @@ class DesktopEditorController(
         val cfg = item.particles ?: return
         if (cfg.tracking == null) return
         if (_particleTrack.value.isTracking && _particleTrack.value.emitterId == item.id) cancelParticleTracking(notify = false)
+        dropQueuedParticleTrack(item.id)
         val (w, h) = projectCanvasSize(st)
         fun spotAt(localMs: Long): Pair<Float, Float> {
             val pose = ParticleTrackResolver.emitterPoseAt(st, item, cfg, localMs, w, h, pixelSnap = true)
@@ -4424,7 +4688,13 @@ class DesktopEditorController(
     /** A different project: no pick mode, hand results or tracking job of the previous one may survive. */
     private fun resetParticleSession() {
         cancelParticleTargetPick()
+        synchronized(aiSlotLock) {
+            queuedTracks.clear()
+            _particleTrackQueue.value = emptyList()
+        }
         cancelParticleTracking(notify = false)
+        handPrefetchJob?.cancel()
+        handPrefetchJob = null
         particlePathCache = null
         pickAlphaMaps.clear()
         synchronized(handDetectCache) { handDetectCache.clear() }
@@ -4640,6 +4910,11 @@ class DesktopEditorController(
             )
             return
         }
+        // A background search of this frame (new emitter) may be about to fill the cache: wait for it, not twice the work.
+        handPrefetchJob?.takeIf { it.isActive }?.let { pending ->
+            _particleHands.value = ParticleHandDetectUiState(searching = true, projectTimeMs = req.projectTimeMs)
+            pending.join()
+        }
         val cached = synchronized(handDetectCache) { req.targets.map { handDetectCache[handDetectKey(it)] } }
         if (cached.none { it == null }) {
             publishDetectedHands(req, cached.map { it.orEmpty() }, error = null)
@@ -4700,7 +4975,8 @@ class DesktopEditorController(
             message = when {
                 found.isNotEmpty() -> null
                 error != null -> error
-                else -> "Nenhuma mão neste quadro. Clique no objeto que a partícula vai seguir."
+                // The search can miss a small hand: the click still finds it (a closer look around the click).
+                else -> NO_HAND_FOUND_MESSAGE
             }
         )
     }
@@ -4781,7 +5057,7 @@ class DesktopEditorController(
                 }
             } else {
                 val d = hypot(h.palmX - canvasX, h.palmY - canvasY)
-                if (d <= PALM_HOVER_FRACTION * h.sizePx && d < bestDist) {
+                if (d <= HandTrackMath.PALM_CENTER_SNAP * h.sizePx && d < bestDist) {
                     bestDist = d
                     best = ParticleHandHover(i, ParticleAnchor.PALM_CENTER, h.palmX, h.palmY)
                 }
@@ -4798,28 +5074,51 @@ class DesktopEditorController(
         } else {
             st.mainClips.firstOrNull { it.id == picked.clipId }?.kind == MediaKind.VIDEO
         }
+        val emitter = findOverlay(st, emitterId)?.second
+        val (rangeStart, rangeEnd) = if (isVideo && emitter != null) {
+            particleTrackSourceRange(st, emitter, picked)
+        } else {
+            minOf(picked.trimStartMs, picked.trimEndMs) to maxOf(picked.trimStartMs, picked.trimEndMs)
+        }
         val req = ParticleTrackRequest(
             sourceFilePath = DesktopMediaEngine.resolveLocalFile(picked.uri).absolutePath,
             isVideo = isVideo,
             targetClipId = picked.clipId,
             targetUri = picked.uri,
             targetIsOverlay = picked.isOverlay,
-            rangeStartMs = minOf(picked.trimStartMs, picked.trimEndMs),
-            rangeEndMs = maxOf(picked.trimStartMs, picked.trimEndMs),
+            rangeStartMs = rangeStart,
+            rangeEndMs = rangeEnd,
             seedSourceMs = picked.sourceTimeMs,
             seedU = picked.sourceU,
             seedV = picked.sourceV,
             modeHint = hint
         )
+        synchronized(aiSlotLock) {
+            val running = _particleTrack.value
+            if (particleTrackJob?.isActive == true && running.isTracking && running.emitterId != null && running.emitterId != emitterId) {
+                // Another emitter's track is running: this one waits for it instead of stopping it.
+                queuedTracks.removeAll { it.emitterId == emitterId }
+                queuedTracks += QueuedParticleTrack(emitterId, req, hint)
+                _particleTrackQueue.value = queuedTracks.map { it.emitterId }
+                notifyUser(TRACK_QUEUED)
+                return
+            }
+            dropQueuedParticleTrack(emitterId)
+            launchParticleTrack(emitterId, req, hint)
+        }
+    }
+
+    /** Starts the tracking job for [emitterId] in the shared AI slot (a running track of the same emitter is replaced). */
+    private fun launchParticleTrack(emitterId: String, req: ParticleTrackRequest, hint: ParticleTrackModeHint): Unit = synchronized(aiSlotLock) {
         val seq = ++particleTrackSeq
-        activeAiJob?.cancel()
+        particleTrackJob?.cancel()
         _particleTrack.value = ParticleTrackUiState(
             isTracking = true,
             progress = 0.02f,
             stage = if (hint == ParticleTrackModeHint.HAND) "Preparando o rastreamento da mão…" else "Preparando o rastreamento…",
             emitterId = emitterId
         )
-        val job = scope.launch {
+        val job = launchAiJob(AiFeature.PARTICLE_TRACK) {
             var settled = false
             try {
                 val res = try {
@@ -4849,11 +5148,57 @@ class DesktopEditorController(
                 if (!settled && seq == particleTrackSeq) {
                     _particleTrack.update { it.copy(isTracking = false, stage = "Cancelado") }
                 }
-                if (seq == particleTrackSeq) particleTrackJob = null
             }
         }
-        activeAiJob = job
-        if (job.isActive) particleTrackJob = job
+        particleTrackJob = job
+        job.invokeOnCompletion {
+            synchronized(aiSlotLock) { if (particleTrackJob === job) particleTrackJob = null }
+            // The next emitter in the queue starts once this job is over (finished, failed or cancelled by the user).
+            scope.launch { startNextQueuedParticleTrack() }
+        }
+        Unit
+    }
+
+    /** Starts the first queued track whose emitter is still in the project, when no track runs. */
+    private fun startNextQueuedParticleTrack() {
+        synchronized(aiSlotLock) {
+            if (particleTrackJob?.isActive == true) return
+            while (queuedTracks.isNotEmpty()) {
+                val next = queuedTracks.removeAt(0)
+                _particleTrackQueue.value = queuedTracks.map { it.emitterId }
+                if (findOverlay(_projectState.value, next.emitterId)?.second?.type != OverlayType.PARTICLES) continue
+                launchParticleTrack(next.emitterId, next.req, next.hint)
+                return
+            }
+        }
+    }
+
+    /** Takes [emitterId] out of the track queue (its "Tirar da fila", a new pick, its deletion). */
+    fun dropQueuedParticleTrack(emitterId: String) {
+        synchronized(aiSlotLock) {
+            if (queuedTracks.removeAll { it.emitterId == emitterId }) {
+                _particleTrackQueue.value = queuedTracks.map { it.emitterId }
+            }
+        }
+    }
+
+    /**
+     * Another AI feature takes the slot from a running track: the track and the queue stop, the emitter's panel says
+     * why and the status bar says so (it used to end without a word).
+     */
+    private fun interruptParticleTracking(): Unit = synchronized(aiSlotLock) {
+        val running = _particleTrack.value
+        val queued = queuedTracks.size
+        queuedTracks.clear()
+        _particleTrackQueue.value = emptyList()
+        particleTrackSeq++
+        val job = particleTrackJob
+        particleTrackJob = null
+        job?.cancel()
+        if (running.isTracking) {
+            _particleTrack.value = ParticleTrackUiState(emitterId = running.emitterId, lastError = TRACK_INTERRUPTED)
+            notifyUser(if (queued > 0) "Rastreamentos das partículas interrompidos: outra IA começou." else "Rastreamento da partícula interrompido: outra IA começou.")
+        }
     }
 
     /** Stores a finished track on emitter [emitterId] (the id captured at the click), wherever it is now. */
@@ -4898,12 +5243,14 @@ class DesktopEditorController(
 
     /** Stops the tracking job, if one is running ([notify]: say so in the status bar). */
     fun cancelParticleTracking(notify: Boolean = true) {
-        particleTrackSeq++
-        val job = particleTrackJob
-        particleTrackJob = null
-        if (job != null) {
-            job.cancel()
-            if (activeAiJob === job) activeAiJob = null
+        synchronized(aiSlotLock) {
+            particleTrackSeq++
+            val job = particleTrackJob
+            particleTrackJob = null
+            if (job != null) {
+                job.cancel()
+                if (activeAiJob === job) activeAiJob = null
+            }
         }
         val wasTracking = _particleTrack.value.isTracking
         _particleTrack.update { if (it.isTracking) it.copy(isTracking = false, stage = "Cancelado") else it }
@@ -4916,6 +5263,12 @@ class DesktopEditorController(
      * was stopped (the caller says so in its own message).
      */
     private fun cancelTrackOfRemovedEmitter(): Boolean {
+        synchronized(aiSlotLock) {
+            val st = _projectState.value
+            if (queuedTracks.removeAll { findOverlay(st, it.emitterId)?.second?.type != OverlayType.PARTICLES }) {
+                _particleTrackQueue.value = queuedTracks.map { it.emitterId }
+            }
+        }
         val job = _particleTrack.value
         val id = job.emitterId ?: return false
         if (!job.isTracking || findOverlay(_projectState.value, id)?.second?.type == OverlayType.PARTICLES) return false

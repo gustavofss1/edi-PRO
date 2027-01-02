@@ -66,6 +66,56 @@ internal class AnalysisFrame(
 }
 
 /** Integer pixel rectangle inside a frame. */
+/**
+ * Overlapping square tiles for a closer palm search on a frame whose long side is over [TILE_MIN_LONG_SIDE] px (none
+ * below): each at least 2 × the detector input, overlapping by a quarter, at most 6. Empty for small frames, where the
+ * whole-frame pass already sees a hand large enough.
+ */
+internal fun detectionTiles(frameW: Int, frameH: Int): List<PixelRect> {
+    if (max(frameW, frameH) <= TILE_MIN_LONG_SIDE || frameW <= 0 || frameH <= 0) return emptyList()
+    val short = min(frameW, frameH)
+    var side = max(2 * HandTrackMath.PALM_INPUT_SIZE, (0.6f * short).roundToInt()).coerceAtMost(short)
+    while (true) {
+        val step = max(1, (side * 0.75f).roundToInt())
+        fun starts(length: Int): List<Int> {
+            if (length <= side) return listOf(0)
+            val n = kotlin.math.ceil((length - side).toDouble() / step).toInt() + 1
+            return (0 until n).map { i -> if (i == n - 1) length - side else i * step }
+        }
+        val xs = starts(frameW)
+        val ys = starts(frameH)
+        if (xs.size * ys.size <= MAX_DETECTION_TILES || side >= short) {
+            return ys.flatMap { y -> xs.map { x -> PixelRect(x, y, side, side) } }
+        }
+        side = min(short, (side * 1.25f).roundToInt())
+    }
+}
+
+/** Frames up to this long side (px, 3 × the palm detector input) are searched whole only. */
+internal const val TILE_MIN_LONG_SIDE = 3 * 192
+internal const val MAX_DETECTION_TILES = 6
+
+/** Margin, as a fraction of the tile side, inside which a palm counts as touching a tile edge. */
+internal const val TILE_EDGE_MARGIN_FRACTION = 0.02f
+
+/**
+ * True when [palm] (frame-normalised) reaches an edge of [tile] that lies inside the frame: the hand goes on past the
+ * crop, so the detector saw only part of it, and the landmarks there make a false, smaller hand inside the real one.
+ * Tiles overlap by a quarter side, so a small palm cut by one tile is whole in its neighbour; big palms are found by the
+ * whole-frame pass. Edges on the frame border do not count (a hand leaving the picture is handled by the tracker).
+ */
+internal fun palmCutByTileEdge(palm: HandTrackMath.PalmDetection, tile: PixelRect, frameW: Int, frameH: Int): Boolean {
+    val margin = TILE_EDGE_MARGIN_FRACTION * min(tile.w, tile.h)
+    val x0 = palm.xMin * frameW
+    val x1 = palm.xMax * frameW
+    val y0 = palm.yMin * frameH
+    val y1 = palm.yMax * frameH
+    return (tile.x > 0 && x0 <= tile.x + margin) ||
+        (tile.x + tile.w < frameW && x1 >= tile.x + tile.w - margin) ||
+        (tile.y > 0 && y0 <= tile.y + margin) ||
+        (tile.y + tile.h < frameH && y1 >= tile.y + tile.h - margin)
+}
+
 internal class PixelRect(val x: Int, val y: Int, val w: Int, val h: Int) {
     fun coversFrame(frameW: Int, frameH: Int): Boolean = x <= 0 && y <= 0 && x + w >= frameW && y + h >= frameH
 
@@ -665,7 +715,12 @@ class DesktopParticleTrackEngine(
         val seedMs = (if (req.seedSourceMs >= 0L) req.seedSourceMs else start).coerceIn(start, end)
         val durSec = durMs / 1000.0
         val fps = min(req.maxFps.toDouble(), req.maxFrames.coerceAtLeast(1) / durSec).let { floor(it).toInt() }.coerceIn(1, 60)
-        val estimate = estimateFrames(req.sourceFile, durSec, fps)
+        val probedFps = runCatching { DesktopMediaEngine.probeMedia(req.sourceFile).fps.toDouble() }.getOrDefault(30.0).coerceIn(1.0, 240.0)
+        val estimate = estimateFrames(durSec, probedFps, fps)
+        // Shortest gap between two analysed frames (exact times): the source frame interval wherever consecutive frames
+        // were kept (always around the clicked frame); the probed rate when none were.
+        var prevExactMs = Double.NaN
+        var minGapMs = Double.MAX_VALUE
 
         val forward = ArrayList<RawTrackSample>()
         val backward = ArrayList<RawTrackSample>()
@@ -691,7 +746,12 @@ class DesktopParticleTrackEngine(
                     fun nextInRange(): AnalysisFrame? {
                         while (true) {
                             val f = stream.next() ?: return null
-                            if (f.timeMs <= end) return f
+                            if (f.timeMs <= end) {
+                                val gap = f.exactMs - prevExactMs
+                                if (gap > 0.5 && gap < minGapMs) minGapMs = gap
+                                prevExactMs = f.exactMs
+                                return f
+                            }
                         }
                     }
                     fun spillFrame(f: AnalysisFrame) = (spill ?: newSpill().also { s -> spill = s }).append(f)
@@ -764,7 +824,9 @@ class DesktopParticleTrackEngine(
                 }
             }
             onProgress(0.96f, "Suavizando o trajeto…")
-            val data = buildData(req, s, backward, forward, frameW, frameH)
+            val probedFrameMs = 1000.0 / probedFps
+            val frameMs = if (minGapMs <= probedFrameMs * 1.25) minGapMs else probedFrameMs
+            val data = buildData(req, s, backward, forward, frameW, frameH).copy(sourceFrameMs = frameMs.toFloat())
             val found = 1 + forward.count { !it.lost } + backward.count { !it.lost }
             onProgress(1f, "Rastreamento pronto")
             return TrackResult(data, foundFrames = found, totalFrames = 1 + forward.size + backward.size)
@@ -791,8 +853,7 @@ class DesktopParticleTrackEngine(
         }
     }
 
-    private fun estimateFrames(file: File, durSec: Double, fps: Int): Int {
-        val srcFps = runCatching { DesktopMediaEngine.probeMedia(file).fps.toDouble() }.getOrDefault(30.0).coerceIn(1.0, 240.0)
+    private fun estimateFrames(durSec: Double, srcFps: Double, fps: Int): Int {
         val skip = ceil(0.85 * srcFps / fps - 1e-9).toInt().coerceAtLeast(1)
         return (durSec * srcFps / skip).roundToInt().coerceAtLeast(1)
     }
@@ -855,7 +916,7 @@ class DesktopParticleTrackEngine(
                 var localX = 0f
                 var localY = 0f
                 if (anchor == ParticleAnchor.POINT) {
-                    if (hypot(sx - hf.centerX, sy - hf.centerY) <= PALM_CENTER_SNAP * hf.size) {
+                    if (hypot(sx - hf.centerX, sy - hf.centerY) <= HandTrackMath.PALM_CENTER_SNAP * hf.size) {
                         anchor = ParticleAnchor.PALM_CENTER
                     } else {
                         val local = HandTrackMath.toHandLocal(hf, sx, sy)
@@ -923,9 +984,23 @@ class DesktopParticleTrackEngine(
             .firstNotNullOfOrNull { hands.landmarksForPalm(frame, it) }
     }
 
-    /** Every hand in the frame (palm detector on the whole frame + landmarks), at most [MAX_HANDS], duplicates removed. */
+    /**
+     * Every hand in the frame (palm detector + landmarks), at most [MAX_HANDS], duplicates removed. The palm detector sees
+     * the whole frame at 192 px, where a small hand is a few pixels: with fewer than two hands found on a big frame,
+     * overlapping tiles ([detectionTiles]) take a closer look, and palms found twice are merged by their boxes. A tile palm
+     * cut by the tile edge is skipped ([palmCutByTileEdge]): it would add a second, partial hand inside a real one.
+     */
     private fun findAllHands(hands: DesktopHandModels, frame: AnalysisFrame): List<FoundHand> {
-        val palms = hands.detectPalms(frame).sortedByDescending { it.score }
+        val found = ArrayList(hands.detectPalms(frame))
+        if (found.size < 2) {
+            for (tile in detectionTiles(frame.width, frame.height)) {
+                for (p in hands.detectPalms(frame, tile)) {
+                    if (palmCutByTileEdge(p, tile, frame.width, frame.height)) continue
+                    if (found.none { palmIou(it, p) > DUPLICATE_HAND_IOU }) found += p
+                }
+            }
+        }
+        val palms = found.sortedByDescending { it.score }
         val out = ArrayList<FoundHand>()
         val boxes = ArrayList<FloatArray>()
         for (p in palms) {
@@ -938,6 +1013,9 @@ class DesktopParticleTrackEngine(
         }
         return out
     }
+
+    private fun palmIou(a: HandTrackMath.PalmDetection, b: HandTrackMath.PalmDetection): Float =
+        boxIou(floatArrayOf(a.xMin, a.yMin, a.xMax, a.yMax), floatArrayOf(b.xMin, b.yMin, b.xMax, b.yMax))
 
     private fun landmarkBox(points: FloatArray): FloatArray {
         var x0 = Float.MAX_VALUE
@@ -1028,14 +1106,22 @@ class DesktopParticleTrackEngine(
             lastTimeMs = frame.timeMs
             lostFrames = 0
             val (x, y) = HandTrackMath.anchorPosition(px, anchor, localX, localY)
+            if (HandTrackMath.anchorClippedAtBorder(px, frame.width, frame.height, x, y, hand.size)) {
+                // The hand is leaving (or entering) the picture: the landmarks still follow it, but the point is
+                // extrapolated, so the frame counts as lost and the point stays where it was last fully in frame.
+                return lastSample.copy(sourceTimeMs = frame.timeMs, confidence = 0f, lost = true)
+            }
             lastSample = RawTrackSample(frame.timeMs, x, y, hand.size, hand.angleDeg, found.presence.coerceIn(0f, 1f))
             return lastSample
         }
 
-        /** Every frame for the first second lost, then less often (the palm detector is the costly part). */
+        /**
+         * Every frame for the first three seconds lost (a hand that left on one side is picked up at once when it comes
+         * back, on any side), then less often (the palm detector is the costly part).
+         */
         private fun shouldSearch(): Boolean = when {
-            lostFrames < 30 -> true
-            lostFrames < 90 -> lostFrames % 3 == 0
+            lostFrames < 90 -> true
+            lostFrames < 270 -> lostFrames % 2 == 0
             else -> lostFrames % 6 == 0
         }
 
@@ -1250,8 +1336,6 @@ class DesktopParticleTrackEngine(
         /** Shown when FFmpeg cannot decode the range (its own English detail goes to the log). */
         internal const val VIDEO_READ_FAILED = "Não foi possível ler este vídeo. O arquivo pode estar danificado ou num formato sem suporte."
 
-        /** A click within this fraction of the hand size from the palm centre sticks to the palm centre. */
-        private const val PALM_CENTER_SNAP = 0.25f
         /**
          * Without a HAND hint, a click counts as on the hand within this fraction of the hand size from the outline of its
          * landmarks (the skin reaches about 0.1 past the joints, the rest is "next to it"), and at least within

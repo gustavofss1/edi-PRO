@@ -5,7 +5,8 @@ package com.edipro.videoeditor.ai
  *
  * Every new analysis writes a new folder and old ones used to stay forever; a whole-clip analysis can take hundreds of
  * MB. The platforms list the folders, ask [selectForDeletion] which ones to remove and delete them:
- * - folders without any depth frame (crashed or cancelled analyses) once they are older than [STALE_INCOMPLETE_MS];
+ * - folders without any depth frame, or cut short ([Entry.interrupted]: crashed, cancelled or killed analyses), once
+ *   they are older than [STALE_INCOMPLETE_MS];
  * - then, while the cache is above its budget, the least recently used folders, except the ones used in the last
  *   [KEEP_RECENT_MS] (the renderer refreshes a folder's time when it reads from it) and the protected ones.
  *
@@ -29,6 +30,12 @@ object RelightCachePolicy {
     /** Name of the scratch folder an analysis extracts its source frames into. */
     const val TEMP_FOLDER_NAME = "_tmp_src"
 
+    /**
+     * Empty file a video analysis writes into its folder when it finishes. A folder that still has its scratch folder
+     * but no marker was cut short (cancelled, or the process was killed) even when it holds a few depth frames.
+     */
+    const val COMPLETE_MARKER_NAME = ".complete"
+
     /** Depth frames are named `depth_*.png` (`depth_photo.png`, `depth_00042.png`). */
     fun isDepthFrameName(name: String): Boolean = name.startsWith("depth_") && name.endsWith(".png")
 
@@ -36,7 +43,9 @@ object RelightCachePolicy {
         val name: String,
         val sizeBytes: Long,
         val lastUsedMs: Long,
-        val hasDepthFrames: Boolean
+        val hasDepthFrames: Boolean,
+        /** Cut short: scratch frames left and no [COMPLETE_MARKER_NAME]; removed like a folder without depth frames. */
+        val interrupted: Boolean = false
     )
 
     /** Names of the folders to delete, oldest first. [protectedNames] (e.g. the folder being written) are kept. */
@@ -56,7 +65,7 @@ object RelightCachePolicy {
                 total += e.sizeBytes
                 continue
             }
-            if (!e.hasDepthFrames) {
+            if (!e.hasDepthFrames || e.interrupted) {
                 if (nowMs - e.lastUsedMs > staleIncompleteMs) doomed.add(e.name) else total += e.sizeBytes
                 continue
             }

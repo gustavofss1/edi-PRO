@@ -10,7 +10,12 @@ import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
 import java.io.FileInputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JFileChooser
 import javax.swing.filechooser.FileNameExtensionFilter
 
@@ -42,15 +47,32 @@ object DesktopPaths {
     val updatesDir: File by lazy { File(cacheDir, "updates").apply { mkdirs() } }
 
     val videosExportDir: File by lazy {
-        val ptVideos = File(homeDir, "Vídeos")
-        val enVideos = File(homeDir, "Videos")
-        val base = when {
-            ptVideos.exists() && ptVideos.isDirectory -> ptVideos
-            enVideos.exists() && enVideos.isDirectory -> enVideos
-            else -> ptVideos.apply { mkdirs() }
-        }
-        File(base, "EdiPRO").apply { mkdirs() }
+        File(videosDirIn(homeDir, ::fileNamesCanHold).apply { mkdirs() }, "EdiPRO").apply { mkdirs() }
     }
+
+    /**
+     * The user's videos folder in [home]: "Vídeos" or "Videos", whichever exists, else a new "Vídeos" — or "Videos"
+     * when file names cannot carry the "í" (the JVM names files in the locale's charset: under the C/POSIX locale
+     * "Vídeos" would be created as "V?deos").
+     */
+    internal fun videosDirIn(home: File, canHold: (String) -> Boolean): File {
+        val pt = "Vídeos"
+        val ptVideos = File(home, pt)
+        val enVideos = File(home, "Videos")
+        val ptUsable = canHold(pt)
+        return when {
+            ptUsable && ptVideos.isDirectory -> ptVideos
+            enVideos.isDirectory -> enVideos
+            ptUsable -> ptVideos
+            else -> enVideos
+        }
+    }
+
+    /** True when [name] survives the charset the JVM uses for file names (sun.jnu.encoding). */
+    fun fileNamesCanHold(name: String): Boolean = runCatching {
+        val enc = System.getProperty("sun.jnu.encoding")?.takeIf { it.isNotBlank() } ?: return@runCatching true
+        java.nio.charset.Charset.forName(enc).newEncoder().canEncode(name)
+    }.getOrDefault(true)
 }
 
 object DesktopAppVersion {
@@ -251,8 +273,11 @@ object ZorinFileDialogs {
             }
             val result = if (saveMode) chooser.showSaveDialog(null) else chooser.showOpenDialog(null)
             if (result == JFileChooser.APPROVE_OPTION) chooser.selectedFile else null
-        }.getOrElse {
+        }.getOrElse { error ->
+            System.err.println("[EdiPRO] JFileChooser falhou, usando o diálogo do sistema: $error")
             val fd = FileDialog(null as Frame?, title, if (saveMode) FileDialog.SAVE else FileDialog.LOAD)
+            // Same starting folder as the other dialogs (the export folder when saving).
+            (initialDir ?: File(System.getProperty("user.home") ?: ".")).takeIf { it.isDirectory }?.let { fd.directory = it.absolutePath }
             if (suggestedName != null) fd.file = suggestedName
             fd.isVisible = true
             val dir = fd.directory
@@ -273,22 +298,47 @@ class DesktopProjectRepository(
         if (!projectsDir.exists()) projectsDir.mkdirs()
     }
 
+    private companion object {
+        /** One lock per project file, shared by every repository instance. */
+        val SAVE_LOCKS = ConcurrentHashMap<String, Any>()
+        /** Order ([SAVE_ORDER]) of the save that last wrote each project file. */
+        val LAST_WRITTEN = ConcurrentHashMap<String, Long>()
+        val SAVE_ORDER = AtomicLong(0L)
+    }
+
     private fun fileFor(projectId: String): File =
         File(projectsDir, "${projectId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.json")
 
     fun mediaDirFor(projectId: String): File =
         File(projectsDir, "${projectId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_media").apply { mkdirs() }
 
+    /**
+     * Writes the project atomically: the JSON goes to a temporary file of its own and replaces the project file in one
+     * move, so a reader (the project list, another save, a crash) never sees it missing or half written. Saves of one
+     * project are serialised across every repository on the folder, and a save that started before another one that
+     * already wrote does not overwrite the newer state.
+     */
     fun saveProject(state: ProjectState): SavedProjectSummary {
+        val order = SAVE_ORDER.incrementAndGet()
         val stamped = state.copy(updatedAtMs = System.currentTimeMillis())
         val json = ProjectSerializer.toJsonString(stamped)
         val target = fileFor(stamped.projectId)
-        val tmp = File(projectsDir, "${target.name}.tmp")
-        tmp.writeText(json, Charsets.UTF_8)
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
+        val key = target.absolutePath
+        synchronized(SAVE_LOCKS.computeIfAbsent(key) { Any() }) {
+            if ((LAST_WRITTEN[key] ?: Long.MIN_VALUE) > order) return ProjectSerializer.summarize(stamped)
+            projectsDir.mkdirs()
+            val tmp = File.createTempFile("${target.name}.", ".tmp", projectsDir)
+            try {
+                tmp.writeText(json, Charsets.UTF_8)
+                try {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                LAST_WRITTEN[key] = order
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
         }
         return ProjectSerializer.summarize(stamped)
     }

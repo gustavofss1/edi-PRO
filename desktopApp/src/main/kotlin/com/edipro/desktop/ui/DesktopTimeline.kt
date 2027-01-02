@@ -539,12 +539,13 @@ fun DesktopTimeline(
                                                 if (item.blendMode != BlendModeType.NORMAL) append("◈ ")
                                                 if (item.type == OverlayType.TEXT) append("T ")
                                                 if (item.type == OverlayType.PARTICLES) {
-                                                    append("✺ ")
+                                                    // A plain star: the old sparkle glyph read as a dot at this size.
+                                                    append("★ ")
                                                     if (item.particles?.isTracked() == true) append("◎ ")
                                                     if (item.particles?.light?.enabled == true) append("LUZ ")
                                                 }
                                             }
-                                            // Badges in a quieter ink, so "✺ ◎ LUZ" never reads as part of the name.
+                                            // Badges in a quieter ink, so "★ ◎ LUZ" never reads as part of the name.
                                             Text(
                                                 text = buildAnnotatedString {
                                                     withStyle(SpanStyle(color = ink.copy(alpha = 0.6f), fontWeight = FontWeight.SemiBold)) { append(prefix) }

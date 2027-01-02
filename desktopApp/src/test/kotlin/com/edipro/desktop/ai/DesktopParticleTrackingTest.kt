@@ -1,6 +1,7 @@
 package com.edipro.desktop.ai
 
 import com.edipro.desktop.media.DesktopMediaEngine
+import com.edipro.videoeditor.ai.HandTrackMath
 import com.edipro.videoeditor.model.ParticleAnchor
 import com.edipro.videoeditor.model.ParticleTrackData
 import com.edipro.videoeditor.model.ParticleTrackMode
@@ -19,8 +20,10 @@ import java.io.File
 import java.nio.file.Files
 import javax.imageio.ImageIO
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -343,6 +346,8 @@ class DesktopParticleTrackingTest {
         assertTrue("tempos dentro do trecho: ${times.first()}..${times.last()}", times.first() >= 0L && times.last() <= 3_000L)
         val seed = data.points.single { it.confidence == 1f }
         assertEquals(500L, seed.sourceTimeMs)
+        // The real frame interval is stored, so the editor can read the track on the frame it shows.
+        assertEquals(1000f / 30f, data.sourceFrameMs, 0.01f)
 
         val good = data.points.count { p ->
             val ex = 70f + 150f * p.sourceTimeMs / 1000f
@@ -494,6 +499,55 @@ class DesktopParticleTrackingTest {
         assertTrue(stages.any { it.startsWith("Rastreando mão… ") && it.endsWith("/75") })
     }
 
+    /**
+     * E2E-5: a hand sliding out of the picture used to keep a confident track that drifted past the border (the emitter
+     * then waited outside the canvas). Border frames now count as lost and the point waits where the fingertip was
+     * last fully in frame.
+     */
+    @Test
+    fun aHandLeavingThePictureWaitsInsideTheFrame() = runBlocking {
+        val photo = resourceFile("hands/pointing_up.jpg")
+        val clip = File(tmp, "hand_exit.mp4")
+        // The photo (286x300) slides right 260 px/s: the index tip reaches the right border at about 1.2 s.
+        ffmpeg(
+            "-f", "lavfi", "-i", "color=c=0x7a7a78:s=640x360:r=30:d=2.5",
+            "-loop", "1", "-framerate", "30", "-i", photo.absolutePath,
+            "-filter_complex", "[1:v]scale=286:300,setsar=1[h];[0:v][h]overlay=x='180+260*t':y=30:eval=frame:shortest=1,format=yuv420p",
+            "-t", "2.5", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-g", "30", clip.absolutePath
+        )
+        val found = engine.detectHands(clip, isVideo = true, sourceMs = 300L) { _, _ -> }.getOrThrow()
+        assertEquals(1, found.hands.size)
+        val tipX = found.hands[0].landmarksUv[2 * 8] * found.frameWidth
+        val tipY = found.hands[0].landmarksUv[2 * 8 + 1] * found.frameHeight
+        val result = engine.track(
+            DesktopParticleTrackEngine.TrackRequest(
+                sourceFile = clip,
+                isVideo = true,
+                rangeStartMs = 0L,
+                rangeEndMs = 2_500L,
+                seedSourceMs = 300L,
+                seedU = tipX / 640f,
+                seedV = tipY / 360f,
+                targetClipId = "clip-hand"
+            )
+        ) { _, _ -> }.getOrThrow()
+        val data = result.data
+        assertEquals(ParticleAnchor.INDEX_TIP, data.anchor)
+        fun trueX(ms: Long) = tipX + 260f * (ms - 300L) / 1000f
+        // Every point stays in the frame, and every point the track trusts is on the real fingertip.
+        for (p in data.points) {
+            assertTrue("ponto fora do quadro em ${p.sourceTimeMs} ms: (${p.x * 640f}, ${p.y * 360f})", p.x in 0f..1f && p.y in 0f..1f)
+            if (p.confidence > 0f) {
+                val err = hypot(p.x * 640f - trueX(p.sourceTimeMs), p.y * 360f - tipY)
+                assertTrue("erro $err px com confiança ${p.confidence} em ${p.sourceTimeMs} ms", err < 0.04f * 640f)
+            }
+        }
+        // After the hand left, the emitter waits near where the fingertip went out (right border, its height).
+        val last = data.points.last()
+        assertEquals("a mão saiu: ${data.points.takeLast(3)}", 0f, last.confidence, 0f)
+        assertTrue("espera em (${last.x * 640f}, ${last.y * 360f})", last.x * 640f > 640f - 0.12f * 640f && abs(last.y * 360f - tipY) < 0.05f * 360f)
+    }
+
     @Test
     fun aClickOnAPhotoGivesOneHandSample() = runBlocking {
         val photo = resourceFile("hands/pointing_up.jpg")
@@ -613,6 +667,71 @@ class DesktopParticleTrackingTest {
         val noHands = engine.detectHands(whiteBoxClip(), isVideo = true, sourceMs = 1_000L) { _, _ -> }.getOrThrow()
         assertTrue(noHands.hands.isEmpty())
         assertEquals(640, noHands.frameWidth)
+    }
+
+    /**
+     * E2E-4: two small hands in a big frame (about 75 px tall on 960x540) were missed by the whole-frame palm pass
+     * (192 px input: a few pixels per hand). The closer look over tiles finds both.
+     */
+    @Test
+    fun detectHandsFindsSmallHandsInABigFrame() = runBlocking {
+        val hand = ImageIO.read(resourceFile("hands/pointing_up.jpg"))
+        val frame = BufferedImage(960, 540, BufferedImage.TYPE_INT_RGB)
+        val g = frame.createGraphics()
+        g.color = java.awt.Color(122, 122, 120)
+        g.fillRect(0, 0, 960, 540)
+        g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        g.drawImage(hand, 140, 330, 72, 76, null)
+        g.drawImage(hand, 760, 110, 72, 76, null)
+        g.dispose()
+        val file = File(tmp, "small_hands.png").also { ImageIO.write(frame, "png", it) }
+        val found = engine.detectHands(file, isVideo = false, sourceMs = 0L) { _, _ -> }.getOrThrow()
+        assertEquals(960, found.frameWidth)
+        val tips = found.hands.map { it.landmarksUv[16] * 960f to it.landmarksUv[17] * 540f }.sortedBy { it.first }
+        assertEquals("mãos achadas: $tips", 2, tips.size)
+        // Index tips of the photo (170.65, 73.76) scaled into each copy.
+        assertEquals(140f + 170.65f * 72f / 358f, tips[0].first, 4f)
+        assertEquals(330f + 73.76f * 76f / 376f, tips[0].second, 4f)
+        assertEquals(760f + 170.65f * 72f / 358f, tips[1].first, 4f)
+        assertEquals(110f + 73.76f * 76f / 376f, tips[1].second, 4f)
+    }
+
+    /**
+     * A tile that cuts a big hand sees part of it as a small palm (score 0.54 at (323,187)-(374,238) on the hand-exit clip,
+     * tile 0..360), and its landmarks made a second hand inside the real one. Palms touching an inner tile edge are skipped;
+     * palms on the frame border and palms well inside the tile are kept.
+     */
+    @Test
+    fun tilePalmsCutByTheTileEdgeAreSkipped() {
+        fun palm(x0: Float, y0: Float, x1: Float, y1: Float) =
+            HandTrackMath.PalmDetection(0.9f, x0 / 640f, y0 / 360f, x1 / 640f, y1 / 360f, FloatArray(14))
+        val left = PixelRect(0, 0, 360, 360)
+        val middle = PixelRect(270, 0, 360, 360)
+        val right = PixelRect(280, 0, 360, 360)
+        assertTrue(palmCutByTileEdge(palm(323f, 187f, 374f, 238f), left, 640, 360))
+        assertTrue(palmCutByTileEdge(palm(300f, 150f, 356f, 200f), left, 640, 360))
+        assertTrue(palmCutByTileEdge(palm(272f, 150f, 330f, 200f), middle, 640, 360))
+        assertFalse(palmCutByTileEdge(palm(338f, 170f, 424f, 255f), middle, 640, 360))
+        assertFalse(palmCutByTileEdge(palm(0f, 150f, 50f, 200f), left, 640, 360))
+        assertFalse(palmCutByTileEdge(palm(590f, 310f, 640f, 360f), right, 640, 360))
+    }
+
+    @Test
+    fun detectionTilesCoverBigFramesOnly() {
+        assertTrue(detectionTiles(576, 324).isEmpty())
+        assertTrue(detectionTiles(358, 376).isEmpty())
+        for ((w, h) in listOf(960 to 540, 540 to 960, 960 to 960, 1920 to 1080)) {
+            val tiles = detectionTiles(w, h)
+            assertTrue("$w x $h: ${tiles.size} recortes", tiles.size in 2..MAX_DETECTION_TILES)
+            for (t in tiles) {
+                assertTrue("recorte dentro do quadro", t.x >= 0 && t.y >= 0 && t.x + t.w <= w && t.y + t.h <= h)
+                assertTrue("recorte de ${t.w} px", t.w >= 384 || t.w == min(w, h))
+            }
+            // Every pixel is in a tile, and neighbours overlap.
+            for (y in 0 until h step 7) for (x in 0 until w step 7) {
+                assertTrue("($x, $y) de $w x $h", tiles.any { x >= it.x && x < it.x + it.w && y >= it.y && y < it.y + it.h })
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------------------------

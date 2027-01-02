@@ -352,9 +352,17 @@ fun DesktopPreviewViewport(
                 val selectedOverlayPair = state.selectedOverlayItem()
                 if (selectedOverlayPair != null && activeTool != DesktopToolTab.RELIGHT && !pick.active) {
                     val (selTrack, selOverlay) = selectedOverlayPair
+                    // A selected emitter sits where its pill would: the pill takes the frame corner away from it, and
+                    // a small frame gets the icon only (the label alone was wider than a 9:16 frame at 1366x720).
+                    val emitterUv = if (selOverlay.type == OverlayType.PARTICLES && geometry.isUsable) {
+                        controller.particleEmitterHandles(geometry.canvasW, geometry.canvasH, overlayState)
+                            .firstOrNull { it.itemId == selOverlay.id }
+                            ?.let { Offset(it.x / geometry.canvasW, it.y / geometry.canvasH) }
+                    } else null
+                    val compactDelete = with(LocalDensity.current) { viewportSize.width.toDp() } < DELETE_PILL_FULL_MIN_FRAME_DP.dp
                     Row(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
+                            .align(deletePillCorner(emitterUv))
                             .padding(10.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(ZorinColors.AccentRed.copy(alpha = 0.92f))
@@ -370,12 +378,14 @@ fun DesktopPreviewViewport(
                             tint = Color.White,
                             modifier = Modifier.size(13.dp)
                         )
-                        Text(
-                            text = "Excluir ${controller.overlayItemKindLabel(selOverlay)}",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        if (!compactDelete) {
+                            Text(
+                                text = "Excluir ${controller.overlayItemKindLabel(selOverlay)}",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
 
@@ -449,7 +459,10 @@ fun DesktopPreviewViewport(
                 } else emptyList()
                 PillOverFrame(frame = frameRect, bounds = stageBounds, preferBottom = !pick.active, avoid = zoomPill, keepClear = keepClear) {
                     if (pick.active) {
-                        ParticlePickHintPill(controller, pick, handsUi)
+                        ParticlePickHintPill(
+                            controller, pick, handsUi,
+                            queuedBehindTrack = particleJob.isTracking && particleJob.emitterId != pick.itemId
+                        )
                     } else {
                         ParticleTrackingPill(particleJob, onCancel = { controller.cancelParticleTracking() })
                     }
@@ -614,6 +627,25 @@ private data class PreviewRenderRequest(val key: Any, val state: ProjectState, v
 /** The pick click that started a tracking job: where the particle will stick (canvas 0..1) at project time [timeMs]. */
 private data class TrackSeed(val emitterId: String, val nx: Float, val ny: Float, val timeMs: Long)
 
+/** Frames narrower than this (dp) show the delete pill as an icon only. */
+internal const val DELETE_PILL_FULL_MIN_FRAME_DP = 300
+
+/**
+ * Corner of the frame for the delete pill, away from the selected emitter at [emitterUv] (0..1 of the canvas): the
+ * top right as before, the bottom when the emitter is in the top part, the left when it is on the right half.
+ */
+internal fun deletePillCorner(emitterUv: Offset?): Alignment {
+    if (emitterUv == null) return Alignment.TopEnd
+    val nearTop = emitterUv.y < 0.35f
+    val onRight = emitterUv.x > 0.5f
+    return when {
+        nearTop && onRight -> Alignment.BottomStart
+        nearTop -> Alignment.BottomEnd
+        onRight -> Alignment.TopStart
+        else -> Alignment.TopEnd
+    }
+}
+
 @Composable
 private fun TransportIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, description: String, onClick: () -> Unit) {
     Box(
@@ -629,10 +661,13 @@ private fun TransportIcon(icon: androidx.compose.ui.graphics.vector.ImageVector,
 
 /**
  * Long side (px) the preview frame is rendered at: 420 px while playing; when paused 560 px at 100 % zoom (or less), then
- * the next 160-px step that covers the zoomed size, up to 1920 px.
+ * the next 160-px step that covers the zoomed size, up to [PREVIEW_MAX_TIER] px (sharp up to about 2.3× zoom; past it
+ * the frame is enlarged: a paused frame at 1920 px cost two to three times as much, on every scrub step and edit).
  */
 internal fun previewDetailTier(isPlaying: Boolean, zoom: Float): Int {
     if (isPlaying) return 420
     val extraSteps = (560f * zoom.coerceAtLeast(1f) - 560f) / 160f
-    return (560 + kotlin.math.ceil(extraSteps - 0.001f).toInt().coerceAtLeast(0) * 160).coerceIn(560, 1920)
+    return (560 + kotlin.math.ceil(extraSteps - 0.001f).toInt().coerceAtLeast(0) * 160).coerceIn(560, PREVIEW_MAX_TIER)
 }
+
+internal const val PREVIEW_MAX_TIER = 1280

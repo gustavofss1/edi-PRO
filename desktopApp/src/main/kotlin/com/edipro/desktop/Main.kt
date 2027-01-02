@@ -19,6 +19,7 @@ import com.edipro.desktop.ui.DesktopProjectsHomeScreen
 import com.edipro.desktop.ui.DesktopStudioScreen
 import com.edipro.desktop.ui.DesktopTextInputFocus
 import com.edipro.desktop.ui.ZorinStudioTheme
+import com.edipro.desktop.ui.handlePlaybackSpace
 import java.awt.datatransfer.DataFlavor
 import java.awt.dnd.DnDConstants
 import java.awt.dnd.DropTarget
@@ -81,6 +82,13 @@ fun main(args: Array<String>) {
             },
             title = windowTitle,
             state = windowState,
+            onPreviewKeyEvent = { event ->
+                handlePlaybackSpace(
+                    event,
+                    editorActive = screenMode == DesktopScreenMode.EDITOR,
+                    textInputFocused = DesktopTextInputFocus.isTextInputFocused
+                ) { controller.togglePlayback() }
+            },
             onKeyEvent = { event ->
                 if (screenMode != DesktopScreenMode.EDITOR || event.type != KeyEventType.KeyDown) {
                     false
@@ -92,9 +100,7 @@ fun main(args: Array<String>) {
                     false
                 } else {
                     when {
-                        event.key == Key.Spacebar && !event.isCtrlPressed -> {
-                            controller.togglePlayback(); true
-                        }
+                        // Espaço: handlePlaybackSpace (preview), before a focused button can take it.
                         event.key == Key.S && !event.isCtrlPressed -> {
                             controller.splitAtPlayhead(); true
                         }

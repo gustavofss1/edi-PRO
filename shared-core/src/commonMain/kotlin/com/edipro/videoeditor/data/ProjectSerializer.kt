@@ -881,6 +881,7 @@ object ProjectSerializer {
         put("followScale", t.followScale)
         put("followRotation", t.followRotation)
         put("enabled", t.enabled)
+        if (t.sourceFrameMs.isFinite() && t.sourceFrameMs > 0f) put("sourceFrameMs", roundTo(t.sourceFrameMs, 1e4))
         val pts = t.points
         put("t", buildJsonArray { pts.forEach { add(JsonPrimitive(it.sourceTimeMs)) } })
         put("x", buildJsonArray { pts.forEach { add(JsonPrimitive(roundTo(finiteOr(it.x, 0.5f), 1e5))) } })
@@ -970,7 +971,8 @@ object ProjectSerializer {
             points = points.sortedBy { it.sourceTimeMs },
             followScale = obj.bool("followScale", true),
             followRotation = obj.bool("followRotation", false),
-            enabled = obj.bool("enabled", true)
+            enabled = obj.bool("enabled", true),
+            sourceFrameMs = obj.finiteFloat("sourceFrameMs", 0f).coerceIn(0f, 10_000f)
         )
     }
 

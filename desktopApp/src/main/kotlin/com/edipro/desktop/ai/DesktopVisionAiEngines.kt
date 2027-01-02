@@ -716,9 +716,14 @@ class DesktopRelightEngine(
     private val cacheRoot: File = File(DesktopPaths.aiCacheDir, "ai_relight").apply { mkdirs() }
 ) {
     companion object {
-        /** Inference size (long side) for photos and video frames: the detail the renderer needs when zoomed in. */
+        /** Inference size (long side) for photos: the detail the renderer needs when zoomed in. */
         const val PHOTO_INFER_DIM = 518
-        const val VIDEO_INFER_DIM = 518
+
+        /**
+         * Inference size for video frames: 392 px, as on Android. At 518 px a whole-clip analysis took about twice as
+         * long (84 s instead of 43 s for a 6 s clip at 20 fps); the depth is blended between analysed frames anyway.
+         */
+        const val VIDEO_INFER_DIM = 392
 
         /**
          * Inference size for long clips (more frames than [RelightAnalysisPlan.TARGET_MAX_FRAMES] even at the minimum
@@ -876,6 +881,7 @@ class DesktopRelightEngine(
                 }
                 if (goodFrames > 0) store(stabilizer.finish())
             }
+            if (goodFrames > 0) runCatching { File(seqDir, RelightCachePolicy.COMPLETE_MARKER_NAME).createNewFile() }
             tmpDir.deleteRecursively()
             if (goodFrames == 0) {
                 seqDir.deleteRecursively()

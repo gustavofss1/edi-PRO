@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -937,6 +938,7 @@ fun PreviewViewport(
     onTransformOverlay: (trackId: String, itemId: String, dx: Float, dy: Float, zoom: Float, rot: Float) -> Unit,
     onDeleteOverlay: (trackId: String, itemId: String) -> Unit = { _, _ -> },
     onClearSelection: () -> Unit,
+    onParticleEmitterDragStart: (trackId: String, itemId: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val aspectFloat = state.aspectRatio.widthRatio.toFloat() / state.aspectRatio.heightRatio.toFloat()
@@ -952,7 +954,10 @@ fun PreviewViewport(
             .clickable(onClick = onClearSelection),
         contentAlignment = Alignment.Center
     ) {
-        val hasBlendedOverlay = activeOverlays.any { (_, it) -> it.blendMode != BlendModeType.NORMAL }
+        // Particle layers add light (Plus) to what is below them, so they need the offscreen layer too.
+        val hasBlendedOverlay = activeOverlays.any { (_, it) ->
+            it.type == OverlayType.PARTICLES || it.blendMode != BlendModeType.NORMAL
+        }
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxHeight()
@@ -1531,6 +1536,20 @@ fun PreviewViewport(
                 val isSelected = (state.selection as? SelectionTarget.OverlayItemTarget)
                     ?.let { it.trackId == track.id && it.itemId == item.id } == true
                 val itemLocalMs = (state.playheadMs - item.startMs).coerceAtLeast(0L)
+                if (item.type == OverlayType.PARTICLES) {
+                    // Full-canvas particle layer without touch input (its handle is drawn above every layer).
+                    key(item.id) {
+                        ParticleLayerPreview(
+                            state = state,
+                            item = item,
+                            itemLocalMs = itemLocalMs,
+                            canvasWidthPx = canvasWidthPx,
+                            canvasHeightPx = canvasHeightPx,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    continue
+                }
                 val itemEffDurMs = state.effectiveDurationMs(item)
                 val itemSrcOff = if (item.type == OverlayType.VIDEO) {
                     state.mapOutputToSourceOffsetMs(
@@ -1589,6 +1608,28 @@ fun PreviewViewport(
                     },
                     onDelete = { onDeleteOverlay(track.id, item.id) }
                 )
+            }
+
+            // Drag handle of the selected particle emitter (while paused), above every layer so it stays reachable.
+            val selectedEmitter = activeOverlays.firstOrNull { (track, item) ->
+                item.type == OverlayType.PARTICLES &&
+                    (state.selection as? SelectionTarget.OverlayItemTarget)
+                        ?.let { it.trackId == track.id && it.itemId == item.id } == true
+            }
+            if (selectedEmitter != null && !state.isPlaying) {
+                val (emitterTrack, emitterItem) = selectedEmitter
+                key(emitterItem.id) {
+                    ParticleEmitterHandle(
+                        state = state,
+                        item = emitterItem,
+                        itemLocalMs = (state.playheadMs - emitterItem.startMs).coerceAtLeast(0L),
+                        canvasWidthPx = canvasWidthPx,
+                        canvasHeightPx = canvasHeightPx,
+                        onSelect = { onSelectOverlay(emitterTrack.id, emitterItem.id) },
+                        onDragStart = { onParticleEmitterDragStart(emitterTrack.id, emitterItem.id) },
+                        onDrag = { dx, dy -> onTransformOverlay(emitterTrack.id, emitterItem.id, dx, dy, 1f, 0f) }
+                    )
+                }
             }
 
             // 3. Interactive Draggable 3D Light Bulb Handles (CapCut Relight on-canvas controls!)

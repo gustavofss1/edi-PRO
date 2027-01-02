@@ -25,7 +25,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AcUnit
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -76,6 +78,7 @@ import androidx.compose.ui.window.Dialog
 import com.edipro.videoeditor.fonts.FontCatalog
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ParticleType
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.model.SelectionTarget
 import com.edipro.videoeditor.model.TextAlignOption
@@ -785,8 +788,10 @@ fun LayerAddItemDialog(
     onAddVideo: () -> Unit,
     onAddPhoto: () -> Unit,
     onAddText: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onAddParticles: ((ParticleType) -> Unit)? = null
 ) {
+    var pickingParticles by remember { mutableStateOf(false) }
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -797,6 +802,34 @@ fun LayerAddItemDialog(
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (pickingParticles && onAddParticles != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { pickingParticles = false }, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Voltar",
+                            tint = EdiColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "Partículas em $layerName",
+                        color = EdiColors.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = "Escolha o efeito. Ele começa na agulha e dura 5 s.",
+                    color = EdiColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+                Column(modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    ParticleTypePickerList(onPick = onAddParticles)
+                }
+                return@Column
+            }
             Text(
                 text = "Adicionar em $layerName",
                 color = EdiColors.TextPrimary,
@@ -834,6 +867,15 @@ fun LayerAddItemDialog(
                     onClick = onAddText,
                     modifier = Modifier.weight(1f)
                 )
+                if (onAddParticles != null) {
+                    ActionChipButton(
+                        label = "Partículas",
+                        icon = Icons.Default.AutoAwesome,
+                        tint = EdiColors.AccentAmber,
+                        onClick = { pickingParticles = true },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }

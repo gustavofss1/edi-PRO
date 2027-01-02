@@ -2,6 +2,7 @@ package com.edipro.videoeditor.data
 
 import com.edipro.videoeditor.model.MediaKind
 import com.edipro.videoeditor.model.OverlayType
+import com.edipro.videoeditor.model.ParticleEmitterConfig
 import com.edipro.videoeditor.model.ProjectState
 import com.edipro.videoeditor.platform.currentEpochMs
 import com.edipro.videoeditor.platform.newEdiId
@@ -253,6 +254,7 @@ object PortableProjectBundler {
                         item.copy(
                             uriString = item.uriString?.let { uriMap[it] ?: it },
                             colorManagement = item.colorManagement.copy(lutPath = item.colorManagement.lutPath?.let { uriMap[it] ?: it }),
+                            particles = item.particles?.withTrackedUri { uriMap[it] ?: it },
                             enhancedAudioPath = null,
                             voiceEffectAudioPath = null,
                             stems = null,
@@ -302,6 +304,7 @@ object PortableProjectBundler {
                         item.copy(
                             uriString = item.uriString?.let { relMap[it] ?: it },
                             colorManagement = item.colorManagement.copy(lutPath = item.colorManagement.lutPath?.let { relMap[it] ?: it }),
+                            particles = item.particles?.withTrackedUri { relMap[it] ?: it },
                             cutout = item.cutout?.let { co ->
                                 co.copy(bgImageUriString = co.bgImageUriString?.let { relMap[it] ?: it })
                             }
@@ -310,6 +313,17 @@ object PortableProjectBundler {
                 )
             }
         )
+    }
+
+    /**
+     * The emitter with its tracked media uri mapped like the clips' uris: split and duplicated clips get new
+     * ids and are found through that uri, so it must keep naming the same file on the other device.
+     */
+    private fun ParticleEmitterConfig.withTrackedUri(map: (String) -> String): ParticleEmitterConfig {
+        val track = tracking ?: return this
+        val uri = track.targetUri?.takeIf { it.isNotBlank() } ?: return this
+        val mapped = map(uri)
+        return if (mapped == uri) this else copy(tracking = track.copy(targetUri = mapped))
     }
 
     private fun sanitizeExt(raw: String): String {

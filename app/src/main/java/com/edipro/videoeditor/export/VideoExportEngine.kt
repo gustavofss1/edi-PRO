@@ -22,6 +22,7 @@ import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.core.net.toUri
 import androidx.media3.common.Effect
@@ -101,16 +102,21 @@ class VideoExportEngine(private val context: Context) {
             "EdiPRO_export_${System.currentTimeMillis()}.mp4"
         )
 
-        val compositedOverlay = TimelineCompositeBitmapOverlay(
+        var compositedOverlay = TimelineCompositeBitmapOverlay(
             context = context,
             state = state,
             canvasWidth = outWidth,
             canvasHeight = outHeight
         )
+        val hasParticles = state.overlayTracks.any { track ->
+            track.items.any { it.type == OverlayType.PARTICLES && it.particles != null }
+        }
 
-        return try {
-            onProgress(0.02f, "Preparando faixas e camadas...")
-
+        /**
+         * The export as a Composition, with the layers in [overlay]. [premultipliedMix]: they are mixed by
+         * [PremultipliedOverlayEffect] (particle light adds to the video); otherwise by Media3's overlay mix.
+         */
+        fun buildComposition(overlay: TimelineCompositeBitmapOverlay, premultipliedMix: Boolean): Composition {
             val sequences = mutableListOf<EditedMediaItemSequence>()
 
             // Helper to schedule SCNet 4 stems for any clip
@@ -183,7 +189,12 @@ class VideoExportEngine(private val context: Context) {
                         outHeight,
                         Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
                     ),
-                    OverlayEffect(listOf<TextureOverlay>(compositedOverlay))
+                    // Particle light must add to the video, which Media3's overlay mix cannot do.
+                    if (premultipliedMix) {
+                        PremultipliedOverlayEffect(overlay)
+                    } else {
+                        OverlayEffect(listOf<TextureOverlay>(overlay))
+                    }
                 )
 
                 // Speed provider helper (used both for video speed and detached audio speed when RIFE drives FPS)
@@ -445,12 +456,39 @@ class VideoExportEngine(private val context: Context) {
                 }
             }
 
-            val composition = Composition.Builder(sequences).build()
+            return Composition.Builder(sequences).build()
+        }
 
-            runTransformerOnMainThread(
-                composition = composition,
-                outputFile = tempOutputFile,
-                onProgress = onProgress
+        return try {
+            onProgress(0.02f, "Preparando faixas e camadas...")
+            // Particle light needs the premultiplied mix. If that mix fails on this device, the export is redone
+            // once with Media3's own mix (particle light then partly covers the video instead of adding to it).
+            PremultipliedMixFallback.runWithStockMixRetry(
+                premultipliedFirst = hasParticles,
+                attempt = { premultipliedMix ->
+                    runTransformerOnMainThread(
+                        composition = buildComposition(compositedOverlay, premultipliedMix),
+                        outputFile = tempOutputFile,
+                        onProgress = onProgress,
+                        renderLabel = if (hasParticles && !premultipliedMix) {
+                            "Renderizando em modo compatível"
+                        } else {
+                            "Renderizando vídeo"
+                        }
+                    )
+                },
+                shouldRetry = { error ->
+                    PremultipliedMixFallback.shouldRetryWithStockMix(compositedOverlay, error) {
+                        it is ExportException &&
+                            it.errorCode == ExportException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
+                    }
+                },
+                beforeRetry = { error ->
+                    Log.w(LOG_TAG, "Premultiplied overlay mix failed; exporting again with Media3's overlay mix", error)
+                    compositedOverlay.releaseResources()
+                    compositedOverlay = TimelineCompositeBitmapOverlay(context, state, outWidth, outHeight)
+                    if (tempOutputFile.exists()) tempOutputFile.delete()
+                }
             )
 
             onProgress(0.96f, "Salvando vídeo na galeria...")
@@ -474,7 +512,8 @@ class VideoExportEngine(private val context: Context) {
     private suspend fun runTransformerOnMainThread(
         composition: Composition,
         outputFile: File,
-        onProgress: (progress: Float, status: String) -> Unit
+        onProgress: (progress: Float, status: String) -> Unit,
+        renderLabel: String = "Renderizando vídeo"
     ) = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine<Unit> { cont ->
             val handler = Handler(Looper.getMainLooper())
@@ -511,7 +550,7 @@ class VideoExportEngine(private val context: Context) {
                     val state = transformer.getProgress(progressHolder)
                     if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
                         val p = (progressHolder.progress / 100f).coerceIn(0.05f, 0.95f)
-                        onProgress(p, "Renderizando vídeo (${progressHolder.progress}%)...")
+                        onProgress(p, "$renderLabel (${progressHolder.progress}%)...")
                     }
                     handler.postDelayed(this, 180L)
                 }
@@ -523,7 +562,7 @@ class VideoExportEngine(private val context: Context) {
                 transformer.cancel()
             }
 
-            onProgress(0.05f, "Renderizando vídeo...")
+            onProgress(0.05f, "$renderLabel...")
             transformer.start(composition, outputFile.absolutePath)
             handler.postDelayed(poller, 180L)
         }
@@ -558,6 +597,10 @@ class VideoExportEngine(private val context: Context) {
             Uri.fromFile(dest)
         }
     }
+
+    private companion object {
+        const val LOG_TAG = "VideoExportEngine"
+    }
 }
 
 /**
@@ -571,20 +614,51 @@ private class TimelineCompositeBitmapOverlay(
     private val state: ProjectState,
     private val canvasWidth: Int,
     private val canvasHeight: Int
-) : BitmapOverlay() {
+) : BitmapOverlay(), PremultipliedOverlaySource {
+
+    /**
+     * True when [PremultipliedOverlayEffect] mixes this overlay: the bitmap then goes out premultiplied, with
+     * particle light above alpha. False: straight alpha for Media3's own overlay mix.
+     */
+    @Volatile
+    override var premultipliedOutput: Boolean = false
+
+    @Volatile
+    override var premultipliedMixFailed: Boolean = false
+
+    /** Whether the frame being drawn has an opaque picture under the layers (set in [getBitmap]). */
+    private var canvasIsOpaque = false
 
     private val imageCache = mutableMapOf<String, Bitmap>()
     private val videoRetrievers = mutableMapOf<String, MediaMetadataRetriever>()
     private val reusableBitmap = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
     private val reusableCanvas = Canvas(reusableBitmap)
     private val extendedTransitions by lazy { AndroidTransitionRenderer(canvasWidth, canvasHeight) }
+    private val particleDrawerLazy = lazy { ParticleOverlayDrawer(canvasWidth, canvasHeight) }
+    private val particleDrawer by particleDrawerLazy
+
+    /**
+     * What Media3's own overlay mix receives when the overlay has transparency: the same pixels in straight
+     * (non-premultiplied) alpha. Media3 1.5.1 uploads the bitmap's raw pixels and its overlay shader mixes
+     * `overlay.rgb * overlay.a + video * (1 - overlay.a)`, i.e. it expects straight alpha; a premultiplied
+     * bitmap gets multiplied by alpha twice (dark fringes on text edges, semi-transparent layers too dark).
+     * Never drawn with a Canvas (Android refuses non-premultiplied bitmaps there).
+     */
+    private var straightBitmap: Bitmap? = null
+    private var straightStrip: IntArray? = null
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
         val timeMs = presentationTimeUs / 1000L
         reusableBitmap.eraseColor(Color.TRANSPARENT)
+        if (particleDrawerLazy.isInitialized()) particleDrawer.startFrame()
+        // True once the whole canvas is covered by an opaque picture (the overlay then replaces the video).
+        var opaqueBase = false
 
         val activeOverlays = state.activeOverlaysAt(timeMs)
-        val hasBlendedOverlay = activeOverlays.any { (_, it) -> it.blendMode != BlendModeType.NORMAL }
+        // Particle emitters bring their own blending: they never need the software main path.
+        val hasBlendedOverlay = activeOverlays.any { (_, it) ->
+            it.type != OverlayType.PARTICLES && it.blendMode != BlendModeType.NORMAL
+        }
 
         // 1. Check active cut Transition between adjacent Main Track clips first
         val activeTrans = state.activeTransitionAt(timeMs)
@@ -604,6 +678,7 @@ private class TimelineCompositeBitmapOverlay(
             )
             bmpA.recycle()
             bmpB.recycle()
+            opaqueBase = true
         } else {
             val activeMain = state.activeMainClipAt(timeMs)
             if (activeMain != null) {
@@ -626,6 +701,7 @@ private class TimelineCompositeBitmapOverlay(
                     reusableCanvas.drawColor(Color.BLACK)
                     reusableCanvas.drawBitmap(clipBmp, 0f, 0f, null)
                     clipBmp.recycle()
+                    opaqueBase = true
                 }
             } else if (!state.canvasBackground.isDefault()) {
                 AndroidVisualFxHelper.drawCanvasBackground(
@@ -639,10 +715,33 @@ private class TimelineCompositeBitmapOverlay(
         }
 
         // 2. Active Layer Track items (cutout, 3D relit, AI enhanced, Chroma Key, FX, Mask, Blend Modes & Animations)
+        canvasIsOpaque = opaqueBase
         for ((_, item) in activeOverlays) {
             drawOverlayItem(reusableCanvas, item, timeMs)
         }
-        return reusableBitmap
+        if (premultipliedOutput) return reusableBitmap
+        // Opaque pixels read the same in both alpha conventions, and an untouched canvas is all transparent.
+        val drewOnTransparency = !opaqueBase && (activeOverlays.isNotEmpty() || !state.canvasBackground.isDefault())
+        return if (drewOnTransparency) straightAlphaCopy() else reusableBitmap
+    }
+
+    /** Copies [reusableBitmap] into [straightBitmap] as straight alpha, in strips (getPixels un-premultiplies). */
+    private fun straightAlphaCopy(): Bitmap {
+        val out = straightBitmap?.takeIf { !it.isRecycled }
+            ?: Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888).also {
+                it.setPremultiplied(false)
+                straightBitmap = it
+            }
+        val rows = STRAIGHT_STRIP_ROWS.coerceAtMost(canvasHeight)
+        val strip = straightStrip ?: IntArray(canvasWidth * rows).also { straightStrip = it }
+        var y = 0
+        while (y < canvasHeight) {
+            val n = minOf(rows, canvasHeight - y)
+            reusableBitmap.getPixels(strip, 0, canvasWidth, 0, y, canvasWidth, n)
+            out.setPixels(strip, 0, canvasWidth, 0, y, canvasWidth, n)
+            y += n
+        }
+        return out
     }
 
     private fun renderMainClipFrameBitmap(clip: MainClip, clipStartMs: Long, localMs: Long): Bitmap {
@@ -1110,6 +1209,19 @@ private class TimelineCompositeBitmapOverlay(
 
     private fun drawOverlayItem(canvas: Canvas, item: OverlayItem, projectTimeMs: Long) {
         val itemLocalTimelineMs = (projectTimeMs - item.startMs).coerceAtLeast(0L)
+        if (item.type == OverlayType.PARTICLES) {
+            // Emitter pose, opacity (pose, animation alpha, fades) and light come from the shared particle code;
+            // the overlay animation's motion and scale do not move an emitter (see ParticleOverlayDrawer).
+            particleDrawer.draw(
+                canvas = canvas,
+                target = reusableBitmap,
+                project = state,
+                item = item,
+                localMs = itemLocalTimelineMs,
+                lightAboveAlpha = premultipliedOutput && !canvasIsOpaque && canvas === reusableCanvas
+            )
+            return
+        }
         val effDurMs = state.effectiveDurationMs(item)
         val anim = MotionMath.evaluateOverlayAnimation(item.animation, itemLocalTimelineMs, effDurMs)
         val pose = item.evaluateTransformAt(itemLocalTimelineMs)
@@ -1302,22 +1414,30 @@ private class TimelineCompositeBitmapOverlay(
                 (item.type == OverlayType.TEXT && (item.videoEffect.isActive() || item.mask.isActive()))) &&
                 canvas === reusableCanvas
             if (needsOffscreen) {
-                AndroidVisualFxHelper.compositeBlendedFullCanvas(
-                    dstBitmap = reusableBitmap,
-                    mode = item.blendMode,
-                    opacity = effAlpha,
-                    videoEffect = if (item.type == OverlayType.TEXT) item.videoEffect else VideoEffectConfig(),
-                    mask = if (item.type == OverlayType.TEXT) item.mask else MaskConfig(),
-                    localTimeMs = itemLocalTimelineMs
-                ) { layerCanvas ->
-                    // Same order as the desktop: blur the layer first, then effect/mask, then blend.
-                    if (blurRadiusPx >= 0.75f) {
-                        drawBlurredLayer(layerCanvas, 255, blurRadiusPx) { blurCanvas ->
-                            drawTransformedInto(blurCanvas, 255)
+                val blendIntoCanvas = {
+                    AndroidVisualFxHelper.compositeBlendedFullCanvas(
+                        dstBitmap = reusableBitmap,
+                        mode = item.blendMode,
+                        opacity = effAlpha,
+                        videoEffect = if (item.type == OverlayType.TEXT) item.videoEffect else VideoEffectConfig(),
+                        mask = if (item.type == OverlayType.TEXT) item.mask else MaskConfig(),
+                        localTimeMs = itemLocalTimelineMs
+                    ) { layerCanvas ->
+                        // Same order as the desktop: blur the layer first, then effect/mask, then blend.
+                        if (blurRadiusPx >= 0.75f) {
+                            drawBlurredLayer(layerCanvas, 255, blurRadiusPx) { blurCanvas ->
+                                drawTransformedInto(blurCanvas, 255)
+                            }
+                        } else {
+                            drawTransformedInto(layerCanvas, 255)
                         }
-                    } else {
-                        drawTransformedInto(layerCanvas, 255)
                     }
+                }
+                // That blend goes through straight-alpha pixels: keep particle light stored above alpha.
+                if (particleDrawerLazy.isInitialized()) {
+                    particleDrawer.keepingLightAboveAlpha(reusableBitmap, blendIntoCanvas)
+                } else {
+                    blendIntoCanvas()
                 }
             } else if (blurRadiusPx >= 0.75f) {
                 drawBlurredLayer(canvas, alphaInt, blurRadiusPx) { layerCanvas ->
@@ -1525,5 +1645,14 @@ private class TimelineCompositeBitmapOverlay(
         videoRetrievers.values.forEach { runCatching { it.release() } }
         videoRetrievers.clear()
         runCatching { reusableBitmap.recycle() }
+        runCatching { straightBitmap?.recycle() }
+        straightBitmap = null
+        straightStrip = null
+        if (particleDrawerLazy.isInitialized()) runCatching { particleDrawer.release() }
+    }
+
+    private companion object {
+        /** Rows per getPixels/setPixels strip of the straight-alpha copy (keeps the buffer small at 4K). */
+        const val STRAIGHT_STRIP_ROWS = 96
     }
 }

@@ -583,6 +583,48 @@ class ParticleSystemTest {
     }
 
     @Test
+    fun `light comes from a glowing body the size of the effect`() {
+        val p = ParticleEmitterPose(300f, 900f, scale = 1f)
+        for (type in types.filter { it.defaultLightOn }) {
+            val cfg = config(type)
+            val l = assertNotNull(ParticleSystem.lightAt(cfg, 3_000L, 0L, p, 1080, 1920))
+            // The body starts at the emitter (a flame's root, the point a bolt leaves from) and is smaller than the reach.
+            assertEquals(300f, l.anchorX, 1e-3f, "$type body anchor")
+            assertEquals(900f, l.anchorY, 1e-3f, "$type body anchor")
+            assertTrue(l.coreRadiusPx > 0.04f * 1080f && l.coreRadiusPx < 0.2f * 1080f, "$type body radius ${l.coreRadiusPx}")
+            assertTrue(l.coreRadiusPx < 0.5f * l.radiusPx, "$type body ${l.coreRadiusPx} vs reach ${l.radiusPx}")
+            // It follows the pose scale (a small hand far from the camera: a small flame, a small pool of light) and
+            // the canvas short side, like every particle size.
+            val half = assertNotNull(ParticleSystem.lightAt(cfg, 3_000L, 0L, p.copy(scale = 0.5f), 1080, 1920))
+            assertEquals(0.5f * l.coreRadiusPx, half.coreRadiusPx, 1e-3f * l.coreRadiusPx, "$type body at half scale")
+            val wide = assertNotNull(ParticleSystem.lightAt(cfg, 3_000L, 0L, p, 1920, 1080))
+            assertEquals(l.coreRadiusPx, wide.coreRadiusPx, 1e-3f * l.coreRadiusPx, "$type body in 16:9")
+            val small = assertNotNull(ParticleSystem.lightAt(cfg, 3_000L, 0L, p, 540, 960))
+            assertEquals(0.5f * l.coreRadiusPx, small.coreRadiusPx, 1e-3f * l.coreRadiusPx, "$type body on a smaller canvas")
+            // Bigger particles make a bigger body.
+            val big = assertNotNull(ParticleSystem.lightAt(cfg.copy(size = 2f), 3_000L, 0L, p, 1080, 1920))
+            assertTrue(big.coreRadiusPx > 1.2f * l.coreRadiusPx, "$type body with size 2: ${big.coreRadiusPx} vs ${l.coreRadiusPx}")
+            // The glow drawn around the effect keeps its own intensity; only the light on the scene takes the body gain.
+            assertTrue(l.nearGain >= 1f, "$type near gain ${l.nearGain}")
+        }
+        // A flame runs from its root up to the light; an energy ball is round.
+        val fire = assertNotNull(ParticleSystem.lightAt(config(ParticleType.FIRE), 3_000L, 0L, p, 1080, 1920))
+        assertTrue(fire.y < fire.anchorY - 0.1f * 1080f, "flame body from ${fire.anchorY} up to ${fire.y}")
+        assertEquals(0.08f * 1080f, fire.coreRadiusPx, 0.005f * 1080f, "flame body radius")
+        val energy = assertNotNull(ParticleSystem.lightAt(config(ParticleType.ENERGY), 3_000L, 0L, p, 1080, 1920))
+        assertEquals(energy.x, energy.anchorX, 1e-3f)
+        assertEquals(energy.y, energy.anchorY, 1e-3f)
+        assertTrue(energy.nearGain > 1f && energy.coreRadiusPx > fire.coreRadiusPx, "the energy ball is a big bright body")
+        // White-hot bodies (sparks, the bolt's channel) and clouds of glowing specks light the hand next to them more
+        // than their glow says; a flame as its intensity says.
+        for (type in listOf(ParticleType.SPARKS, ParticleType.LIGHTNING, ParticleType.EMBERS, ParticleType.MAGIC_DUST)) {
+            val l = assertNotNull(ParticleSystem.lightAt(config(type), 3_000L, 0L, p, 1080, 1920))
+            assertTrue(l.nearGain > 1f, "$type near gain ${l.nearGain}")
+        }
+        assertEquals(1f, fire.nearGain)
+    }
+
+    @Test
     fun `light dims with the emitter intensity and goes out with the particles`() {
         for (type in types.filter { it.defaultLightOn }) {
             val cfg = config(type)

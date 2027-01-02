@@ -51,7 +51,26 @@ data class ParticleLightSample(
     val radiusPx: Float,
     val colorArgb: Long,
     /** Includes flicker/pulse/strike modulation; <= 0 means the light is off this frame. */
-    val intensity: Float
+    val intensity: Float,
+    /**
+     * Radius of the glowing body the light comes from, canvas px (0 = not known): about the size the effect is drawn
+     * at (a flame's width, an energy ball with its halo), so the light is strong right next to it and falls off
+     * beyond it like a small lamp's.
+     */
+    val coreRadiusPx: Float = 0f,
+    /**
+     * Where the glowing body starts, canvas px: the emitter itself (a flame's root, the point a lightning bolt leaves
+     * from). The body runs from here to [x] / [y]; the same point for a round body (energy, sparks, dust, embers).
+     */
+    val anchorX: Float = x,
+    val anchorY: Float = y,
+    /**
+     * How strongly the glowing body lights the scene right next to it, relative to [intensity] (1 = as the light's
+     * intensity says): a large, bright body (an energy ball) or a white-hot one (sparks, a bolt's channel) lights the
+     * hand holding it more than a thin flame whose light has the same intensity. [intensity] itself (the glow drawn
+     * around the effect) does not include it.
+     */
+    val nearGain: Float = 1f
 )
 
 /** Resolution-dependent render settings of a frame (bloom blur plan, soft-layer resolution). */
@@ -239,8 +258,50 @@ object ParticleSystem {
             y = p.y + lit.dy,
             radiusPx = max(1f, radius),
             colorArgb = color,
-            intensity = max(0f, intensity)
+            intensity = max(0f, intensity),
+            coreRadiusPx = max(1f, lightCoreRadius(cfg, unit, scale)),
+            anchorX = p.x,
+            anchorY = p.y,
+            nearGain = lightNearGain(cfg.type)
         )
+    }
+
+    /**
+     * [ParticleLightSample.nearGain] of an emitter [type]: how much brighter its glowing body is right next to it than
+     * the glow drawn around the effect says. The large energy ball; the white-hot sparks close to the emitter, whose
+     * glow is small for how bright they are; the bolt's channel, white-hot between the strikes that set its intensity;
+     * the cloud of glowing specks of embers and magic dust, many small lights right at the hand.
+     */
+    internal fun lightNearGain(type: ParticleType): Float = when (type) {
+        ParticleType.ENERGY -> 1.36f
+        ParticleType.SPARKS -> 1.6f
+        ParticleType.LIGHTNING -> 1.4f
+        ParticleType.EMBERS, ParticleType.MAGIC_DUST -> 1.3f
+        else -> 1f
+    }
+
+    /**
+     * Radius of the glowing body of an emitter's light, canvas px ([ParticleLightSample.coreRadiusPx]): the size the
+     * effect is drawn at, from its type, its particle size and emitter radius, the canvas short side [unit] and the
+     * pose [scale] (a small hand far from the camera gets a small flame and a small pool of light).
+     */
+    internal fun lightCoreRadius(cfg: ParticleEmitterConfig, unit: Float, scale: Float): Float {
+        val sizeK = min(cfg.size.coerceAtLeast(0f) * scale, ParticleTuning.MAX_VISUAL_SIZE)
+        val body = when (cfg.type) {
+            // The flame body (its half-width and the blobs it is made of).
+            ParticleType.FIRE -> 0.045f
+            // The bright core with its halo and the orbiting sparks.
+            ParticleType.ENERGY -> 0.11f
+            // The first branch of the bolt around the channel.
+            ParticleType.LIGHTNING -> 0.08f
+            // The spray of hot sparks close to the emitter.
+            ParticleType.SPARKS -> 0.07f
+            // A cloud of glowing specks.
+            ParticleType.MAGIC_DUST, ParticleType.EMBERS -> 0.06f
+            else -> 0.10f
+        }
+        val spread = cfg.emitterRadius.coerceIn(0f, 0.5f) * scale
+        return (body * sizeK + spread) * unit
     }
 }
 

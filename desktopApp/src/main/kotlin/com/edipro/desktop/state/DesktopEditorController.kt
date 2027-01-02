@@ -3168,9 +3168,10 @@ class DesktopEditorController(
         }
     }
 
+    /** Moves a light (the preview's bulb drag). The calls of one drag make one undo step. */
     fun moveRelightLight(lightId: String, normX: Float, normY: Float) {
         val localMs = resolveActiveVisualLocalMs()
-        mutateActiveRelight(recordUndo = false) { cur ->
+        mutateActiveRelight(recordUndo = shouldRecordClipFunctionsUndo("relight:$lightId:move")) { cur ->
             cur.copy(lights = cur.lights.map { l ->
                 if (l.id == lightId) {
                     val nx = normX.coerceIn(0.02f, 0.98f)
@@ -4408,8 +4409,7 @@ class DesktopEditorController(
         val y = ny.coerceIn(0f, 1f) * h
         val t = st.playheadMs
         val hands = particleHandsOnCanvas(w, h, placements, st)
-        val onHand = particleHandHoverAt(x, y, hands) != null ||
-            hands.any { hypot(it.palmX - x, it.palmY - y) <= PICK_ON_HAND_FRACTION * it.sizePx }
+        val onHand = particlePickOnHand(x, y, hands)
         _particlePick.value = pick.copy(resolving = true, missNote = null)
         pickResolveJob?.cancel()
         pickResolveJob = scope.launch {
@@ -4644,6 +4644,15 @@ class DesktopEditorController(
     }
 
     /**
+     * True when a pick click at canvas point ([canvasX], [canvasY]) counts as a click on one of [hands] (same canvas),
+     * i.e. [completeParticleTargetPick] will ask for hand tracking: on a fingertip or the palm, or close enough to the
+     * palm centre. The preview uses it to say what a click there will follow.
+     */
+    fun particlePickOnHand(canvasX: Float, canvasY: Float, hands: List<ParticleCanvasHand>): Boolean =
+        particleHandHoverAt(canvasX, canvasY, hands) != null ||
+            hands.any { hypot(it.palmX - canvasX, it.palmY - canvasY) <= PICK_ON_HAND_FRACTION * it.sizePx }
+
+    /**
      * The fingertip or palm under canvas point ([canvasX], [canvasY]) among [hands] (same canvas), with the same
      * fingertip snap the tracking job uses; null when the pointer is not on a hand.
      */
@@ -4696,7 +4705,7 @@ class DesktopEditorController(
         _particleTrack.value = ParticleTrackUiState(
             isTracking = true,
             progress = 0.02f,
-            stage = if (hint == ParticleTrackModeHint.HAND) "Preparando o rastreamento da mão..." else "Preparando o rastreamento...",
+            stage = if (hint == ParticleTrackModeHint.HAND) "Preparando o rastreamento da mão…" else "Preparando o rastreamento…",
             emitterId = emitterId
         )
         val job = scope.launch {

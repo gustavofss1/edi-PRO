@@ -84,6 +84,9 @@ fun main(args: Array<String>) {
             onKeyEvent = { event ->
                 if (screenMode != DesktopScreenMode.EDITOR || event.type != KeyEventType.KeyDown) {
                     false
+                } else if (event.key == Key.Escape && controller.particlePick.value.active) {
+                    // Esc leaves "Travar em mão ou objeto" wherever the focus is.
+                    controller.cancelParticleTargetPick(); true
                 } else if (DesktopTextInputFocus.isTextInputFocused && !event.isCtrlPressed && !event.isAltPressed) {
                     // Typing in a text field: letters, Espaço, Delete and arrows belong to the field.
                     false

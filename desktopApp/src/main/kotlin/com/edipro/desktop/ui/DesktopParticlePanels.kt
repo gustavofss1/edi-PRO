@@ -522,7 +522,7 @@ private fun PickModeStatus(resolving: Boolean, missNote: String?, searching: Boo
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Default.PanTool, null, tint = ZorinColors.Signal, modifier = Modifier.size(15.dp))
             Text(
-                if (resolving) "Lendo o ponto clicado..." else "Clique na mão ou no objeto no vídeo",
+                if (resolving) "Preparando o rastreamento…" else "Clique na mão ou no objeto no vídeo",
                 color = ZorinColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
@@ -530,9 +530,9 @@ private fun PickModeStatus(resolving: Boolean, missNote: String?, searching: Boo
         }
         val line = when {
             missNote != null -> missNote
-            searching -> "Procurando mãos neste quadro..."
-            handCount == 1 -> "1 mão encontrada. Clique nela (ou em qualquer objeto)."
-            handCount > 1 -> "$handCount mãos encontradas. Clique na que a partícula vai seguir."
+            searching -> "Procurando mãos neste quadro…"
+            handCount == 1 -> "Mão detectada. Clique nela ou em um objeto."
+            handCount > 1 -> "$handCount mãos detectadas. Clique na que a partícula vai seguir."
             message != null -> message
             else -> "Você pode mudar de quadro na linha do tempo antes de clicar."
         }

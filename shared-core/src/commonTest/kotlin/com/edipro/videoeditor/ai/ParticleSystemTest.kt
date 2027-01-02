@@ -615,6 +615,13 @@ class ParticleSystemTest {
         assertEquals(energy.x, energy.anchorX, 1e-3f)
         assertEquals(energy.y, energy.anchorY, 1e-3f)
         assertTrue(energy.nearGain > 1f && energy.coreRadiusPx > fire.coreRadiusPx, "the energy ball is a big bright body")
+        // White-hot bodies (sparks, the bolt's channel) and clouds of glowing specks light the hand next to them more
+        // than their glow says; a flame as its intensity says.
+        for (type in listOf(ParticleType.SPARKS, ParticleType.LIGHTNING, ParticleType.EMBERS, ParticleType.MAGIC_DUST)) {
+            val l = assertNotNull(ParticleSystem.lightAt(config(type), 3_000L, 0L, p, 1080, 1920))
+            assertTrue(l.nearGain > 1f, "$type near gain ${l.nearGain}")
+        }
+        assertEquals(1f, fire.nearGain)
     }
 
     @Test

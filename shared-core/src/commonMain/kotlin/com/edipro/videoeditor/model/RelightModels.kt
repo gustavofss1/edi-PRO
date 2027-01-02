@@ -286,14 +286,15 @@ data class EvaluatedLightPose(
 /**
  * Near field of a small light source held close to the scene (the light of a flame, an energy ball, a lightning bolt,
  * sparks: [VirtualLight3D.nearField]). Instead of the studio falloff that spreads the light over most of the frame, the
- * light is a glowing body [coreRadius] across, [height] in front of the surface under it: inside the body the light is
- * at full strength, beyond it it falls off like a real lamp (about 1 / distance²) and it ends smoothly at the light's
- * [VirtualLight3D.radius]. So the finger, the hand or the wall right next to the flame is strongly lit and the rest of
- * the frame is not. The relief of the picture (its normals) is lit in 3D close to the light and eased towards a flat
- * surface with the same falloff, so a far wall is not embossed by a light that barely reaches it. What lies clearly
- * farther back than that surface (the wall behind the hand) is farther from the light; a foreground / background zone of the
- * light starts just behind that surface when it is part of the subject (a thin finger under a flame is the subject
- * even where its depth is a little behind the depth split).
+ * light is a glowing body [coreRadius] across, [height] in front of the surface under it: the surface right under the
+ * body takes its strongest light, beyond it the light falls off like a real lamp's (about 1 / distance²) and it ends
+ * smoothly at the light's [VirtualLight3D.radius]. So the finger, the hand or the wall right next to the flame is
+ * strongly lit and the rest of the frame is not. The relief of the picture (its normals) is lit in 3D close to the
+ * light and eased towards a flat surface with the same falloff, so a far wall is not embossed by a light that barely
+ * reaches it. What lies clearly farther back than that surface (the wall or the sky behind the hand) is farther from
+ * the light ([behindScale]); a foreground / background zone of the light starts just behind that surface when it is
+ * part of the subject (a thin finger under a flame is the subject even where its depth is a little behind the depth
+ * split).
  *
  * Distances are in image heights (like [VirtualLight3D.radius]); the body may be a segment (a flame from its root to
  * the light position): [anchorX] / [anchorY] is its other end, in the light's x / y coordinates (the same point as the
@@ -306,7 +307,21 @@ data class RelightNearField(
     val height: Float,
     /** Other end of the glowing body (x / y of the light: 0..1 across the picture; may lie outside it). */
     val anchorX: Float,
-    val anchorY: Float
+    val anchorY: Float,
+    /**
+     * How strongly the body lights the scene right next to it, times the light's intensity (1 = the intensity alone).
+     * It is applied after the renderer limits the intensity, so a bright body right next to the subject (a large
+     * energy ball, the white-hot spray of sparks) or a body held a little in front of it is not compressed with the
+     * light's flicker and flashes.
+     */
+    val strength: Float = 1f,
+    /**
+     * How much farther from the light a surface clearly farther back than the one under it is, image heights per unit
+     * of depth (0.5 = as for the studio lights). An analysed depth map puts what lies behind the subject (a wall, the
+     * sky) much farther back than the subject is thick, so the light of a small source next to the subject hardly
+     * reaches it; a relief guessed from the picture itself is not a distance and keeps the studio value.
+     */
+    val behindScale: Float = 0.5f
 )
 
 /**
@@ -562,6 +577,8 @@ data class RelightData(
                 h = 31 * h + (near.height * 1000f).toInt()
                 h = 31 * h + (near.anchorX * 200f).toInt()
                 h = 31 * h + (near.anchorY * 200f).toInt()
+                h = 31 * h + (near.strength * 100f).toInt()
+                h = 31 * h + (near.behindScale * 100f).toInt()
             }
         }
         return h

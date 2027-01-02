@@ -638,9 +638,8 @@ object Relight3DRenderer {
                         val vx = ax + t * sx - px
                         val vy = ay + t * sy - v
                         // Height above the surface under the light; a surface farther back than that one (beyond the
-                        // softness of a depth map: rounded edges, thin fingers) is farther from the light, depth units
-                        // to image heights as for the other point lights.
-                        val vz = near.height[li] + max(0f, near.surfaceDepth[li] - pz - NearFieldLights.SURFACE_TOLERANCE) * 0.50f
+                        // softness of a depth map: rounded edges, thin fingers) is farther from the light.
+                        val vz = near.height[li] + max(0f, near.surfaceDepth[li] - pz - NearFieldLights.SURFACE_TOLERANCE) * near.behindScale[li]
                         val flat2 = vx * vx + vy * vy
                         val dist2 = flat2 + vz * vz
                         // Beyond the light's end it adds exactly nothing (the pixels between the light bounds and its
@@ -652,11 +651,12 @@ object Relight3DRenderer {
                         val dny = vy * invD
                         val dnz = vz * invD
 
-                        // Full strength inside the body, about 1/d² beyond it, ending smoothly at the radius.
+                        // Strongest right under the body, about 1/d² beyond it, ending smoothly at the radius; times the
+                        // body's own strength (after the intensity limit).
                         val core2 = near.core2[li]
                         val ratio = (dist / radius).coerceIn(0f, 1f)
                         val window = 1f - ratio * ratio
-                        val atten = core2 / (dist2 + core2) * window * window
+                        val atten = near.strength[li] * core2 / (dist2 + core2) * window * window
                         // Relief: 3D shading close to the light, eased towards a flat surface with the same falloff.
                         val relief = core2 / (flat2 + core2)
                         val wrap = 0.18f + soft * 0.40f
@@ -1007,6 +1007,10 @@ internal class NearFieldLights private constructor(n: Int) {
     val invLen2 = FloatArray(n)
     val core2 = FloatArray(n)
     val height = FloatArray(n)
+    /** [com.edipro.videoeditor.model.RelightNearField.strength]. */
+    val strength = FloatArray(n)
+    /** [com.edipro.videoeditor.model.RelightNearField.behindScale]. */
+    val behindScale = FloatArray(n)
     /** Depth of the surface under the light: the closest surface around the body (both ends). */
     val surfaceDepth = FloatArray(n)
     /**
@@ -1031,6 +1035,10 @@ internal class NearFieldLights private constructor(n: Int) {
          * is farther than the rest of the hand), while a real gap (the wall behind the hand) is larger.
          */
         const val SURFACE_TOLERANCE = 0.25f
+
+        /** Upper limits of [strength] and [behindScale] (a broken value must not blow the picture out). */
+        const val MAX_STRENGTH = 8f
+        const val MAX_BEHIND_SCALE = 8f
 
         /** The subject of a light starts this far (depth) behind the surface it sits on, see [subjectSplit]. */
         const val SUBJECT_MARGIN = 0.15f
@@ -1079,6 +1087,8 @@ internal class NearFieldLights private constructor(n: Int) {
                 o.invLen2[i] = if (len2 > 1e-10f) 1f / len2 else 0f
                 o.core2[i] = core * core
                 o.height[i] = h
+                o.strength[i] = if (nf.strength.isFinite()) nf.strength.coerceIn(0f, MAX_STRENGTH) else 1f
+                o.behindScale[i] = if (nf.behindScale.isFinite()) nf.behindScale.coerceIn(0f, MAX_BEHIND_SCALE) else 0.5f
                 val surface = max(
                     closestDepth(au, av, core, aspect, width, height, fw, fh, depth),
                     closestDepth(lx[i], ly[i], core, aspect, width, height, fw, fh, depth)

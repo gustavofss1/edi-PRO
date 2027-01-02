@@ -66,8 +66,9 @@ data class ParticleLightSample(
     val anchorY: Float = y,
     /**
      * How strongly the glowing body lights the scene right next to it, relative to [intensity] (1 = as the light's
-     * intensity says): a large, bright body (an energy ball) lights the hand holding it more than a thin flame whose
-     * light has the same intensity. [intensity] itself (the glow drawn around the effect) does not include it.
+     * intensity says): a large, bright body (an energy ball) or a white-hot one (sparks, a bolt's channel) lights the
+     * hand holding it more than a thin flame whose light has the same intensity. [intensity] itself (the glow drawn
+     * around the effect) does not include it.
      */
     val nearGain: Float = 1f
 )
@@ -265,9 +266,17 @@ object ParticleSystem {
         )
     }
 
-    /** [ParticleLightSample.nearGain] of an emitter [type]. */
+    /**
+     * [ParticleLightSample.nearGain] of an emitter [type]: how much brighter its glowing body is right next to it than
+     * the glow drawn around the effect says. The large energy ball; the white-hot sparks close to the emitter, whose
+     * glow is small for how bright they are; the bolt's channel, white-hot between the strikes that set its intensity;
+     * the cloud of glowing specks of embers and magic dust, many small lights right at the hand.
+     */
     internal fun lightNearGain(type: ParticleType): Float = when (type) {
         ParticleType.ENERGY -> 1.36f
+        ParticleType.SPARKS -> 1.6f
+        ParticleType.LIGHTNING -> 1.4f
+        ParticleType.EMBERS, ParticleType.MAGIC_DUST -> 1.3f
         else -> 1f
     }
 

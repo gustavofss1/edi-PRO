@@ -241,12 +241,65 @@ class RelightNearFieldTest {
     }
 
     @Test
+    fun nearFieldStrengthScalesTheBodyAfterTheIntensityLimit() {
+        val base = nearLight(intensity = 0.6f)
+        val nf = requireNotNull(base.nearField)
+        // The default strength renders exactly like a body without one.
+        assertContentEquals(render(listOf(base)), render(listOf(base.copy(nearField = nf.copy(strength = 1f)))))
+        // Twice the strength: twice the light right next to the body (within rounding and the tone map's shoulder).
+        val single = render(listOf(base))
+        val double = render(listOf(base.copy(nearField = nf.copy(strength = 2f))))
+        for (dx in listOf(0.05f, 0.1f, 0.2f)) {
+            val a = added(single, 0.5f, 0.5f, dx)
+            val b = added(double, 0.5f, 0.5f, dx)
+            assertTrue(a > 0 && b >= 2 * a - 2 && b <= 2 * a + 2, "at $dx: $a vs $b")
+        }
+        // It comes after the renderer's intensity limit (2.5): a strong body is not capped with the light.
+        val capped = render(listOf(nearLight(intensity = 2.5f)))
+        val stronger = render(listOf(nearLight(intensity = 2.5f).let { it.copy(nearField = requireNotNull(it.nearField).copy(strength = 1.6f)) }))
+        assertTrue(added(stronger, 0.5f, 0.5f, 0.2f) > added(capped, 0.5f, 0.5f, 0.2f), "stronger than the intensity limit")
+        // Nothing beyond the radius whatever the strength (the corner is 0.83 image heights from the light, the radius
+        // 0.8); a broken strength lights like the default.
+        val far = render(listOf(base.copy(nearField = nf.copy(strength = 8f))))
+        assertEquals(gray(90), far[0], "beyond the radius")
+        assertContentEquals(single, render(listOf(base.copy(nearField = nf.copy(strength = Float.NaN)))))
+    }
+
+    @Test
+    fun surfacesFarBehindTheLightGetLessOfItWithALargerBehindScale() {
+        // A subject (depth 0.9) on the left half, a far wall (0.1) on the right half; the light on the subject's edge.
+        val fw = 200
+        val fh = 150
+        val depth = FloatArray(fw * fh) { i -> if (i % fw < fw / 2) 0.9f else 0.1f }
+        val normals = FloatArray(fw * fh * 3) { if (it % 3 == 2) 1f else 0f }
+        val field = RelightDepthField(fw, fh, depth, normals)
+        val light = nearLight(x = 0.46f, core = 0.05f, intensity = 2.5f)
+        val nf = requireNotNull(light.nearField)
+        val studio = render(listOf(light), field = field)
+        // The default is the studio lights' scale, exactly.
+        assertContentEquals(studio, render(listOf(light.copy(nearField = nf.copy(behindScale = 0.5f))), field = field))
+        val far = render(listOf(light.copy(nearField = nf.copy(behindScale = 1.5f))), field = field)
+        // The subject the light sits on is lit the same; the wall far behind it gets (almost) nothing.
+        assertEquals(added(studio, 0.46f, 0.5f, -0.06f), added(far, 0.46f, 0.5f, -0.06f), "the subject")
+        val wallStudio = added(studio, 0.46f, 0.5f, 0.06f)
+        val wallFar = added(far, 0.46f, 0.5f, 0.06f)
+        assertTrue(wallStudio > 0 && wallFar * 3 <= wallStudio, "the wall behind: $wallStudio vs $wallFar")
+        // On a flat surface nothing lies behind: the scale changes nothing.
+        assertContentEquals(render(listOf(light)), render(listOf(light.copy(nearField = nf.copy(behindScale = 1.5f)))))
+    }
+
+    @Test
     fun nearFieldIsPartOfThePreviewKey() {
         val plain = RelightData(lights = listOf(nearLight().copy(nearField = null)))
         val near = RelightData(lights = listOf(nearLight()))
         val moved = RelightData(lights = listOf(nearLight(anchorY = 0.7f)))
         assertTrue(plain.visualSignature(0L) != near.visualSignature(0L), "the near field is part of the preview key")
         assertTrue(near.visualSignature(0L) != moved.visualSignature(0L), "so is its anchor")
+        val nf = requireNotNull(nearLight().nearField)
+        val stronger = RelightData(lights = listOf(nearLight().copy(nearField = nf.copy(strength = 2f))))
+        val behind = RelightData(lights = listOf(nearLight().copy(nearField = nf.copy(behindScale = 1.5f))))
+        assertTrue(near.visualSignature(0L) != stronger.visualSignature(0L), "so is its strength")
+        assertTrue(near.visualSignature(0L) != behind.visualSignature(0L), "and how far what lies behind is")
     }
 
     private companion object {

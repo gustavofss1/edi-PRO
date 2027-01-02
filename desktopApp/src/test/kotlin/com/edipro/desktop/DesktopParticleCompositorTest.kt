@@ -46,6 +46,9 @@ import kotlin.io.path.createTempDirectory
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * Particle emitters in the desktop compositor: the particle layer itself (deterministic, follows its pose and its
@@ -464,10 +467,36 @@ class DesktopParticleCompositorTest {
         assertEquals(ay, near.anchorY.toDouble(), 1e-4)
         // The light ends at its reach (the particle light's "alcance").
         assertEquals(160.0 / pxPerHeight, flat[0].radius.toDouble(), 1e-4)
-        // With an analysed depth both the subject light and the soft scene light come from the same body.
+        // On a flat surface the body lights at the light's own intensity, just above the surface.
+        assertEquals(1f, near.strength)
+        assertEquals(0.5f, near.behindScale)
+        // With an analysed depth both the subject light and the soft scene light come from the same body, higher above
+        // the surface and stronger right next to it; what lies behind the subject is farther from it.
         val depth = DesktopParticleCompositor.layerLights(listOf(flame), placement, 640, 360, DesktopParticleCompositor.LightSurface.ANALYSED_DEPTH)
         assertEquals(2, depth.size)
-        assertTrue(depth.all { it.nearField == near })
+        val depthNear = requireNotNull(depth[0].nearField)
+        assertTrue(depth.all { it.nearField == depthNear })
+        assertEquals(near.coreRadius, depthNear.coreRadius)
+        assertEquals(near.anchorX, depthNear.anchorX)
+        assertEquals(near.anchorY, depthNear.anchorY)
+        assertEquals(DesktopParticleCompositor.DEPTH_NEAR_HEIGHT * near.coreRadius, depthNear.height, 1e-6f)
+        assertEquals(DesktopParticleCompositor.DEPTH_BODY_STRENGTH, depthNear.strength, 1e-6f)
+        assertEquals(DesktopParticleCompositor.DEPTH_BEHIND_SCALE, depthNear.behindScale)
+        // The body's own strength: part of the intensity on a flat surface, the near field's strength with a depth
+        // (after the intensity limit).
+        val ball = DesktopParticleCompositor.CanvasLight(
+            0, "fx", 120.0, 100.0, 160.0, 0xFF6FE8FFL, 1.2f, coreRadiusPx = 30.0, nearGain = 1.5f
+        )
+        val ballFlat = DesktopParticleCompositor.layerLights(listOf(ball), placement, 640, 360).single()
+        assertEquals(DesktopParticleCompositor.softKnee(1.2f * 1.5f * DesktopParticleCompositor.FLAT_INTENSITY_GAIN), ballFlat.intensity, 1e-5f)
+        assertEquals(1f, requireNotNull(ballFlat.nearField).strength)
+        val ballDepth = DesktopParticleCompositor.layerLights(listOf(ball), placement, 640, 360, DesktopParticleCompositor.LightSurface.ANALYSED_DEPTH)
+        assertEquals(
+            DesktopParticleCompositor.softKnee(1.2f * DesktopParticleCompositor.DEPTH_INTENSITY_GAIN),
+            ballDepth.sumOf { it.intensity.toDouble() }.toFloat(),
+            1e-5f
+        )
+        assertEquals(DesktopParticleCompositor.DEPTH_BODY_STRENGTH * 1.5f, requireNotNull(ballDepth[0].nearField).strength, 1e-5f)
         // A light made without a body size gets one from its reach.
         val plain = DesktopParticleCompositor.CanvasLight(0, "fx", 120.0, 100.0, 160.0, 0xFFFF8A1FL, 1.2f)
         val plainNear = requireNotNull(DesktopParticleCompositor.layerLights(listOf(plain), placement, 640, 360)[0].nearField)
@@ -478,7 +507,7 @@ class DesktopParticleCompositorTest {
         )
         assertEquals(1, DesktopParticleCompositor.layerLights(listOf(tall), placement, 640, 360).size)
 
-        // From a project: the body of the emitter's light, anchored at the emitter, with the body gain in the intensity.
+        // From a project: the body of the emitter's light, anchored at the emitter, with its own strength.
         val clip = mainClip(flatSource(640, 360, 90, "near_bg"))
         for (type in listOf(ParticleType.FIRE, ParticleType.ENERGY)) {
             val cfg = ParticleEmitterConfig(type = type, seed = 7)
@@ -492,7 +521,174 @@ class DesktopParticleCompositorTest {
             assertEquals(sample.coreRadiusPx.toDouble(), l.coreRadiusPx, 1e-4)
             assertEquals(pose.x.toDouble(), l.anchorX, 1e-3)
             assertEquals(pose.y.toDouble(), l.anchorY, 1e-3)
-            assertEquals(sample.intensity * sample.nearGain, l.intensity, 1e-5f)
+            assertEquals(sample.intensity, l.intensity, 1e-5f)
+            assertEquals(sample.nearGain, l.nearGain, 1e-6f)
+        }
+    }
+
+    /**
+     * A raised finger over a fist in front of a wall (9:16, [w] x [h]) and the depth a depth model gives such a shot:
+     * the wall far back, the fist and the forearm close and rounded, the finger a little closer towards its tip (so
+     * its relief turns down and away from a light above the tip, as in a real analysed depth), soft edges.
+     */
+    private class FingerScene(val rgb: IntArray, val depth: FloatArray, val tipX: Double, val tipY: Double)
+
+    private fun fingerScene(w: Int, h: Int): FingerScene {
+        val s = minOf(w, h).toDouble()
+        val tipX = 0.715 * w
+        val tipY = 0.434 * h
+        val hw = 0.036 * s
+        val fingerTop = tipY + hw
+        val fingerBase = tipY + 0.17 * s
+        val fistX = tipX - 0.03 * s
+        val fistY = tipY + 0.31 * s
+        val fistA = 0.21 * s
+        val fistB = 0.16 * s
+        val armX = tipX - 0.05 * s
+        val armHw = 0.12 * s
+        val raw = FloatArray(w * h)
+        val shade = FloatArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val px = x + 0.5
+            val py = y + 0.5
+            var d = 0.18
+            var sk = 0.0
+            // The forearm: rounded, going back towards the bottom.
+            if (py > fistY) {
+                val u = abs(px - armX) / armHw
+                if (u < 1.0) {
+                    val dome = sqrt(1.0 - u * u)
+                    val v = 0.62 + 0.08 * dome - 0.10 * (py - fistY) / (h - fistY)
+                    if (v > d) { d = v; sk = dome }
+                }
+            }
+            // The fist: a rounded ellipse.
+            val ex = (px - fistX) / fistA
+            val ey = (py - fistY) / fistB
+            val e2 = ex * ex + ey * ey
+            if (e2 < 1.0) {
+                val dome = sqrt(1.0 - e2)
+                val v = 0.70 + 0.10 * dome
+                if (v > d) { d = v; sk = dome }
+            }
+            // The finger: from its rounded tip down into the fist, closer towards the tip.
+            val cy = py.coerceIn(fingerTop, fingerBase)
+            val r = hypot(px - tipX, py - cy) / hw
+            if (r < 1.0) {
+                val dome = sqrt(1.0 - r * r)
+                val along = 0.78 + 0.10 * ((fingerBase - cy) / (fingerBase - fingerTop))
+                val v = along - 0.03 + 0.03 * dome
+                if (v > d) { d = v; sk = dome }
+            }
+            raw[y * w + x] = d.toFloat()
+            shade[y * w + x] = sk.toFloat()
+        }
+        // Soft edges, as a depth model gives them.
+        val br = max(1, (0.006 * s).roundToInt())
+        val tmp = FloatArray(w * h)
+        val depth = FloatArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            var sum = 0f
+            for (k in -br..br) sum += raw[y * w + (x + k).coerceIn(0, w - 1)]
+            tmp[y * w + x] = sum / (2 * br + 1)
+        }
+        for (y in 0 until h) for (x in 0 until w) {
+            var sum = 0f
+            for (k in -br..br) sum += tmp[(y + k).coerceIn(0, h - 1) * w + x]
+            depth[y * w + x] = sum / (2 * br + 1)
+        }
+        val rgb = IntArray(w * h) { i ->
+            if (raw[i] > 0.5f) {
+                val k = 0.78 + 0.22 * shade[i]
+                (0xFF shl 24) or ((178 * k).toInt() shl 16) or ((126 * k).toInt() shl 8) or (102 * k).toInt()
+            } else (0xFF shl 24) or (120 shl 16) or (118 shl 8) or 114
+        }
+        return FingerScene(rgb, depth, tipX, tipY)
+    }
+
+    private fun linearLuma(c: Int): Double {
+        fun lin(v: Int): Double {
+            val a = v / 255.0
+            return if (a <= 0.04045) a / 12.92 else ((a + 0.055) / 1.055).pow(2.4)
+        }
+        return 0.2126 * lin(channel(c, 16)) + 0.7152 * lin(channel(c, 8)) + 0.0722 * lin(channel(c, 0))
+    }
+
+    private fun median(values: MutableList<Double>): Double {
+        assertTrue("enough pixels (${values.size})", values.size >= 20)
+        values.sort()
+        return values[values.size / 2]
+    }
+
+    @Test
+    fun analysedDepthLightsTheFingerAndHandNextToTheEffect() {
+        // The effect at the tip of a raised finger, the clip with an analysed depth (Luz 3D off, as when only the
+        // particle light uses it). Gains are linear-luminance ratios light on / light off, as the E2E harness measures
+        // them, without the pixels the particles cover.
+        val w = 270
+        val h = 480
+        val scene = fingerScene(w, h)
+        val pic = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        pic.setRGB(0, 0, w, h, scene.rgb, 0, w)
+        val picFile = File(dir, "finger_scene.png")
+        ImageIO.write(pic, "png", picFile)
+        val depthFile = File(dir, "finger_scene_depth.png")
+        DesktopRelightDepth.writeDepthPng(scene.depth, w, h, depthFile)
+        val clip = mainClip(picFile, relight = RelightData(enabled = false, hasAiDepthMap = true, depthImagePath = depthFile.absolutePath))
+        val ox = (scene.tipX / w * 2.0 - 1.0).toFloat()
+        val oy = (scene.tipY / h * 2.0 - 1.0).toFloat()
+        val plain = pixels(engine.renderPreviewFrame(project(clip, aspect = P), 1000L, h))
+        assertEquals(w * h, plain.size)
+        val short = minOf(w, h).toDouble()
+        val r = (0.02 * short).toInt()
+        val fy0 = scene.tipY.toInt() + (0.03 * short).toInt()
+        val fx0 = scene.tipX.toInt() - r
+        // Finger window gains the studio falloff of b59884e gave this scene (the light then spread over the whole
+        // subject: the fist took 1.6 to 3.1): the new light must give the finger right under the effect at least that.
+        val before = mapOf(
+            ParticleType.FIRE to 1.912,
+            ParticleType.SPARKS to 2.284,
+            ParticleType.LIGHTNING to 1.618,
+            ParticleType.EMBERS to 1.720,
+            ParticleType.MAGIC_DUST to 2.311
+        )
+        for (type in before.keys + ParticleType.ENERGY) {
+            val cfg = ParticleEmitterConfig(type = type, seed = 3)
+            assertTrue("$type casts light", cfg.light.enabled)
+            val t = 1200L
+            val on = pixels(engine.renderPreviewFrame(project(clip, emitter(cfg, offsetX = ox, offsetY = oy), aspect = P), t, h))
+            val off = pixels(
+                engine.renderPreviewFrame(project(clip, emitter(cfg.copy(light = cfg.light.copy(enabled = false)), offsetX = ox, offsetY = oy), aspect = P), t, h)
+            )
+            assertNeverDarker("$type with an analysed depth", on, off)
+            val finger = ArrayList<Double>()
+            val fist = ArrayList<Double>()
+            val wall = ArrayList<Double>()
+            for (y in 0 until h) for (x in 0 until w) {
+                val i = y * w + x
+                val covered = abs(channel(plain[i], 16) - channel(off[i], 16)) + abs(channel(plain[i], 8) - channel(off[i], 8)) +
+                    abs(channel(plain[i], 0) - channel(off[i], 0)) > 24
+                if (covered) continue
+                val gain = linearLuma(on[i]) / max(linearLuma(off[i]), 1e-4)
+                val d = hypot(x - scene.tipX, y - scene.tipY) / short
+                if (y >= fy0 && y < fy0 + 2 * r && x >= fx0 && x < fx0 + 2 * r) finger += gain
+                if (scene.depth[i] > 0.5f && d >= 0.14 && d < 0.23) fist += gain
+                if (scene.depth[i] < 0.3f && d < 0.35) wall += gain
+            }
+            val fistGain = median(fist)
+            val wallGain = median(wall)
+            val b = before[type]
+            if (b != null) {
+                val fingerGain = median(finger)
+                assertTrue("$type: the finger under the effect $fingerGain, at least the old $b", fingerGain >= b)
+                // The light falls off quickly: the fist a few flame widths away takes much less than the finger.
+                assertTrue("$type: the fist $fistGain stays dim (finger $fingerGain)", fistGain <= 1.45)
+            } else {
+                // An energy ball is a large body right over the fist: the fist is strongly lit.
+                assertTrue("$type: the fist right under the ball $fistGain", fistGain >= 1.8)
+            }
+            // The wall behind the hand is far from a small light at the finger: it keeps its look.
+            assertEquals("$type: the wall behind the subject ($wallGain)", 1.0, wallGain, 0.005)
         }
     }
 

@@ -50,7 +50,8 @@ internal object DesktopParticleCompositor {
 
     /**
      * Renderer z of a particle light on a layer with an analysed depth. The near field places the light just in front
-     * of the surface under it ([NEAR_HEIGHT]); z only tells it apart from [FLAT_LIGHT_Z] (cache keys, the light list).
+     * of the surface under it ([DEPTH_NEAR_HEIGHT]); z only tells it apart from [FLAT_LIGHT_Z] (cache keys, the light
+     * list).
      */
     const val DEPTH_LIGHT_Z = 0.7f
 
@@ -59,6 +60,31 @@ internal object DesktopParticleCompositor {
      * highlight guard is milder than on a flat surface).
      */
     const val DEPTH_INTENSITY_GAIN = 1.25f
+
+    /**
+     * Height of a particle light above the surface under it with an analysed depth, in radii of its glowing body
+     * ([com.edipro.videoeditor.ai.ParticleLightSample.coreRadiusPx]). Higher than on a flat surface ([NEAR_HEIGHT]): the
+     * relief of a depth map turns away from a light right above it (along a raised finger its normals point down and
+     * away from the flame at its tip), so a light just above the surface would only graze the finger and the hand.
+     */
+    const val DEPTH_NEAR_HEIGHT = 1.0f
+
+    /**
+     * Strength of the glowing body with an analysed depth ([RelightNearField.strength], times the body's own
+     * [com.edipro.videoeditor.ai.ParticleLightSample.nearGain]), applied after the intensity limit. A light
+     * [DEPTH_NEAR_HEIGHT] body radii above the surface gives the surface right under it 1 / (1 + height²) of its light
+     * (half of it), so the body is twice as strong, and a little more for the relief that turns away from it: the
+     * finger, the hand or the face right next to the effect takes at least the light the old studio falloff gave it,
+     * while the rest of the subject and the frame do not.
+     */
+    const val DEPTH_BODY_STRENGTH = 2.3f
+
+    /**
+     * [RelightNearField.behindScale] with an analysed depth: what lies behind the subject (the wall, the sky) is much
+     * farther from a light right next to the subject than the subject is thick, so it gets (almost) none of the light,
+     * as a real small light source would give it.
+     */
+    const val DEPTH_BEHIND_SCALE = 1.5f
 
     /**
      * Renderer radius (where the light ends) / particle light reach with an analysed depth: the light's "alcance"
@@ -89,9 +115,9 @@ internal object DesktopParticleCompositor {
     const val FLAT_RADIUS_GAIN = 1.0f
 
     /**
-     * Height of a particle light above the surface under it, in radii of its glowing body
+     * Height of a particle light above the surface under it without relief, in radii of its glowing body
      * ([com.edipro.videoeditor.ai.ParticleLightSample.coreRadiusPx]): close, so the surface right next to the effect
-     * is lit almost at full strength, without a hot pinpoint.
+     * is lit almost at full strength, without a hot pinpoint. See [DEPTH_NEAR_HEIGHT] for an analysed depth.
      */
     const val NEAR_HEIGHT = 0.6f
 
@@ -157,6 +183,9 @@ internal object DesktopParticleCompositor {
     /** Lights dimmer than this add nothing visible (the renderer skips lights at or below 0.005). */
     private const val MIN_INTENSITY = 0.01f
 
+    /** Upper limit of a glowing body's [CanvasLight.nearGain] (a broken value must not blow the picture out). */
+    private const val MAX_NEAR_GAIN = 4f
+
     /** Layers drawn with less alpha than this are skipped by the compositor. */
     private const val MIN_LAYER_ALPHA = 0.005f
 
@@ -172,17 +201,18 @@ internal object DesktopParticleCompositor {
         val y: Double,
         val radiusPx: Double,
         val colorArgb: Long,
-        /**
-         * Includes the flicker / strikes / pulse, the strength of the glowing body next to the scene
-         * ([com.edipro.videoeditor.ai.ParticleLightSample.nearGain]), the layer opacity, its animation alpha and its
-         * video fades.
-         */
+        /** Includes the flicker / strikes / pulse, the layer opacity, its animation alpha and its video fades. */
         val intensity: Float,
         /** Radius of the glowing body (see [com.edipro.videoeditor.ai.ParticleLightSample.coreRadiusPx]); 0 = unknown. */
         val coreRadiusPx: Double = 0.0,
         /** Where the glowing body starts (the emitter); the body runs from here to [x] / [y]. */
         val anchorX: Double = x,
-        val anchorY: Double = y
+        val anchorY: Double = y,
+        /**
+         * Strength of the glowing body next to the scene, relative to [intensity]
+         * ([com.edipro.videoeditor.ai.ParticleLightSample.nearGain]).
+         */
+        val nearGain: Float = 1f
     )
 
     fun configOf(item: OverlayItem): ParticleEmitterConfig = item.particles ?: DEFAULT_CONFIG
@@ -279,9 +309,9 @@ internal object DesktopParticleCompositor {
             if (!(alpha > MIN_LAYER_ALPHA)) continue
             val pose = ParticleTrackResolver.emitterPoseAt(state, item, cfg, localMs, canvasW, canvasH, pixelSnap = true)
             val sample = ParticleSystem.lightAt(cfg, localMs, simOriginMs(item, cfg), pose, canvasW, canvasH) ?: continue
-            val nearGain = if (sample.nearGain.isFinite()) sample.nearGain.coerceIn(0f, 4f) else 1f
-            val intensity = sample.intensity * nearGain * alpha
-            if (!(intensity > MIN_INTENSITY) || !sample.x.isFinite() || !sample.y.isFinite() || !sample.radiusPx.isFinite()) continue
+            val nearGain = if (sample.nearGain.isFinite()) sample.nearGain.coerceIn(0f, MAX_NEAR_GAIN) else 1f
+            val intensity = sample.intensity * alpha
+            if (!(intensity * nearGain > MIN_INTENSITY) || !sample.x.isFinite() || !sample.y.isFinite() || !sample.radiusPx.isFinite()) continue
             val list = out ?: ArrayList<CanvasLight>(2).also { out = it }
             val anchorOk = sample.anchorX.isFinite() && sample.anchorY.isFinite()
             list.add(
@@ -295,7 +325,8 @@ internal object DesktopParticleCompositor {
                     intensity = intensity,
                     coreRadiusPx = if (sample.coreRadiusPx.isFinite()) sample.coreRadiusPx.toDouble() else 0.0,
                     anchorX = if (anchorOk) sample.anchorX.toDouble() else sample.x.toDouble(),
-                    anchorY = if (anchorOk) sample.anchorY.toDouble() else sample.y.toDouble()
+                    anchorY = if (anchorOk) sample.anchorY.toDouble() else sample.y.toDouble(),
+                    nearGain = nearGain
                 )
             )
         }
@@ -317,7 +348,9 @@ internal object DesktopParticleCompositor {
      * unclamped inverse, so a light just outside the picture still lights its edge; the reach and the body radius are
      * converted from canvas px to oriented-image heights. Lights whose reach does not touch the picture are dropped.
      * With [LightSurface.ANALYSED_DEPTH] each light is split between the subject (closer than the depth split, or than
-     * the surface the effect is on) and the whole scene, see [DEPTH_BACKGROUND_SHARE].
+     * the surface the effect is on) and the whole scene, see [DEPTH_BACKGROUND_SHARE]; its body sits higher above the
+     * surface and is stronger right next to it ([DEPTH_NEAR_HEIGHT], [DEPTH_BODY_STRENGTH]) and what lies behind the
+     * subject is farther from it ([DEPTH_BEHIND_SCALE]).
      */
     fun layerLights(
         lights: List<CanvasLight>,
@@ -332,6 +365,7 @@ internal object DesktopParticleCompositor {
         val depth = surface == LightSurface.ANALYSED_DEPTH
         val z = if (depth) DEPTH_LIGHT_Z else FLAT_LIGHT_Z
         val intensityGain = if (depth) DEPTH_INTENSITY_GAIN else FLAT_INTENSITY_GAIN
+        val height = if (depth) DEPTH_NEAR_HEIGHT.toDouble() else NEAR_HEIGHT.toDouble()
         val radiusGain = if (depth) DEPTH_RADIUS_GAIN else FLAT_RADIUS_GAIN
         val aspect = orientedW.toDouble() / orientedH.toDouble()
         var out: ArrayList<VirtualLight3D>? = null
@@ -349,16 +383,21 @@ internal object DesktopParticleCompositor {
             // around the glowing body (a segment from its start to the light).
             val du = radius / aspect
             if (max(lx, ax) + du < 0.0 || min(lx, ax) - du > 1.0 || max(ly, ay) + radius < 0.0 || min(ly, ay) - radius > 1.0) continue
-            val intensity = softKnee(l.intensity * intensityGain).coerceIn(0f, MAX_INTENSITY)
+            val nearGain = if (l.nearGain.isFinite()) l.nearGain.coerceIn(0f, MAX_NEAR_GAIN) else 1f
+            // With an analysed depth the body's own strength comes after the intensity limit (a large energy ball or
+            // a spray of white-hot sparks is not compressed with the flicker and the strikes); on a flat surface it is
+            // part of the intensity.
+            val intensity = softKnee((if (depth) l.intensity else l.intensity * nearGain) * intensityGain).coerceIn(0f, MAX_INTENSITY)
             if (!(intensity > MIN_INTENSITY)) continue
             val corePx = if (l.coreRadiusPx > 0.0 && l.coreRadiusPx.isFinite()) l.coreRadiusPx else l.radiusPx * FALLBACK_CORE_SHARE
             val core = (corePx / pxPerHeight).coerceIn(MIN_CORE, MAX_CORE)
-            val nearField = RelightNearField(
+            val body = RelightNearField(
                 coreRadius = core.toFloat(),
-                height = (core * NEAR_HEIGHT).toFloat(),
+                height = (core * height).toFloat(),
                 anchorX = ax.toFloat(),
                 anchorY = ay.toFloat()
             )
+            val nearField = if (depth) body.copy(strength = DEPTH_BODY_STRENGTH * nearGain, behindScale = DEPTH_BEHIND_SCALE) else body
             val list = out ?: ArrayList<VirtualLight3D>(lights.size * 2).also { out = it }
             fun add(zone: RelightTargetZone, share: Float, suffix: String) {
                 val i = intensity * share

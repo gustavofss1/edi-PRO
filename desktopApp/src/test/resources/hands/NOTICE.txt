@@ -1,0 +1,7 @@
+Fotos de mãos usadas nos testes do rastreamento de partículas.
+
+pointing_up.jpg e right_hands.jpg são imagens de teste do MediaPipe
+(https://storage.googleapis.com/mediapipe-assets/pointing_up.jpg e
+https://storage.googleapis.com/mediapipe-assets/right_hands.jpg), Copyright The MediaPipe Authors,
+distribuídas sob a Apache License 2.0 (texto completo em
+desktopApp/src/main/resources/models/hand/LICENSE-MediaPipe.txt). Sem alterações.

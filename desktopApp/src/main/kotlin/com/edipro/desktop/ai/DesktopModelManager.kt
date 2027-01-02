@@ -34,6 +34,35 @@ class DesktopModelManager(
         const val MOSSFORMER_FILE = "mossformer2_se_48k_int8.onnx"
         const val MOSSFORMER_MIN_BYTES = 50L * 1024L * 1024L
         const val MOSSFORMER_EXPECTED_MB = 94.3f
+
+        /** Bundled MediaPipe hand models (classpath resources, see `models/hand/NOTICE.txt`). */
+        const val HAND_PALM_RESOURCE = "models/hand/palm_detection_full.onnx"
+        const val HAND_LANDMARK_RESOURCE = "models/hand/hand_landmark_full.onnx"
+        const val HAND_PALM_BYTES = 2_299_041L
+        const val HAND_LANDMARK_BYTES = 5_450_530L
+
+        /** Shown when the bundled hand models are missing or damaged (a broken installation). */
+        const val HAND_MODELS_MISSING_MESSAGE =
+            "Os modelos de mãos não foram encontrados nesta instalação. Reinstale o EdiPRO Studio."
+
+        private fun resourceLength(path: String): Long {
+            val url = DesktopModelManager::class.java.classLoader.getResource(path) ?: return -1L
+            return runCatching {
+                val conn = url.openConnection()
+                conn.useCaches = false
+                val len = conn.contentLengthLong
+                runCatching { conn.getInputStream().close() }
+                len
+            }.getOrDefault(-1L)
+        }
+
+        private fun readResource(path: String, expectedBytes: Long): ByteArray {
+            val stream = DesktopModelManager::class.java.classLoader.getResourceAsStream(path)
+                ?: throw IllegalStateException(HAND_MODELS_MISSING_MESSAGE)
+            val bytes = stream.use { it.readBytes() }
+            if (bytes.size.toLong() != expectedBytes) throw IllegalStateException(HAND_MODELS_MISSING_MESSAGE)
+            return bytes
+        }
     }
 
     // ---- File resolvers ----
@@ -102,6 +131,23 @@ class DesktopModelManager(
     fun whisperStatus(v: WhisperModelVariant): AiModelStatus {
         return if (isWhisperReady(v)) AiModelStatus.Ready else AiModelStatus.NotDownloaded
     }
+
+    // ---- Bundled hand models (no download: they ship inside the app) ----
+
+    /** True when both hand models are on the classpath with their exact sizes. */
+    fun isHandTrackerReady(): Boolean =
+        resourceLength(HAND_PALM_RESOURCE) == HAND_PALM_BYTES &&
+            resourceLength(HAND_LANDMARK_RESOURCE) == HAND_LANDMARK_BYTES
+
+    /** Always [AiModelStatus.Ready] in a good installation; an error (never "download") when the files are missing. */
+    fun handTrackerStatus(): AiModelStatus =
+        if (isHandTrackerReady()) AiModelStatus.Ready else AiModelStatus.Error(HAND_MODELS_MISSING_MESSAGE)
+
+    /** Bytes of the palm detector, for `OrtEnvironment.createSession(bytes, options)`. Throws when it is missing. */
+    fun handPalmModelBytes(): ByteArray = readResource(HAND_PALM_RESOURCE, HAND_PALM_BYTES)
+
+    /** Bytes of the hand landmark model. Throws when it is missing. */
+    fun handLandmarkModelBytes(): ByteArray = readResource(HAND_LANDMARK_RESOURCE, HAND_LANDMARK_BYTES)
 
     // ---- Downloads ----
 

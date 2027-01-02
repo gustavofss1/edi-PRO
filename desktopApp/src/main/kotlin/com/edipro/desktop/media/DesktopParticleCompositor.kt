@@ -115,6 +115,19 @@ internal object DesktopParticleCompositor {
      */
     private const val ALBEDO_OFFSET = 16f
 
+    /**
+     * Share of a lights-only particle light (in 1/256) that a pixel keeps, by its own brightness (Rec. 709 luma,
+     * 0..255). Dark and mid tones (skin, hands, clothes, a room) take all of it; the brightest pixels take less and
+     * less, because in a photo they are mostly sky, sea, lamps and windows, which a light in front of them does not
+     * brighten, or highlights that could only clip to white. On a flat surface (no depth map: the light cannot tell
+     * the person from the bright sky behind them) the guard is strong; with an analysed depth the light already falls
+     * on the subject, so only the brightest tones are eased.
+     */
+    private val FLAT_HIGHLIGHT_GUARD = highlightGuardTable(start = 0.42, end = 0.92, floor = 0.12)
+    private val DEPTH_HIGHLIGHT_GUARD = highlightGuardTable(start = 0.62, end = 0.98, floor = 0.45)
+
+    private const val ALPHA_MASK = -0x1000000
+
     /** Renderer limits (Relight3DRenderer clamps to the same range). */
     private const val MIN_RADIUS = 0.12
     private const val MAX_RADIUS = 1.8
@@ -199,6 +212,19 @@ internal object DesktopParticleCompositor {
         // Blend modes: the particles on a transparent layer, then blended into the canvas (bounds only).
         val layer = IntArray(w * h)
         ParticleRenderer.compositeInto(frame, layer, w, h, 1f)
+        val direct = directArgbPixels(canvas)
+        if (direct != null) {
+            // In place, straight into the canvas pixels (the layer and the canvas share their layout).
+            val mode = item.blendMode
+            for (y in top until bottom) {
+                val row = y * w
+                for (i in row + left until row + right) {
+                    val s = layer[i]
+                    if ((s ushr 24) != 0) direct[i] = VisualFxProcessor.blendArgbPixel(direct[i], s, mode, layerAlpha)
+                }
+            }
+            return
+        }
         val src = IntArray(bw * bh)
         for (row in 0 until bh) System.arraycopy(layer, (top + row) * w + left, src, row * bw, bw)
         val dst = IntArray(bw * bh)
@@ -344,18 +370,22 @@ internal object DesktopParticleCompositor {
      * - without: the particle lights alone, adding light only. A depth map analysed for the layer (even with the
      *   Luz 3D turned off) makes them light the person in 3D; without one they fall on a flat surface, which gives
      *   the same predictable glow on a face, a hand or a landscape (a synthetic relief would invent a portrait).
+     *
+     * [depthReadable] tells whether the layer's analysed depth can be read for this frame (asked only when particle
+     * lights are active): a depth map that is missing or broken (moved, deleted, a partial analysis) counts as none.
      */
     fun layerRelight(
         layerRelight: RelightData?,
         lights: List<CanvasLight>,
         placement: ClipPlacement?,
         orientedW: Int,
-        orientedH: Int
+        orientedH: Int,
+        depthReadable: (RelightData) -> Boolean = { true }
     ): LayerRelight {
         val own = layerRelight?.takeIf { it.enabled }
         val unchanged = LayerRelight(own, lightsOnly = false, depthSource = own, flatDepth = false)
         if (lights.isEmpty() || placement == null) return unchanged
-        val depth = layerRelight?.takeIf { it.hasAiDepthMap }
+        val depth = layerRelight?.takeIf { it.hasAiDepthMap && depthReadable(it) }
         val surface = if (depth != null) LightSurface.ANALYSED_DEPTH else LightSurface.FLAT
         val particleLights = layerLights(lights, placement, orientedW, orientedH, surface)
         if (particleLights.isEmpty()) return unchanged
@@ -372,6 +402,47 @@ internal object DesktopParticleCompositor {
         val workingHeight = lightWorkingHeight(placement.canvasPxPerOrientedHeight(), analysedDepth = depth != null)
         return LayerRelight(config, lightsOnly = true, depthSource = depth, flatDepth = depth == null, workingHeight = workingHeight)
     }
+
+    /** True when the analysed depth of [request] can be read (decoded once, then cached like the depth fields). */
+    fun depthReadable(request: RelightDepthRequest?): Boolean =
+        request != null && DesktopRelightDepth.loadGrid(request.pathA) != null
+
+    /**
+     * Eases, in place, the light that the lights-only render [lit] added to [src] (both [width] x [height], straight
+     * ARGB) on bright pixels, see [FLAT_HIGHLIGHT_GUARD]. [flatSurface]: the light fell on a flat surface (no depth
+     * map). Never darker than [src], never brighter than [lit].
+     */
+    fun guardHighlights(src: IntArray, lit: IntArray, width: Int, height: Int, flatSurface: Boolean) {
+        val guard = highlightGuard(flatSurface)
+        forRowBands(height) { r0, r1 ->
+            for (i in r0 * width until r1 * width) {
+                val l = lit[i]
+                val s = src[i]
+                if (l == s) continue
+                val k = guard[luma(s)]
+                if (k >= 256) continue
+                val sr = (s ushr 16) and 0xFF
+                val sg = (s ushr 8) and 0xFF
+                val sb = s and 0xFF
+                val r = sr + (((((l ushr 16) and 0xFF) - sr) * k + 128) shr 8)
+                val g = sg + (((((l ushr 8) and 0xFF) - sg) * k + 128) shr 8)
+                val b = sb + ((((l and 0xFF) - sb) * k + 128) shr 8)
+                lit[i] = (l and ALPHA_MASK) or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+
+    private fun highlightGuard(flatSurface: Boolean): IntArray = if (flatSurface) FLAT_HIGHLIGHT_GUARD else DEPTH_HIGHLIGHT_GUARD
+
+    /** Guard curve: 256 up to luma [start], then easing (smoothstep) down to [floor] at [end] (fractions of 255). */
+    private fun highlightGuardTable(start: Double, end: Double, floor: Double): IntArray = IntArray(256) { y ->
+        val t = ((y / 255.0 - start) / (end - start)).coerceIn(0.0, 1.0)
+        ((1.0 - (1.0 - floor) * t * t * (3.0 - 2.0 * t)) * 256.0).roundToInt()
+    }
+
+    /** Rec. 709 luma of a straight ARGB colour, 0..255. */
+    private fun luma(c: Int): Int =
+        (54 * ((c ushr 16) and 0xFF) + 183 * ((c ushr 8) and 0xFF) + 19 * (c and 0xFF) + 128) ushr 8
 
     /**
      * Rows a lights-only particle light is computed at for a picture shown [shownHeightPx] canvas px tall
@@ -393,7 +464,8 @@ internal object DesktopParticleCompositor {
      * colour gets (see [ALBEDO_OFFSET]). Lights-only never darkens and a particle light varies smoothly, so the result
      * matches a full-resolution render once the picture is drawn at (or below) the working size, at a fraction of the
      * cost for a large photo; the picture itself keeps every detail, and where no light falls it is left exactly as it
-     * was (no sharpness change when the light flickers off).
+     * was (no sharpness change when the light flickers off). Bright pixels are guarded like the full render (see
+     * [guardHighlights]), each by its own full-resolution brightness.
      */
     fun relightLightsOnlyReduced(
         srcPixels: IntArray,
@@ -438,9 +510,9 @@ internal object DesktopParticleCompositor {
             work.firstLit[y] = first
             work.lastLit[y] = last
         } }
-        val out = srcPixels.copyOf(width * height)
-        if (work.firstLit.all { it < 0 }) return out
-        addUpsampled(out, width, height, work)
+        if (work.firstLit.all { it < 0 }) return srcPixels.copyOf(width * height)
+        val out = IntArray(width * height)
+        addUpsampled(srcPixels, out, width, height, work, highlightGuard(flatSurface = request == null))
         return out
     }
 
@@ -515,10 +587,11 @@ internal object DesktopParticleCompositor {
     }
 
     /**
-     * Adds the light of [work] to [dst] ([w] x [h]) in place: the working gains, bilinearly upsampled (centre-aligned,
-     * one working row pair at a time), applied to each pixel's own colour.
+     * Writes [src] ([w] x [h]) plus the light of [work] into [dst]: the working gains, bilinearly upsampled
+     * (centre-aligned, one working row pair at a time), applied to each pixel's own colour and eased on bright pixels
+     * by [guard] (see [FLAT_HIGHLIGHT_GUARD]). Rows are copied and lit band by band on every core.
      */
-    private fun addUpsampled(dst: IntArray, w: Int, h: Int, work: WorkingLight) {
+    private fun addUpsampled(src: IntArray, dst: IntArray, w: Int, h: Int, work: WorkingLight, guard: IntArray) {
         val sw = work.w
         val sh = work.h
         val cx0 = IntArray(w)
@@ -534,6 +607,7 @@ internal object DesktopParticleCompositor {
         }
         val taps = ColumnTaps(cx0, cx1, cwx)
         forRowBands(h) { r0, r1 ->
+            System.arraycopy(src, r0 * w, dst, r0 * w, (r1 - r0) * w)
             var top = GainRow(w)
             var bottom = GainRow(w)
             for (y in r0 until r1) {
@@ -571,14 +645,15 @@ internal object DesktopParticleCompositor {
                     val gg = tG[x] + (bG[x] - tG[x]) * wy
                     val gb = tB[x] + (bB[x] - tB[x]) * wy
                     if (gr <= 0f && gg <= 0f && gb <= 0f) continue
-                    val p = dst[base + x]
+                    val p = src[base + x]
+                    val k = guard[luma(p)] * (1f / 256f)
                     val sr = (p ushr 16) and 0xFF
                     val sg = (p ushr 8) and 0xFF
                     val sb = p and 0xFF
-                    val r = min(255, sr + ((sr + ALBEDO_OFFSET) * gr + 0.5f).toInt())
-                    val g = min(255, sg + ((sg + ALBEDO_OFFSET) * gg + 0.5f).toInt())
-                    val b = min(255, sb + ((sb + ALBEDO_OFFSET) * gb + 0.5f).toInt())
-                    dst[base + x] = (p and (0xFF shl 24)) or (r shl 16) or (g shl 8) or b
+                    val r = min(255, sr + ((sr + ALBEDO_OFFSET) * gr * k + 0.5f).toInt())
+                    val g = min(255, sg + ((sg + ALBEDO_OFFSET) * gg * k + 0.5f).toInt())
+                    val b = min(255, sb + ((sb + ALBEDO_OFFSET) * gb * k + 0.5f).toInt())
+                    dst[base + x] = (p and ALPHA_MASK) or (r shl 16) or (g shl 8) or b
                 }
             }
         }

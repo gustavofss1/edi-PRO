@@ -398,6 +398,14 @@ class DesktopParticleCompositorTest {
         val (fg, scene) = depth.config!!.lights
         assertTrue("foreground ${fg.intensity} > scene ${scene.intensity}", fg.intensity > 3f * scene.intensity)
 
+        // A depth map that cannot be read this frame counts as none: the flat surface, not an invented relief.
+        val unreadable = DesktopParticleCompositor.layerRelight(analysed, listOf(light), placement, 640, 360) { false }
+        assertTrue(unreadable.lightsOnly)
+        assertTrue(unreadable.flatDepth)
+        assertNull(unreadable.depthSource)
+        assertEquals(flatLights, unreadable.config!!.lights)
+        assertEquals(flat.workingHeight, unreadable.workingHeight)
+
         // The layer's own Luz 3D: the particle light joins its lights, with its ambient and depth.
         val key = VirtualLight3D(id = "key")
         val own = RelightData(enabled = true, lights = listOf(key))
@@ -443,6 +451,7 @@ class DesktopParticleCompositorTest {
         )
         val cfg = RelightData(enabled = true, portraitBlur = 0f, lights = listOf(light))
         val full = DesktopRelightDepth.relightParallel(src, w, h, Relight3DRenderer.flatDepthField(w, h), cfg, 0L, lightsOnly = true)
+        DesktopParticleCompositor.guardHighlights(src, full, w, h, flatSurface = true)
         // Shown at 400 rows (half size) on a flat surface: the light is computed at 240 rows.
         val working = DesktopParticleCompositor.lightWorkingHeight(400.0, analysedDepth = false)
         assertEquals(240, working)
@@ -492,6 +501,101 @@ class DesktopParticleCompositorTest {
         assertEquals(0, DesktopParticleCompositor.lightWorkingHeight(0.0))
         assertFalse(DesktopParticleCompositor.useReducedLight(667, 600))
         assertFalse(DesktopParticleCompositor.useReducedLight(2668, 0))
+    }
+
+    @Test
+    fun particleLightKeepsABrightSkyAndLightsTheSubject() {
+        // Left half a bright sky, right half skin in shade; the emitter in the middle lights both at the same distance.
+        fun splitSource(w: Int, h: Int, name: String): File {
+            val img = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+            val g = img.createGraphics()
+            g.color = Color(180, 209, 241)
+            g.fillRect(0, 0, w / 2, h)
+            g.color = Color(156, 97, 82)
+            g.fillRect(w / 2, 0, w - w / 2, h)
+            g.dispose()
+            val f = File(dir, "$name.png")
+            ImageIO.write(img, "png", f)
+            return f
+        }
+        val fire = ParticleEmitterConfig(type = ParticleType.FIRE, seed = 7)
+        val t = 1500L
+        // A picture lit at full size and a large photo lit at a reduced size (same look once shown).
+        for ((sw, sh) in listOf(480 to 270, 1920 to 1080)) {
+            val clip = mainClip(splitSource(sw, sh, "sky_skin_$sw"))
+            val on = pixels(engine.renderPreviewFrame(project(clip, emitter(fire)), t, LONG_EDGE))
+            val off = pixels(engine.renderPreviewFrame(project(clip, emitter(fire.copy(light = fire.light.copy(enabled = false)))), t, LONG_EDGE))
+            assertNeverDarker("sky and skin ($sw px)", on, off)
+            val w = 480
+            val h = 270
+            val y0 = (0.5 * h + 0.1 * h).toInt()
+            val dx = (0.3 * h).toInt()
+            val sky = meanGain(on, off, w, w / 2 - dx - 8, y0, w / 2 - dx + 8, y0 + 16)
+            val skin = meanGain(on, off, w, w / 2 + dx - 8, y0, w / 2 + dx + 8, y0 + 16)
+            assertTrue("the subject is lit ($sw px): ${skin.toList()}", skin[0] > 8.0 && skin[0] > skin[2])
+            assertTrue("the sky keeps most of its look ($sw px): sky ${sky.toList()} vs skin ${skin.toList()}", sky[0] < 0.5 * skin[0])
+            // The sky stays blue: never washed out towards white.
+            for (y in 0 until h) for (x in 0 until w / 2 - 4) {
+                val c = on[y * w + x]
+                val o = off[y * w + x]
+                if (o != c && channel(o, 0) - channel(o, 16) > 50) {
+                    assertTrue("sky pixel ($x, $y) washed out: ${Integer.toHexString(o)} -> ${Integer.toHexString(c)}", channel(c, 0) - channel(c, 16) > 35)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun highlightGuardEasesBrightPixelsOnly() {
+        val src = intArrayOf(0xFF202020.toInt(), 0xFF9C6152.toInt(), 0xFFB4D1F1.toInt(), 0x80F0F0F0.toInt())
+        val lit = intArrayOf(0xFF403020.toInt(), 0xFFD08A60.toInt(), 0xFFF2EDF9.toInt(), 0x80FFFFFF.toInt())
+        for (flat in listOf(true, false)) {
+            val out = lit.copyOf()
+            DesktopParticleCompositor.guardHighlights(src, out, 2, 2, flatSurface = flat)
+            assertEquals("a dark pixel keeps all its light", lit[0], out[0])
+            assertEquals("skin keeps all its light", lit[1], out[1])
+            for (i in src.indices) {
+                assertEquals("alpha kept", lit[i] ushr 24, out[i] ushr 24)
+                for (shift in intArrayOf(16, 8, 0)) {
+                    assertTrue("never darker than the picture", channel(out[i], shift) >= channel(src[i], shift))
+                    assertTrue("never brighter than the light", channel(out[i], shift) <= channel(lit[i], shift))
+                }
+            }
+            val skyAdded = channel(out[2], 16) - channel(src[2], 16)
+            assertTrue("the sky takes less of the light (flat $flat): +$skyAdded of +${channel(lit[2], 16) - channel(src[2], 16)}", skyAdded < 62)
+            if (flat) assertTrue("flat surface: the sky takes a small share (+$skyAdded)", skyAdded <= 20)
+        }
+    }
+
+    @Test
+    fun missingOrBrokenAnalysedDepthLightsLikeAFlatSurface() {
+        val src = flatSource(640, 360, 90, "missing_depth_bg")
+        val energy = ParticleEmitterConfig(type = ParticleType.ENERGY, seed = 3)
+        val t = 1500L
+        val flat = pixels(engine.renderPreviewFrame(project(mainClip(src), emitter(energy)), t, LONG_EDGE))
+        val broken = File(dir, "broken_depth.png").apply { writeText("not a picture") }
+        val missing = File(dir, "moved_away_depth.png")
+        for ((label, path) in listOf("missing" to missing.absolutePath, "broken" to broken.absolutePath)) {
+            val relight = RelightData(enabled = false, hasAiDepthMap = true, depthImagePath = path)
+            val lit = pixels(engine.renderPreviewFrame(project(mainClip(src, relight = relight), emitter(energy)), t, LONG_EDGE))
+            assertArrayEquals("$label depth map: the light falls as on a flat surface", flat, lit)
+        }
+        // The same on a photo layer below the emitter.
+        val photoFile = flatSource(400, 400, 100, "missing_depth_photo")
+        fun photo(relight: RelightData?) = OverlayItem(
+            id = "photo", type = OverlayType.IMAGE, uriString = photoFile.absolutePath, displayName = "photo", startMs = 0L,
+            sourceDurationMs = 4000L, trimEndMs = 4000L, relight = relight
+        )
+        val clip = mainClip(src)
+        val flatPhoto = pixels(engine.renderPreviewFrame(project(clip, photo(null), emitter(energy)), t, LONG_EDGE))
+        val missingPhoto = pixels(
+            engine.renderPreviewFrame(
+                project(clip, photo(RelightData(enabled = false, hasAiDepthMap = true, depthImagePath = missing.absolutePath)), emitter(energy)),
+                t,
+                LONG_EDGE
+            )
+        )
+        assertArrayEquals("photo with a missing depth map", flatPhoto, missingPhoto)
     }
 
     @Test

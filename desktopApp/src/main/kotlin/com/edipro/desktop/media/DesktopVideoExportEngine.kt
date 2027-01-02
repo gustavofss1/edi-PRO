@@ -81,10 +81,10 @@ object DesktopFrameCompositor {
      * for older callers, from [depthPngPath] as-is; without a readable depth a synthetic portrait depth is used so the
      * lights still respond, or, with [flatDepthWithoutMap], a flat surface (the light falls off evenly around its
      * position, whatever the picture shows). [lightsOnly] only adds the lights' light (no ambient change, never
-     * darker), for lights that come from outside the clip's own Luz 3D (particle emitters); with
-     * [lightsOnlyWorkingHeight] (> 0) that light is computed at about that many rows when the picture is much larger
-     * (a photo shown small) and added back at full resolution. Depth fields are cached and the lighting runs on every
-     * core.
+     * darker, eased on bright pixels such as a sky), for lights that come from outside the clip's own Luz 3D
+     * (particle emitters); with [lightsOnlyWorkingHeight] (> 0) that light is computed at about that many rows when the
+     * picture is much larger (a photo shown small) and added back at full resolution. Depth fields are cached and the
+     * lighting runs on every core.
      */
     fun renderRelitBufferedImage(
         src: BufferedImage,
@@ -135,7 +135,9 @@ object DesktopFrameCompositor {
                 config = config,
                 localOutputTimeMs = localOutputTimeMs,
                 lightsOnly = lightsOnly
-            )
+            ).also { lit ->
+                if (lightsOnly) DesktopParticleCompositor.guardHighlights(srcPixels, lit, w, h, flatSurface = request == null)
+            }
         }
         return DesktopParticleCompositor.wrapArgb(outPixels, w, h)
     }
@@ -1153,7 +1155,9 @@ class DesktopVideoExportEngine {
                 if (placement != null && placementSink != null) {
                     placementSink.add(RenderedLayerPlacement(clip.id, false, clip.uriString, rawImg.width, rawImg.height, placement))
                 }
-                val lit = DesktopParticleCompositor.layerRelight(clip.relight, particleLights, placement, oriented.width, oriented.height)
+                val lit = DesktopParticleCompositor.layerRelight(clip.relight, particleLights, placement, oriented.width, oriented.height) {
+                    DesktopParticleCompositor.depthReadable(depthRequest)
+                }
                 val working = DesktopFrameCompositor.applyVisualFxBufferedImage(
                     src = oriented,
                     chromaKey = clip.chromaKey,
@@ -1342,11 +1346,14 @@ class DesktopVideoExportEngine {
                 if (placement != null && placementSink != null) {
                     mediaPlacement = RenderedLayerPlacement(item.id, true, item.uriString, rawImg.width, rawImg.height, placement)
                 }
-                val lit = DesktopParticleCompositor.layerRelight(item.relight, particleLights, placement, oriented.width, oriented.height)
-                val depthRelight = lit.depthSource
-                val dLookup = if (depthRelight != null && item.type == OverlayType.VIDEO && depthRelight.isVideoSequence) {
-                    (item.trimStartMs + srcOff - depthRelight.sourceTrimStartMs).coerceAtLeast(0L)
+                fun depthLookup(rl: RelightData): Long = if (item.type == OverlayType.VIDEO && rl.isVideoSequence) {
+                    (item.trimStartMs + srcOff - rl.sourceTrimStartMs).coerceAtLeast(0L)
                 } else 0L
+                val lit = DesktopParticleCompositor.layerRelight(item.relight, particleLights, placement, oriented.width, oriented.height) { rl ->
+                    DesktopParticleCompositor.depthReadable(rl.resolveDepthRequest(depthLookup(rl)))
+                }
+                val depthRelight = lit.depthSource
+                val dLookup = depthRelight?.let(::depthLookup) ?: 0L
                 DesktopFrameCompositor.applyVisualFxBufferedImage(
                     src = oriented,
                     chromaKey = item.chromaKey,

@@ -45,8 +45,9 @@ class DetectedHand(
 /**
  * Follows a hand or an object through a clip so a particle emitter can stick to it.
  *
- * The work runs in the isolated AI worker JVM. Cancelling the calling coroutine stops the worker and its FFmpeg
- * child.
+ * The work runs in isolated AI worker JVMs. Cancelling [track] stops its worker and FFmpeg at once. [detectHands] runs in
+ * one warm worker shared by the whole app (it leaves by itself after a while without calls), so the pick mode's calls
+ * skip the JVM start and the model loading; cancelling one returns at once and its late answer is dropped.
  */
 class DesktopParticleTracker(private val models: DesktopModelManager) {
 
@@ -93,15 +94,23 @@ class DesktopParticleTracker(private val models: DesktopModelManager) {
             isVideo = isVideo,
             trackSeedSourceMs = sourceMs.coerceAtLeast(0L)
         )
-        return DesktopAiWorkerClient.runIsolatedJob(request, DETECT_HEAP_MB, QUICK_JOB_JVM_ARGS) { _, _ -> }
-            .mapCatching { DesktopAiWorkerClient.toDetectedHands(it) }
+        val result = warmHands.run(request, DETECT_TIMEOUT_MS)
+            ?: DesktopAiWorkerClient.runIsolatedJob(request, DETECT_HEAP_MB, QUICK_JOB_JVM_ARGS) { _, _ -> }
+        return result.mapCatching { DesktopAiWorkerClient.toDetectedHands(it) }
     }
 
-    private companion object {
+    internal companion object {
         /** Frames are streamed, never all held: 1 GB of heap is plenty even for long clips. */
-        const val TRACK_HEAP_MB = 1024
-        const val DETECT_HEAP_MB = 512
-        /** One frame of work: a JVM that starts fast beats one that runs fast. */
-        val QUICK_JOB_JVM_ARGS = listOf("-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-Xshare:auto")
+        private const val TRACK_HEAP_MB = 1024
+        private const val DETECT_HEAP_MB = 512
+        /** Small jobs: a JVM that starts fast beats one that runs fast. */
+        private val QUICK_JOB_JVM_ARGS = listOf("-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-Xshare:auto")
+        /** One frame takes well under a second; a call this long means the worker hangs (it is then replaced). */
+        private const val DETECT_TIMEOUT_MS = 30_000L
+        /** The warm worker leaves after this long without a call (the pick mode calls on every new frame). */
+        private const val WARM_IDLE_EXIT_MS = 90_000L
+
+        /** The app's warm hand-detection worker. */
+        internal val warmHands = WarmAiWorker(DesktopAiWorkerMain.JOB_HANDS_SERVER, DETECT_HEAP_MB, QUICK_JOB_JVM_ARGS, WARM_IDLE_EXIT_MS)
     }
 }

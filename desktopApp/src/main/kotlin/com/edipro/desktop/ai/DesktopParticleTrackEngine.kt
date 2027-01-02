@@ -14,6 +14,7 @@ import com.edipro.videoeditor.ai.TrackSmoothing
 import com.edipro.videoeditor.model.ParticleAnchor
 import com.edipro.videoeditor.model.ParticleTrackData
 import com.edipro.videoeditor.model.ParticleTrackMode
+import com.edipro.videoeditor.model.ParticleTrackPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -42,13 +43,26 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** One decoded analysis frame: packed `0xAARRGGBB`, row-major, with its absolute media time. */
-internal class AnalysisFrame(val timeMs: Long, val width: Int, val height: Int, val argb: IntArray) {
+/**
+ * One decoded analysis frame: packed `0xAARRGGBB`, row-major, with its absolute media time: [timeMs] is the floor of the
+ * exact presentation time [exactMs], [pts] the same time in the stream's time base ([NO_PTS] when unknown).
+ */
+internal class AnalysisFrame(
+    val timeMs: Long,
+    val width: Int,
+    val height: Int,
+    val argb: IntArray,
+    val exactMs: Double = timeMs.toDouble(),
+    val pts: Long = NO_PTS
+) {
     val shortSide: Int get() = min(width, height)
+
+    companion object {
+        const val NO_PTS = Long.MIN_VALUE
+    }
 }
 
 /** Integer pixel rectangle inside a frame. */
@@ -73,17 +87,23 @@ internal class PixelRect(val x: Int, val y: Int, val w: Int, val h: Int) {
  * - `select` keeps real source frames at most [maxFps] per second (never duplicated or interpolated), `showinfo` right after
  *   it reports each kept frame's time, and `settb` + `setpts` renumber the kept frames on an exact grid so the constant-rate
  *   output neither drops nor duplicates any: frame i of the pipe is line i of `showinfo`, so indices can never shift.
+ * - Times come from the integer pts and the time base `showinfo` reports (its `pts_time` has only 6 significant digits:
+ *   10 ms steps past 1000 s), with the offset FFmpeg subtracted for `-ss` added back exactly as FFmpeg rounds it.
  * - Works the same on FFmpeg 4.4 (Zorin OS 17) and 6.x/7.x: no `-vsync`/`-fps_mode` needed.
  * - Frames are auto-rotated (display orientation), like every other decode in the app.
  */
 internal class FfmpegFrameStream private constructor(private val process: Process, private val startMs: Long) : AutoCloseable {
 
+    private class FrameTime(val pts: Long, val seconds: Double)
+
     private val input = BufferedInputStream(process.inputStream, 1 shl 20)
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
-    private val times = HashMap<Int, Double>()
+    private val times = HashMap<Int, FrameTime>()
     private var stderrDone = false
     private val logTail = ArrayDeque<String>()
+    /** `showinfo`'s input time base (num, den), reported before its first frame; null on an FFmpeg that does not print it. */
+    @Volatile private var timeBase: LongArray? = null
     private val stderrThread = Thread({ readStderr() }, "edipro-track-ffmpeg-log").apply {
         isDaemon = true
         start()
@@ -91,21 +111,30 @@ internal class FfmpegFrameStream private constructor(private val process: Proces
     private var rgb = ByteArray(0)
     private var index = 0
     private var ended = false
+    private var lastTimeMs = Long.MIN_VALUE
 
-    /** Frames returned so far. */
+    /** Frames read from the pipe so far. */
     val framesRead: Int get() = index
 
     private fun readStderr() {
         try {
             process.errorStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
                 val info = line.contains("showinfo")
+                if (info && timeBase == null) {
+                    TIME_BASE.find(line)?.let { tb ->
+                        val num = tb.groupValues[1].toLongOrNull() ?: 0L
+                        val den = tb.groupValues[2].toLongOrNull() ?: 0L
+                        if (num > 0L && den > 0L) timeBase = longArrayOf(num, den)
+                    }
+                }
                 val m = if (info) SHOWINFO.find(line) else null
                 if (m != null) {
                     val n = m.groupValues[1].toIntOrNull()
+                    val pts = m.groupValues[2].toLongOrNull()
                     val t = m.groupValues[3].toDoubleOrNull()
-                    if (n != null && t != null) {
+                    if (n != null && pts != null && t != null) {
                         lock.withLock {
-                            times[n] = t
+                            times[n] = FrameTime(pts, t)
                             changed.signalAll()
                         }
                     }
@@ -126,8 +155,8 @@ internal class FfmpegFrameStream private constructor(private val process: Proces
         }
     }
 
-    /** Time (s, relative to the start of the range) of pipe frame [i], or null if FFmpeg never reported one. */
-    private fun awaitTime(i: Int, timeoutMs: Long): Double? {
+    /** Time of pipe frame [i] (pts relative to the start of the range), or null if FFmpeg never reported one. */
+    private fun awaitTime(i: Int, timeoutMs: Long): FrameTime? {
         lock.withLock {
             var nanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
             var t = times.remove(i)
@@ -141,30 +170,61 @@ internal class FfmpegFrameStream private constructor(private val process: Proces
 
     /** The next frame, or null at the end of the stream. */
     fun next(): AnalysisFrame? {
-        if (ended) return null
-        val magic = readToken() ?: return end()
-        if (magic != "P6") throw IllegalStateException("O FFmpeg enviou um quadro num formato inesperado.")
-        val w = readToken()?.toIntOrNull() ?: return end()
-        val h = readToken()?.toIntOrNull() ?: return end()
-        val maxVal = readToken()?.toIntOrNull() ?: return end()
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || maxVal != 255) {
-            throw IllegalStateException("O FFmpeg enviou um quadro com tamanho inválido (${w}x$h).")
+        while (true) {
+            if (ended) return null
+            val magic = readToken() ?: return end()
+            if (magic != "P6") throw IllegalStateException("O FFmpeg enviou um quadro num formato inesperado.")
+            val w = readToken()?.toIntOrNull() ?: return end()
+            val h = readToken()?.toIntOrNull() ?: return end()
+            val maxVal = readToken()?.toIntOrNull() ?: return end()
+            if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || maxVal != 255) {
+                throw IllegalStateException("O FFmpeg enviou um quadro com tamanho inválido (${w}x$h).")
+            }
+            val n = w * h * 3
+            if (rgb.size != n) rgb = ByteArray(n)
+            if (input.readNBytes(rgb, 0, n) < n) return end()
+            // Every frame that went through the filters has its time; one without it can only be a repeat FFmpeg added
+            // at the very end, so the stream ends there.
+            val ft = awaitTime(index, TIME_WAIT_MS) ?: return end()
+            index++
+            val tb = timeBase
+            val pts: Long
+            val exactMs: Double
+            val timeMs: Long
+            if (tb != null) {
+                pts = rangeStartTicks(startMs, tb) + ft.pts
+                exactMs = pts * 1000.0 * tb[0] / tb[1]
+                timeMs = ticksToFloorMs(pts, tb)
+            } else {
+                pts = AnalysisFrame.NO_PTS
+                exactMs = startMs + ft.seconds * 1000.0
+                timeMs = floor(exactMs + 1e-6).toLong()
+            }
+            // Broken timestamps (two frames in the same millisecond): the first one stands, times stay strictly increasing.
+            if (timeMs <= lastTimeMs) continue
+            lastTimeMs = timeMs
+            val argb = IntArray(w * h)
+            var j = 0
+            for (i in argb.indices) {
+                argb[i] = (0xFF shl 24) or ((rgb[j].toInt() and 0xFF) shl 16) or
+                    ((rgb[j + 1].toInt() and 0xFF) shl 8) or (rgb[j + 2].toInt() and 0xFF)
+                j += 3
+            }
+            return AnalysisFrame(timeMs, w, h, argb, exactMs, pts)
         }
-        val n = w * h * 3
-        if (rgb.size != n) rgb = ByteArray(n)
-        if (input.readNBytes(rgb, 0, n) < n) return end()
-        // Every frame that went through the filters has its time; one without it can only be a repeat FFmpeg added
-        // at the very end, so the stream ends there.
-        val t = awaitTime(index, TIME_WAIT_MS) ?: return end()
-        val argb = IntArray(w * h)
-        var j = 0
-        for (i in argb.indices) {
-            argb[i] = (0xFF shl 24) or ((rgb[j].toInt() and 0xFF) shl 16) or
-                ((rgb[j + 1].toInt() and 0xFF) shl 8) or (rgb[j + 2].toInt() and 0xFF)
-            j += 3
+    }
+
+    /**
+     * True when [frame] is the frame the editor shows at media time [ms], or a later one. Every decode in the app asks
+     * FFmpeg for `-ss ms`, which shows the first frame whose pts is at or after [ms] rounded (to nearest) to the time base.
+     */
+    fun isAtOrAfter(frame: AnalysisFrame, ms: Long): Boolean {
+        val tb = timeBase
+        return if (tb != null && frame.pts != AnalysisFrame.NO_PTS) {
+            frame.pts >= msToNearestTicks(ms, tb)
+        } else {
+            frame.exactMs >= ms - 0.5
         }
-        index++
-        return AnalysisFrame(startMs + (t * 1000.0).roundToLong(), w, h, argb)
     }
 
     private fun end(): AnalysisFrame? {
@@ -208,19 +268,10 @@ internal class FfmpegFrameStream private constructor(private val process: Proces
         return process.exitValue()
     }
 
-    /** User-facing explanation of a failed run. */
-    fun failureMessage(exitCode: Int): String {
-        val detail = synchronized(logTail) {
-            logTail.lastOrNull { l ->
-                ERROR_HINTS.any { l.contains(it, ignoreCase = true) }
-            } ?: logTail.lastOrNull()
-        }
-        return if (detail.isNullOrBlank()) {
-            "O FFmpeg não conseguiu ler o vídeo (código $exitCode)."
-        } else {
-            "O FFmpeg não conseguiu ler o vídeo (código $exitCode): ${detail.take(240)}"
-        }
-    }
+    /** FFmpeg's own explanation of a failed run (English, for the log), or null. */
+    fun failureDetail(): String? = synchronized(logTail) {
+        logTail.lastOrNull { l -> ERROR_HINTS.any { l.contains(it, ignoreCase = true) } } ?: logTail.lastOrNull()
+    }?.takeIf { it.isNotBlank() }?.take(240)
 
     /** Kills FFmpeg (instantly; it has no children) and closes the pipes. */
     fun kill() {
@@ -237,17 +288,46 @@ internal class FfmpegFrameStream private constructor(private val process: Proces
         private const val TIME_WAIT_MS = 20_000L
         private val ERROR_HINTS = listOf("error", "invalid", "no such file", "not found", "failed", "could not", "unable")
         private val SHOWINFO = Regex("""\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)""")
+        private val TIME_BASE = Regex("""config in time_base:\s*(\d+)/(\d+)""")
+        /**
+         * Every source frame this close (s) to the kept time is kept: the frame the editor shows there is at most half a
+         * time-base tick away from it, so it is among them for any time base finer than 80 ms.
+         */
+        private const val KEEP_WINDOW_S = 0.04
 
         private fun sec(ms: Long): String = String.format(Locale.US, "%.3f", ms / 1000.0)
 
+        /** `num / den` rounded to nearest, halves up ([num] >= 0, [den] > 0): FFmpeg's `av_rescale_q` for positive values. */
+        private fun roundDiv(num: Long, den: Long): Long = Math.floorDiv(2L * num + den, 2L * den)
+
+        /** Media time [ms] in time-base ticks, rounded to nearest like FFmpeg's seek (`tb` = num, den). */
+        internal fun msToNearestTicks(ms: Long, tb: LongArray): Long = roundDiv(ms * tb[1], 1000L * tb[0])
+
+        /** The offset FFmpeg takes off every pts for `-ss startMs` (so pts 0 is the start of the range), in ticks. */
+        internal fun rangeStartTicks(startMs: Long, tb: LongArray): Long = msToNearestTicks(startMs, tb)
+
+        /** Absolute ticks -> whole milliseconds, rounded down (exact integer arithmetic). */
+        internal fun ticksToFloorMs(ticks: Long, tb: LongArray): Long = Math.floorDiv(ticks * 1000L * tb[0], tb[1])
+
         /**
          * Starts FFmpeg on [startMs, startMs + durationMs) of [file] (absolute media times, the app's `-ss` convention),
-         * keeping at most [maxFps] frames per second, scaled to fit [maxDim].
+         * keeping at most [maxFps] frames per second, scaled to fit [maxDim]. With [keepAtMs] (absolute), the frame the
+         * editor shows at that time is kept as well, even where the rate limit would skip it (the clicked frame).
          */
-        fun open(file: File, startMs: Long, durationMs: Long, maxFps: Int, maxDim: Int): FfmpegFrameStream {
+        fun open(file: File, startMs: Long, durationMs: Long, maxFps: Int, maxDim: Int, keepAtMs: Long = -1L): FfmpegFrameStream {
             val fps = maxFps.coerceIn(1, 120)
             val minStep = String.format(Locale.US, "%.6f", 0.85 / fps)
-            val vf = "select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,$minStep)'," +
+            // The editor shows the first frame at or after keepAtMs (to the time base's rounding): the frames right around
+            // that time are all kept, and the caller picks that one among them (FfmpegFrameStream.isAtOrAfter).
+            val keep = if (keepAtMs >= 0L) {
+                val rel = (keepAtMs - startMs.coerceAtLeast(0L)) / 1000.0
+                val from = String.format(Locale.US, "%.6f", rel - KEEP_WINDOW_S)
+                val to = String.format(Locale.US, "%.6f", rel + KEEP_WINDOW_S)
+                "+between(t\\,$from\\,$to)"
+            } else {
+                ""
+            }
+            val vf = "select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,$minStep)$keep'," +
                 "scale='if(gte(iw,ih),min($maxDim,iw),-2)':'if(gte(iw,ih),-2,min($maxDim,ih))'," +
                 "showinfo,settb=AVTB,setpts=N/($fps*TB)"
             val cmd = listOf(
@@ -436,15 +516,18 @@ internal class DesktopHandModels(models: DesktopModelManager) : AutoCloseable {
  * hands in one frame for the pick-mode highlight. Runs inside the isolated AI worker JVM (see [DesktopAiWorkerMain]).
  *
  * Tracking job:
- * 1. One FFmpeg pass over the range ([FfmpegFrameStream]): up to 30 fps (fewer for long clips), 640 px, exact times.
- * 2. At the clicked frame, the palm detector (whole frame, then a closer look around the click): a hand at the click ->
- *    HAND, otherwise OBJECT.
+ * 1. One FFmpeg pass over the range ([FfmpegFrameStream]): up to 30 fps (fewer for long clips), 640 px, exact times. The
+ *    clicked frame is the very frame the editor showed at the click time (`-ss` convention), kept even where the rate
+ *    limit would skip it, so the emitter starts exactly on the clicked spot.
+ * 2. At the clicked frame, the palm detector (whole frame, then a closer look around the click): a click on a hand or
+ *    right next to it -> HAND, otherwise OBJECT.
  * 3. HAND: MediaPipe landmarks every frame, the next region taken from the landmarks, the palm detector again (near the
  *    last position, then the whole frame) when the hand is lost. The clicked spot is kept in hand-local coordinates, or
  *    snapped to a fingertip / the palm centre, so the emitter stays on that exact spot of the hand.
  * 4. OBJECT: [ObjectTracker] (median flow + template re-detection) with a box sized by the local texture.
  * 5. Forward from the clicked frame to the end while decoding, then backward from the frames before it (kept on disk),
- *    then [TrackSmoothing] (zero-lag, light), with a confidence per point and holds while lost.
+ *    then [TrackSmoothing] (zero-lag, light), with a confidence per point and holds while lost; where the target left the
+ *    picture the emitter waits where it went out ([holdWhereTheTargetLeft]).
  */
 class DesktopParticleTrackEngine(
     private val models: DesktopModelManager,
@@ -494,6 +577,34 @@ class DesktopParticleTrackEngine(
         isVideo: Boolean,
         sourceMs: Long,
         onProgress: (Float, String) -> Unit
+    ): Result<HandsInFrame> = detectHandsWith(sourceFile, isVideo, sourceMs, onProgress) { find ->
+        DesktopHandModels(models).use(find)
+    }
+
+    /**
+     * Hand detection that keeps the hand models loaded from one call to the next (the warm worker of the pick mode, see
+     * [DesktopAiWorkerMain]). One call at a time; close when done.
+     */
+    internal inner class HandsSession : AutoCloseable {
+        private var handModels: DesktopHandModels? = null
+
+        suspend fun detect(sourceFile: File, isVideo: Boolean, sourceMs: Long): Result<HandsInFrame> =
+            detectHandsWith(sourceFile, isVideo, sourceMs, { _, _ -> }) { find ->
+                find(handModels ?: DesktopHandModels(models).also { handModels = it })
+            }
+
+        override fun close() {
+            handModels?.close()
+            handModels = null
+        }
+    }
+
+    private suspend fun detectHandsWith(
+        sourceFile: File,
+        isVideo: Boolean,
+        sourceMs: Long,
+        onProgress: (Float, String) -> Unit,
+        withModels: ((DesktopHandModels) -> List<FoundHand>) -> List<FoundHand>
     ): Result<HandsInFrame> = withContext(Dispatchers.IO) {
         try {
             if (!sourceFile.isFile) throw IllegalStateException("O arquivo do clipe não foi encontrado: ${sourceFile.name}")
@@ -503,7 +614,7 @@ class DesktopParticleTrackEngine(
                 ?: throw IllegalStateException("Não foi possível ler este quadro do clipe.")
             currentCoroutineContext().ensureActive()
             onProgress(0.4f, "Procurando mãos…")
-            val hands = DesktopHandModels(models).use { findAllHands(it, frame) }
+            val hands = withModels { findAllHands(it, frame) }
             onProgress(1f, if (hands.isEmpty()) "Nenhuma mão encontrada" else "Mãos encontradas: ${hands.size}")
             Result.success(HandsInFrame(frame.width, frame.height, hands))
         } catch (ce: CancellationException) {
@@ -538,7 +649,7 @@ class DesktopParticleTrackEngine(
         val start = min(req.rangeStartMs, req.rangeEndMs).coerceAtLeast(0L)
         val seedMs = if (req.seedSourceMs >= 0L) req.seedSourceMs else start
         val frame = loadSingleFrame(req.sourceFile, req.isVideo, seedMs, req.maxDim)
-            ?: throw IllegalStateException("Não foi possível abrir este clipe para rastrear.")
+            ?: throw IllegalStateException("Não foi possível ler os quadros deste trecho do clipe.")
         onProgress(0.3f, "Analisando o ponto clicado…")
         val seed = analyseSeed(frame, req, hands, requireTexture = false)
         currentCoroutineContext().ensureActive()
@@ -574,15 +685,21 @@ class DesktopParticleTrackEngine(
 
         try {
             onProgress(0.04f, "Lendo o vídeo…")
-            FfmpegFrameStream.open(req.sourceFile, start, durMs, fps, req.maxDim).use { stream ->
+            FfmpegFrameStream.open(req.sourceFile, start, durMs, fps, req.maxDim, keepAtMs = seedMs).use { stream ->
                 killOnCancel(stream) {
+                    // FFmpeg counts the duration from the first frame it keeps: what falls past the range is dropped.
+                    fun nextInRange(): AnalysisFrame? {
+                        while (true) {
+                            val f = stream.next() ?: return null
+                            if (f.timeMs <= end) return f
+                        }
+                    }
+                    fun spillFrame(f: AnalysisFrame) = (spill ?: newSpill().also { s -> spill = s }).append(f)
                     var forwardTracker: FrameTracker? = null
                     var pending: AnalysisFrame? = null
                     while (true) {
                         currentCoroutineContext().ensureActive()
-                        val f = stream.next() ?: break
-                        // FFmpeg counts the duration from the first frame it keeps: drop what falls past the range.
-                        if (f.timeMs > end) continue
+                        val f = nextInRange() ?: break
                         frameW = f.width
                         frameH = f.height
                         val fwd = forwardTracker
@@ -592,42 +709,47 @@ class DesktopParticleTrackEngine(
                             report(tracked)
                             continue
                         }
-                        if (f.timeMs < seedMs) {
+                        if (!stream.isAtOrAfter(f, seedMs)) {
                             // Before the clicked frame: keep for the backward pass.
-                            pending?.let { (spill ?: newSpill().also { s -> spill = s }).append(it) }
+                            pending?.let { spillFrame(it) }
                             pending = f
                             onProgress(0.04f + 0.04f * (stream.framesRead.toFloat() / total).coerceIn(0f, 1f), "Lendo o vídeo… ${stream.framesRead}/$total")
                             continue
                         }
-                        // The clicked frame is the one nearest the click time: the previous frame or this one.
-                        val prev = pending
-                        val seedFrame = if (prev != null && seedMs - prev.timeMs < f.timeMs - seedMs) prev else f
-                        if (seedFrame !== prev && prev != null) (spill ?: newSpill().also { s -> spill = s }).append(prev)
-                        pending = null
+                        // The clicked frame: the one the editor showed at the click time. Its neighbours let the object
+                        // box be chosen on the real motion.
+                        val next = nextInRange()
                         onProgress(0.08f, "Analisando o ponto clicado…")
-                        val s = analyseSeed(seedFrame, req, hands)
+                        val s = analyseSeed(f, req, hands, neighbours = listOfNotNull(pending, next))
+                        pending?.let { spillFrame(it) }
+                        pending = null
                         seed = s
                         tracked = 1
                         val tracker = s.newTracker()
                         forwardTracker = tracker
-                        if (seedFrame !== f) {
-                            forward.add(tracker.step(f))
+                        if (next != null) {
+                            forward.add(tracker.step(next))
                             tracked++
                         }
                         report(tracked)
                     }
                     if (seed == null) {
-                        // Every decoded frame is before the click time: the last one is the clicked frame.
+                        // Every decoded frame is before the click time (the click is past the last frame): the last one
+                        // is the frame the editor shows there.
                         val last = pending
                         if (last != null) {
+                            val before = spill?.takeIf { it.size > 0 }?.let { it.read(it.size - 1) }
                             onProgress(0.08f, "Analisando o ponto clicado…")
-                            seed = analyseSeed(last, req, hands)
+                            seed = analyseSeed(last, req, hands, neighbours = listOfNotNull(before))
                             tracked = 1
                         }
                     }
                     val code = stream.finish()
                     currentCoroutineContext().ensureActive()
-                    if (code != 0) throw IllegalStateException(stream.failureMessage(code))
+                    if (code != 0) {
+                        System.err.println("FFmpeg falhou no rastreamento (código $code): ${stream.failureDetail().orEmpty()}")
+                        throw IllegalStateException(VIDEO_READ_FAILED)
+                    }
                 }
             }
             val s = seed ?: return trackStill(req, hands, onProgress)
@@ -682,18 +804,21 @@ class DesktopParticleTrackEngine(
         forward: List<RawTrackSample>,
         frameW: Int,
         frameH: Int
-    ): ParticleTrackData = TrackSmoothing.buildTrackData(
-        seed = seed.sample,
-        backward = backward,
-        forward = forward,
-        frameW = frameW.coerceAtLeast(1),
-        frameH = frameH.coerceAtLeast(1),
-        targetClipId = req.targetClipId,
-        targetIsOverlay = req.targetIsOverlay,
-        targetUri = req.targetUri?.takeIf { it.isNotBlank() },
-        mode = seed.mode,
-        anchor = seed.anchor
-    )
+    ): ParticleTrackData {
+        val data = TrackSmoothing.buildTrackData(
+            seed = seed.sample,
+            backward = backward,
+            forward = forward,
+            frameW = frameW.coerceAtLeast(1),
+            frameH = frameH.coerceAtLeast(1),
+            targetClipId = req.targetClipId,
+            targetIsOverlay = req.targetIsOverlay,
+            targetUri = req.targetUri?.takeIf { it.isNotBlank() },
+            mode = seed.mode,
+            anchor = seed.anchor
+        )
+        return data.copy(points = holdWhereTheTargetLeft(data.points, frameW, frameH))
+    }
 
     // ------------------------------------------------------------------------------------------------
     // Clicked frame
@@ -706,8 +831,17 @@ class DesktopParticleTrackEngine(
         val newTracker: () -> FrameTracker
     )
 
-    /** What to follow from the clicked frame. [requireTexture]: an object must have detail to follow (not for photos). */
-    private fun analyseSeed(frame: AnalysisFrame, req: TrackRequest, hands: DesktopHandModels?, requireTexture: Boolean = true): Seed {
+    /**
+     * What to follow from the clicked frame. [requireTexture]: an object must have detail to follow (not for photos).
+     * [neighbours]: the frames right before and after it, to choose the object box on the real motion.
+     */
+    private fun analyseSeed(
+        frame: AnalysisFrame,
+        req: TrackRequest,
+        hands: DesktopHandModels?,
+        requireTexture: Boolean = true,
+        neighbours: List<AnalysisFrame> = emptyList()
+    ): Seed {
         val w = frame.width
         val h = frame.height
         val sx = req.seedU.coerceIn(0f, 1f) * w
@@ -740,7 +874,8 @@ class DesktopParticleTrackEngine(
             }
         }
         val luma = LumaFrame.fromArgb(frame.argb, w, h)
-        val box = chooseObjectBox(luma, sx, sy)
+        val nearby = neighbours.filter { it.width == w && it.height == h }.map { LumaFrame.fromArgb(it.argb, w, h) }
+        val box = chooseObjectBox(luma, sx, sy, nearby)
         if (requireTexture && box.trackablePoints < MIN_TRACKABLE_POINTS) {
             // A plain surface (sky, wall, a flat colour): nothing the tracker could follow.
             throw IllegalStateException(
@@ -758,7 +893,10 @@ class DesktopParticleTrackEngine(
     /**
      * The hand under (or next to) the click: palms from the whole frame, then from a closer look around the click (small
      * hands), chosen like [HandTrackMath.pickPalmNearPoint] (a palm whose region holds the click, or whose centre is within
-     * 0.12 of the short side) and confirmed by the landmark model. With [force], the hand nearest the click anywhere.
+     * 0.12 of the short side) and confirmed by the landmark model. That region is the landmark model's crop, about twice
+     * the hand, so without [force] the landmarks must also show the click on the hand or right next to it
+     * ([isClickOnHand]): a click on the wall beside a hand follows the wall. With [force], the hand nearest the click
+     * anywhere.
      */
     private fun findHandAt(hands: DesktopHandModels, frame: AnalysisFrame, sx: Float, sy: Float, force: Boolean): HandLandmarks? {
         val w = frame.width
@@ -776,7 +914,8 @@ class DesktopParticleTrackEngine(
         while (remaining.isNotEmpty()) {
             val i = HandTrackMath.pickPalmNearPoint(remaining, w, h, sx, sy)
             if (i < 0) break
-            hands.landmarksForPalm(frame, remaining.removeAt(i))?.let { return it }
+            val lm = hands.landmarksForPalm(frame, remaining.removeAt(i)) ?: continue
+            if (force || isClickOnHand(lm.points, w, h, sx, sy)) return lm
         }
         if (!force) return null
         return remaining
@@ -947,16 +1086,21 @@ class DesktopParticleTrackEngine(
 
     /**
      * Box the object tracker follows. Each candidate size (about 10-30% of the short side, smallest first) must hold
-     * enough points the tracker can follow and must survive a trial: the real [ObjectTracker], started on the clicked
-     * frame, follows the same frame slightly moved and turned ([trialFrame]). Fine textures alias in small boxes and a
-     * plain object needs a box that takes in its edges, so the first size that tracks the trial well wins; else the size
-     * that did best. [ObjectBox.trackablePoints] is 0 when no size can be followed at all (a plain surface).
+     * enough points the tracker can follow and must survive two trials with the flow alone (no template search):
+     * - the clicked frame slightly moved and turned ([trialFrame]): fine textures alias in small boxes and a plain object
+     *   needs a box that takes in its edges;
+     * - the real frames right before and after the clicked one ([neighbours]): a box too small for the real motion
+     *   loses the flow on every frame and falls back to the slow, jittery template search.
+     * The first size that passes wins; else the size that did best. A neighbour no size can follow (a cut, a flash) does
+     * not count. [ObjectBox.trackablePoints] is 0 when no size can be followed at all (a plain surface).
      */
-    internal fun chooseObjectBox(luma: LumaFrame, cx: Float, cy: Float): ObjectBox {
+    internal fun chooseObjectBox(luma: LumaFrame, cx: Float, cy: Float, neighbours: List<LumaFrame> = emptyList()): ObjectBox {
         val short = min(luma.width, luma.height).toFloat()
         val trial = trialFrame(luma, cx, cy)
-        var best: ObjectBox? = null
-        var bestScore = Float.NEGATIVE_INFINITY
+        class Tried(val box: ObjectBox, val passed: Boolean, val confidence: Float, val relErr: Float, val real: FloatArray)
+        val tried = ArrayList<Tried>()
+        fun realOk(t: Tried, use: BooleanArray) = t.real.indices.all { j -> !use[j] || t.real[j] >= REAL_TRIAL_CONFIDENCE }
+        val all = BooleanArray(neighbours.size) { true }
         for ((i, fraction) in BOX_FRACTIONS.withIndex()) {
             val side = max(MIN_OBJECT_BOX, fraction * short)
             val count = trackablePoints(luma, cx - 0.5f, cy - 0.5f, side)
@@ -965,16 +1109,22 @@ class DesktopParticleTrackEngine(
             if (r.lost) continue
             val err = hypot(r.cx - (cx + TRIAL_DX), r.cy - (cy + TRIAL_DY))
             val needConfidence = if (i == 0) TRIAL_CONFIDENCE_SMALLEST else TRIAL_CONFIDENCE
-            if (err <= max(TRIAL_MAX_ERROR_PX, TRIAL_MAX_ERROR_FRACTION * side) && r.confidence >= needConfidence) {
-                return ObjectBox(side, count)
+            val real = FloatArray(neighbours.size) { j ->
+                val rr = ObjectTracker(TRIAL_PARAMS).also { it.start(luma, cx, cy, side) }.update(neighbours[j])
+                if (rr.lost || rr.redetected) 0f else rr.confidence
             }
-            val score = r.confidence - err / side
-            if (score > bestScore) {
-                bestScore = score
-                best = ObjectBox(side, count)
-            }
+            val passed = err <= max(TRIAL_MAX_ERROR_PX, TRIAL_MAX_ERROR_FRACTION * side) && r.confidence >= needConfidence
+            val t = Tried(ObjectBox(side, count), passed, r.confidence, err / side, real)
+            if (passed && realOk(t, all)) return t.box
+            tried.add(t)
         }
-        return best ?: ObjectBox(max(MIN_OBJECT_BOX, BOX_FRACTIONS[1] * short), 0)
+        if (tried.isEmpty()) return ObjectBox(max(MIN_OBJECT_BOX, BOX_FRACTIONS[1] * short), 0)
+        val use = BooleanArray(neighbours.size) { j -> tried.any { it.real[j] >= REAL_TRIAL_CONFIDENCE } }
+        tried.firstOrNull { it.passed && realOk(it, use) }?.let { return it.box }
+        return tried.maxBy { t ->
+            val real = t.real.indices.filter { use[it] }.minOfOrNull { t.real[it] } ?: 1f
+            min(t.confidence, real) - t.relErr
+        }.box
     }
 
     /** [luma] moved by ([TRIAL_DX], [TRIAL_DY]) px and turned by [TRIAL_TURN_DEG] around the clicked point. */
@@ -1097,8 +1247,18 @@ class DesktopParticleTrackEngine(
 
         private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp", "gif")
 
+        /** Shown when FFmpeg cannot decode the range (its own English detail goes to the log). */
+        internal const val VIDEO_READ_FAILED = "Não foi possível ler este vídeo. O arquivo pode estar danificado ou num formato sem suporte."
+
         /** A click within this fraction of the hand size from the palm centre sticks to the palm centre. */
         private const val PALM_CENTER_SNAP = 0.25f
+        /**
+         * Without a HAND hint, a click counts as on the hand within this fraction of the hand size from the outline of its
+         * landmarks (the skin reaches about 0.1 past the joints, the rest is "next to it"), and at least within
+         * [AUTO_HAND_MARGIN_FRAME] of the frame's short side (small, far hands).
+         */
+        private const val AUTO_HAND_MARGIN = 0.2f
+        private const val AUTO_HAND_MARGIN_FRAME = 0.02f
         /** Closer looks around the click (fractions of the short side) when the whole frame shows no hand there. */
         private val SEED_ZOOM_FRACTIONS = floatArrayOf(0.55f, 0.3f)
         private const val MIN_ZOOM_SIDE = 96
@@ -1131,7 +1291,109 @@ class DesktopParticleTrackEngine(
         private const val TRIAL_CONFIDENCE = 0.4f
         /** The smallest box samples the texture without smoothing: it must track the trial very well. */
         private const val TRIAL_CONFIDENCE_SMALLEST = 0.6f
+        /** The flow must follow the box into each real neighbouring frame at least this well. */
+        private const val REAL_TRIAL_CONFIDENCE = 0.35f
+        /** A target lost at least this long at the border of the picture left it (see [holdWhereTheTargetLeft]). */
+        private const val LEFT_FRAME_MIN_GAP_MS = 300L
         /** The trial judges the flow itself: no wide search for a lost box (that is what makes a failed trial slow). */
         private val TRIAL_PARAMS = ObjectTrackerParams(searchRadius = 0f, searchGrowth = 0f, maxSearchRadius = 0f)
+
+        /**
+         * Where the target left the picture, the smoother bridges the lost frames with a sweep from where it went out to
+         * where it came back in, across a picture with nothing to follow. Those frames hold the last position
+         * instead (the emitter waits where the target left) and the emitter jumps to the target when it is found again,
+         * through one extra point 1 ms before that frame, so the particles born meanwhile do not draw a line along the
+         * jump. A lost run counts when it lasts at least [LEFT_FRAME_MIN_GAP_MS] and the target was within half its size
+         * of the frame's border when it was lost or found again; short losses (blur, a quick occlusion) keep the bridge.
+         */
+        internal fun holdWhereTheTargetLeft(points: List<ParticleTrackPoint>, frameW: Int, frameH: Int): List<ParticleTrackPoint> {
+            val w = frameW.coerceAtLeast(1).toFloat()
+            val h = frameH.coerceAtLeast(1).toFloat()
+            val short = min(w, h)
+            fun nearBorder(p: ParticleTrackPoint): Boolean {
+                val mx = 0.5f * p.size * short / w
+                val my = 0.5f * p.size * short / h
+                return p.x < mx || p.x > 1f - mx || p.y < my || p.y > 1f - my
+            }
+            val out = ArrayList<ParticleTrackPoint>(points.size + 4)
+            var i = 0
+            while (i < points.size) {
+                val p = points[i]
+                val before = out.lastOrNull()
+                if (p.confidence > 0f || before == null || before.confidence <= 0f) {
+                    out.add(p)
+                    i++
+                    continue
+                }
+                var j = i
+                while (j < points.size && points[j].confidence <= 0f) j++
+                val after = points.getOrNull(j)
+                val hold = after != null && after.sourceTimeMs - before.sourceTimeMs >= LEFT_FRAME_MIN_GAP_MS &&
+                    (nearBorder(before) || nearBorder(after))
+                for (k in i until j) {
+                    out.add(if (hold) points[k].copy(x = before.x, y = before.y, size = before.size, angleDeg = before.angleDeg) else points[k])
+                }
+                if (hold) {
+                    val jumpAt = after!!.sourceTimeMs - 1L
+                    if (jumpAt > out.last().sourceTimeMs) out.add(out.last().copy(sourceTimeMs = jumpAt))
+                }
+                i = j
+            }
+            return out
+        }
+
+        /**
+         * True when frame pixel ([x], [y]) is on the hand drawn by [points] (21 landmarks, frame-normalised) or right next
+         * to it: inside the outline of its landmarks (palm, fingers and the gaps between spread fingers), or within
+         * [AUTO_HAND_MARGIN] of the hand size from that outline.
+         */
+        internal fun isClickOnHand(points: FloatArray, frameW: Int, frameH: Int, x: Float, y: Float): Boolean {
+            val px = HandTrackMath.landmarksToPixels(points, frameW, frameH)
+            val size = HandTrackMath.handFrame(px).size
+            val margin = max(AUTO_HAND_MARGIN * size, AUTO_HAND_MARGIN_FRAME * min(frameW, frameH))
+            return distanceToHull(convexHull(px), x, y) <= margin
+        }
+
+        /** Convex hull of the points (`x, y` interleaved), each turn positive in [cross]. */
+        private fun convexHull(px: FloatArray): List<FloatArray> {
+            val pts = (0 until px.size / 2)
+                .map { floatArrayOf(px[2 * it], px[2 * it + 1]) }
+                .filter { it[0].isFinite() && it[1].isFinite() }
+                .sortedWith(compareBy<FloatArray>({ it[0] }, { it[1] }))
+            if (pts.size < 3) return pts
+            val lower = ArrayList<FloatArray>()
+            for (p in pts) {
+                while (lower.size >= 2 && cross(lower[lower.size - 2], lower[lower.size - 1], p[0], p[1]) <= 0f) lower.removeAt(lower.size - 1)
+                lower.add(p)
+            }
+            val upper = ArrayList<FloatArray>()
+            for (p in pts.asReversed()) {
+                while (upper.size >= 2 && cross(upper[upper.size - 2], upper[upper.size - 1], p[0], p[1]) <= 0f) upper.removeAt(upper.size - 1)
+                upper.add(p)
+            }
+            return lower.dropLast(1) + upper.dropLast(1)
+        }
+
+        private fun cross(o: FloatArray, a: FloatArray, x: Float, y: Float): Float =
+            (a[0] - o[0]) * (y - o[1]) - (a[1] - o[1]) * (x - o[0])
+
+        /** Distance (px) from ([x], [y]) to the convex polygon [hull]; 0 inside. */
+        private fun distanceToHull(hull: List<FloatArray>, x: Float, y: Float): Float {
+            if (hull.isEmpty()) return Float.MAX_VALUE
+            if (hull.size == 1) return hypot(x - hull[0][0], y - hull[0][1])
+            var inside = hull.size >= 3
+            var best = Float.MAX_VALUE
+            for (i in hull.indices) {
+                val a = hull[i]
+                val b = hull[(i + 1) % hull.size]
+                if (cross(a, b, x, y) < 0f) inside = false
+                val dx = b[0] - a[0]
+                val dy = b[1] - a[1]
+                val len2 = dx * dx + dy * dy
+                val t = if (len2 > 0f) (((x - a[0]) * dx + (y - a[1]) * dy) / len2).coerceIn(0f, 1f) else 0f
+                best = min(best, hypot(x - (a[0] + t * dx), y - (a[1] + t * dy)))
+            }
+            return if (inside) 0f else best
+        }
     }
 }

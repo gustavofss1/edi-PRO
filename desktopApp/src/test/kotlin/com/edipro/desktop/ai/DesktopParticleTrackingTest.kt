@@ -22,7 +22,6 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import kotlin.math.sin
 
 /**
@@ -173,7 +172,8 @@ class DesktopParticleTrackingTest {
             for (k in 0 until 4 * srcFps) {
                 val t = k * 1000.0 / srcFps
                 if (t < startMs - 0.5 || t >= startMs + 1_800.0) continue
-                if (kept.isEmpty() || t - kept.last() >= 850.0 / maxFps) kept.add(t.roundToLong())
+                // Times are whole milliseconds rounded down from the exact presentation time.
+                if (kept.isEmpty() || t - kept.last() >= 850.0 / maxFps) kept.add(k * 1000L / srcFps)
             }
             // FFmpeg counts the duration from the first kept frame, so one more source frame may follow the window.
             val inWindow = frames.filter { it.timeMs < startMs + 1_800L }
@@ -185,6 +185,122 @@ class DesktopParticleTrackingTest {
                 val contentIndex = (red / (7f * 255f / 219f)).roundToInt() % 30
                 val timeIndex = (f.timeMs * srcFps / 1000.0).roundToInt() % 30
                 assertEquals("o quadro de ${f.timeMs} ms ($srcFps fps) é outro", timeIndex, contentIndex)
+            }
+        }
+    }
+
+    @Test
+    fun frameTimesUseExactTimeBaseArithmetic() {
+        val tb15360 = longArrayOf(1L, 15_360L)
+        assertEquals(33L, FfmpegFrameStream.ticksToFloorMs(512L, tb15360))
+        // 30 fps past 1000 s: the pts_time FFmpeg prints (6 significant digits) would say 1000.07 s.
+        assertEquals(1_000_066L, FfmpegFrameStream.ticksToFloorMs(30_002L * 512L, tb15360))
+        // Phone videos (1/600 s ticks): FFmpeg rounds a time to the nearest tick.
+        val tb600 = longArrayOf(1L, 600L)
+        assertEquals(920L, FfmpegFrameStream.msToNearestTicks(1_534L, tb600))
+        assertEquals(921L, FfmpegFrameStream.msToNearestTicks(1_535L, tb600))
+        assertEquals(740L, FfmpegFrameStream.rangeStartTicks(1_234L, tb600))
+        assertEquals(742L, FfmpegFrameStream.rangeStartTicks(1_236L, tb600))
+        val ntsc = longArrayOf(1_001L, 30_000L)
+        assertEquals(30L, FfmpegFrameStream.msToNearestTicks(1_000L, ntsc))
+        assertEquals(1_001L, FfmpegFrameStream.ticksToFloorMs(30L, ntsc))
+    }
+
+    @Test
+    fun theStreamFindsTheFrameTheEditorShowsAtATime() {
+        // 30 fps in 1/600 s ticks, like phone videos: which frame a time shows depends on FFmpeg's rounding to the tick,
+        // of the time and of the range start. Each frame carries its index in its brightness.
+        val clip = File(tmp, "tb600.mp4")
+        ffmpeg(
+            "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=3,format=yuv420p,geq=lum='16+7*mod(N\\,30)':cb=128:cr=128",
+            "-c:v", "libx264", "-qp", "0", "-g", "30", "-video_track_timescale", "600", clip.absolutePath
+        )
+        fun indexOf(rgb: Int): Int = (((rgb shr 16) and 0xFF) / (7f * 255f / 219f)).roundToInt() % 30
+        val times = listOf(1_499L, 1_500L, 1_501L, 1_533L, 1_534L, 1_535L, 1_566L, 1_567L, 1_600L, 1_601L, 2_000L, 2_001L)
+        val shown = times.associateWith { t ->
+            val image = DesktopMediaEngine.extractVideoFrame(clip, t, 160)
+            assertNotNull("o editor não leu o quadro de $t ms", image)
+            indexOf(image!!.getRGB(image.width / 2, image.height / 2))
+        }
+        for (startMs in listOf(1_234L, 1_236L)) {
+            val frames = ArrayList<AnalysisFrame>()
+            FfmpegFrameStream.open(clip, startMs, 1_200L, 30, 640).use { stream ->
+                while (true) frames.add(stream.next() ?: break)
+                assertEquals(0, stream.finish())
+                for (t in times) {
+                    val picked = frames.first { stream.isAtOrAfter(it, t) }
+                    assertEquals("início em $startMs ms, quadro mostrado em $t ms", shown[t], indexOf(picked.argb[45 * 160 + 80]))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun theClickedFrameIsTheFrameTheEditorShows() = runBlocking {
+        // A textured 80x80 box (black border) slides 8 px per frame at 30 fps, or 4 px per frame at 60 fps with one tick
+        // per frame (there the frame shown is often before the click time). Each click lands on the box where the editor
+        // shows it, with an analysis rate below the clip's: the track must start on that very frame.
+        val texture = BufferedImage(80, 80, BufferedImage.TYPE_INT_RGB)
+        val rnd = java.util.Random(7)
+        for (by in 0 until 20) for (bx in 0 until 20) {
+            val v = if (rnd.nextBoolean()) 30 + rnd.nextInt(60) else 170 + rnd.nextInt(80)
+            for (y in 0 until 4) for (x in 0 until 4) texture.setRGB(bx * 4 + x, by * 4 + y, (v shl 16) or (v shl 8) or v)
+        }
+        for (i in 0 until 80) for (e in listOf(0, 1, 78, 79)) {
+            texture.setRGB(i, e, 0)
+            texture.setRGB(e, i, 0)
+        }
+        val png = File(tmp, "texture.png").also { ImageIO.write(texture, "png", it) }
+        fun slidingBox(name: String, fps: Int, step: Int, extra: List<String>): File {
+            val clip = File(tmp, name)
+            ffmpeg(
+                *(listOf(
+                    "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=$fps:d=2",
+                    "-loop", "1", "-framerate", "$fps", "-i", png.absolutePath,
+                    "-filter_complex", "[0:v][1:v]overlay=x='40+$step*n':y=140:shortest=1,format=yuv420p",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"
+                ) + extra + clip.absolutePath).toTypedArray()
+            )
+            return clip
+        }
+        val box30 = slidingBox("box30.mp4", 30, 8, emptyList())
+        val box60 = slidingBox("box60.mp4", 60, 4, listOf("-bf", "0", "-video_track_timescale", "60"))
+        class Case(val clip: File, val fps: Int, val step: Int, val clickMs: Long, val maxFps: Int)
+        val cases = listOf(
+            Case(box30, 30, 8, 976L, 12), Case(box30, 30, 8, 1_010L, 12), Case(box30, 30, 8, 1_010L, 30),
+            Case(box60, 60, 4, 1_005L, 12), Case(box60, 60, 4, 1_024L, 12)
+        )
+        // Centre of the box in the frame the editor shows at a time (the same decode the preview uses).
+        fun boxShownAt(clip: File, ms: Long): Float {
+            val shown = DesktopMediaEngine.extractVideoFrame(clip, ms, 640)
+            assertNotNull("o editor não leu o quadro de $ms ms", shown)
+            val xs = (0 until shown!!.width).filter { x -> kotlin.math.abs(((shown.getRGB(x, 180) shr 8) and 0xFF) - 128) > 24 }
+            return (xs.first() + xs.last() + 1) / 2f
+        }
+        val firstBox = mapOf(box30 to boxShownAt(box30, 0L), box60 to boxShownAt(box60, 0L))
+        for (c in cases) {
+            val x0 = firstBox.getValue(c.clip)
+            val boxX = boxShownAt(c.clip, c.clickMs)
+            val k = ((boxX - x0) / c.step).roundToInt()
+            assertEquals("caixa mostrada em ${c.clickMs} ms", x0 + c.step * k, boxX, 0.75f)
+            val data = engine.track(
+                DesktopParticleTrackEngine.TrackRequest(
+                    sourceFile = c.clip,
+                    isVideo = true,
+                    rangeStartMs = 0L,
+                    rangeEndMs = 2_000L,
+                    seedSourceMs = c.clickMs,
+                    seedU = boxX / 640f,
+                    seedV = 0.5f,
+                    modeHint = ParticleTrackModeHint.OBJECT,
+                    maxFps = c.maxFps
+                )
+            ) { _, _ -> }.getOrThrow().data
+            val label = "${c.fps} fps, clique em ${c.clickMs} ms, análise a ${c.maxFps} fps"
+            assertEquals("quadro do clique ($label)", k * 1000L / c.fps, data.points.single { it.confidence == 1f }.sourceTimeMs)
+            for (p in data.points) {
+                val frame = (p.sourceTimeMs * c.fps / 1000.0).roundToInt()
+                assertEquals("x em ${p.sourceTimeMs} ms ($label)", x0 + c.step * frame, p.x * 640f, 1.5f)
             }
         }
     }
@@ -414,6 +530,49 @@ class DesktopParticleTrackingTest {
         assertEquals(ParticleAnchor.INDEX_TIP, onTip.anchor)
         assertEquals(170.65f / 358f, onTip.points.single().x, 4f / 358f)
         assertEquals(73.76f / 376f, onTip.points.single().y, 4f / 376f)
+    }
+
+    @Test
+    fun aClickOnTheWallBesideAHandFollowsTheWall() = runBlocking {
+        // The pick mode shows a hand as the hand's own outline: a click on the wall a little away from it (a quarter to
+        // half of the hand's size) follows the wall. On the hand, or right next to a finger, the hand is followed.
+        val photo = resourceFile("hands/pointing_up.jpg")
+        suspend fun trackAt(x: Float, y: Float, hint: ParticleTrackModeHint = ParticleTrackModeHint.AUTO): ParticleTrackData =
+            engine.track(
+                DesktopParticleTrackEngine.TrackRequest(photo, false, 0L, 4_000L, 0L, x / 358f, y / 376f, modeHint = hint)
+            ) { _, _ -> }.getOrThrow().data
+        for ((x, y) in listOf(276.6f to 85.5f, 260f to 120f, 250f to 60f, 90f to 120f)) {
+            assertEquals("clique na parede em ($x, $y)", ParticleTrackMode.OBJECT, trackAt(x, y).mode)
+        }
+        assertEquals(ParticleTrackMode.HAND, trackAt(197f, 98f).mode)
+        assertEquals(ParticleAnchor.INDEX_TIP, trackAt(172f, 80f).anchor)
+        // Asked for a hand ("Mão"), the same click on the wall takes the hand next to it.
+        assertEquals(ParticleTrackMode.HAND, trackAt(260f, 120f, ParticleTrackModeHint.HAND).mode)
+    }
+
+    @Test
+    fun theEmitterWaitsWhereTheTargetLeftThePicture() {
+        fun p(t: Long, x: Float, c: Float) = ParticleTrackPoint(t, x, 0.5f, 0.2f, 0f, c)
+        // Found moving right until it leaves at the right border, lost for a second (the smoother sweeps it back across
+        // the picture), found again at the left border.
+        val left = listOf(
+            p(0L, 0.80f, 0.9f), p(100L, 0.95f, 0.9f), p(200L, 0.99f, 0f), p(600L, 0.6f, 0f), p(1_000L, 0.2f, 0f),
+            p(1_100L, 0.05f, 0.9f), p(1_200L, 0.1f, 0.9f)
+        )
+        val held = DesktopParticleTrackEngine.holdWhereTheTargetLeft(left, 640, 360)
+        assertEquals(listOf(0L, 100L, 200L, 600L, 1_000L, 1_099L, 1_100L, 1_200L), held.map { it.sourceTimeMs })
+        for (q in held.filter { it.sourceTimeMs in 200L..1_099L }) {
+            assertEquals(0.95f, q.x, 0f)
+            assertEquals(0f, q.confidence, 0f)
+        }
+        assertEquals(left.last(), held.last())
+        assertEquals(0.05f, held[6].x, 0f)
+        // Lost in the middle of the picture (behind something): the smoother's bridge stays.
+        val hidden = listOf(p(0L, 0.4f, 0.9f), p(100L, 0.45f, 0f), p(500L, 0.5f, 0f), p(600L, 0.55f, 0.9f))
+        assertEquals(hidden, DesktopParticleTrackEngine.holdWhereTheTargetLeft(hidden, 640, 360))
+        // A short loss at the border (motion blur): the bridge stays too.
+        val blur = listOf(p(0L, 0.97f, 0.9f), p(33L, 0.98f, 0f), p(66L, 0.98f, 0.9f))
+        assertEquals(blur, DesktopParticleTrackEngine.holdWhereTheTargetLeft(blur, 640, 360))
     }
 
     // ------------------------------------------------------------------------------------------------

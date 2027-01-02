@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edipro.desktop.fonts.DesktopFontCatalog
+import com.edipro.desktop.media.DesktopRelightDepth
 import com.edipro.desktop.state.AiFeature
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.DesktopSpeedScope
@@ -798,6 +799,9 @@ private fun RelightInspector(controller: DesktopEditorController) {
     val ui by controller.relightState.collectAsState()
     val relight = controller.resolveActiveRelightData(state)
     val selectedLight = relight?.lights?.firstOrNull { it.id == ui.selectedLightId } ?: relight?.lights?.firstOrNull()
+    val depthMissing = remember(relight?.hasAiDepthMap, relight?.isVideoSequence, relight?.depthImagePath, relight?.frameDir, relight?.startFrameIndex, relight?.frameCount) {
+        DesktopRelightDepth.isAnalysedDepthMissing(relight)
+    }
 
     StudioSectionCard("Presets de Iluminação 3D (Arraste as luzes no vídeo!)") {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -822,6 +826,33 @@ private fun RelightInspector(controller: DesktopEditorController) {
             AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentAmber) { controller.cancelAiJob(AiFeature.RELIGHT) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
+            if (depthMissing) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ZorinColors.AccentAmber.copy(alpha = 0.12f))
+                        .border(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .padding(start = 10.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Warning, null, tint = ZorinColors.AccentAmber, modifier = Modifier.size(16.dp))
+                    Text(
+                        "Mapa de profundidade não encontrado. A luz usa um relevo aproximado.",
+                        color = ZorinColors.AccentAmber,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { controller.runRelightDepthAnalysis() },
+                        enabled = ui.currentModelStatus() is AiModelStatus.Ready,
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Text("Recalcular", color = ZorinColors.AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
             Button(
                 onClick = { controller.runRelightDepthAnalysis() },
                 enabled = ui.currentModelStatus() is AiModelStatus.Ready,

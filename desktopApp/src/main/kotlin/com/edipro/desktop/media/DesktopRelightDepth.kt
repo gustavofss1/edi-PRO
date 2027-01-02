@@ -56,6 +56,9 @@ object DesktopRelightDepth {
     /**
      * Decodes a depth PNG (new 16-bit RGB layout or legacy 8-bit gray) straight from the raster samples, so no colour
      * or gamma conversion can touch the values. Returns null when the file cannot be read.
+     *
+     * New maps decode exactly; legacy 8-bit gray maps (judged on the whole map) are rebuilt by the codec's whole-map
+     * decoders so they do not render faceted up close (see `LegacyDepthReconstruction`).
      */
     fun readDepthPng(file: File): RelightDepthGrid? {
         val img = runCatching { ImageIO.read(file) }.getOrNull() ?: return null
@@ -74,27 +77,17 @@ object DesktopRelightDepth {
             img.colorModel is IndexColorModel -> {
                 val px = IntArray(n)
                 img.getRGB(0, 0, w, h, px, 0, w)
-                RelightDepthCodec.decodeArgb(px)
+                RelightDepthCodec.decodeArgbGrid(px, w, h)
             }
-            bands == 1 -> {
+            bands == 1 || bands == 2 -> {
+                // Gray (+ alpha): the gray band carries the depth.
                 val samples = IntArray(n)
                 raster.getSamples(0, 0, w, h, 0, samples)
                 val bits = raster.sampleModel.getSampleSize(0)
                 if (bits > 8) {
                     FloatArray(n) { RelightDepthCodec.decodeGray16(samples[it]) }
                 } else {
-                    FloatArray(n) { RelightDepthCodec.decodeGray8(samples[it]) }
-                }
-            }
-            bands == 2 -> {
-                // Gray + alpha: the gray band carries the depth.
-                val samples = IntArray(n)
-                raster.getSamples(0, 0, w, h, 0, samples)
-                val bits = raster.sampleModel.getSampleSize(0)
-                if (bits > 8) {
-                    FloatArray(n) { RelightDepthCodec.decodeGray16(samples[it]) }
-                } else {
-                    FloatArray(n) { RelightDepthCodec.decodeGray8(samples[it]) }
+                    RelightDepthCodec.decodeGray8Grid(samples, w, h)
                 }
             }
             else -> {
@@ -107,7 +100,7 @@ object DesktopRelightDepth {
                 } else {
                     val green = IntArray(n)
                     raster.getSamples(0, 0, w, h, 1, green)
-                    RelightDepthCodec.decodePlanes(red, green)
+                    RelightDepthCodec.decodePlanesGrid(red, green, w, h)
                 }
             }
         }
@@ -185,6 +178,17 @@ object DesktopRelightDepth {
         val f = File(path)
         if (!f.isFile) return null
         return GridKey(f.absolutePath, f.lastModified(), f.length())
+    }
+
+    /**
+     * True when [relight] says it has an analysed depth map but its file (photo) or its first analysed frame (video) is
+     * not on disk any more: the light then falls back to an approximate relief until the depth is recalculated.
+     * Only a file check, cheap enough for the inspector.
+     */
+    fun isAnalysedDepthMissing(relight: RelightData?): Boolean {
+        if (relight == null || !relight.hasAiDepthMap) return false
+        val path = relight.resolveDepthFramePath(0L) ?: return true
+        return !File(path).isFile
     }
 
     /** Decoded depth grid of [path] (cached by path, modification time and size), or null when unreadable. */

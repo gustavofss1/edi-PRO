@@ -48,7 +48,10 @@ object AndroidRelightDepth {
         }
     }
 
-    /** Decodes a depth PNG (16-bit layout or legacy 8-bit gray, which decodes exactly to `v / 255`). */
+    /**
+     * Decodes a depth PNG: the 16-bit layout exactly; a legacy 8-bit gray map (judged on the whole map) is rebuilt by
+     * [RelightDepthCodec.decodeArgbGrid] so it does not render faceted up close.
+     */
     fun readDepthPng(path: String): RelightDepthGrid? {
         val opts = BitmapFactory.Options().apply {
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -61,7 +64,7 @@ object AndroidRelightDepth {
             if (w <= 0 || h <= 0) return null
             val px = IntArray(w * h)
             bmp.getPixels(px, 0, w, 0, 0, w, h)
-            RelightDepthGrid(w, h, RelightDepthCodec.decodeArgb(px))
+            RelightDepthGrid(w, h, RelightDepthCodec.decodeArgbGrid(px, w, h))
         } finally {
             bmp.recycle()
         }

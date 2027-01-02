@@ -18,6 +18,7 @@ import java.awt.image.BufferedImage
 import java.io.File
 import javax.imageio.ImageIO
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class DesktopRelightDepthTest {
 
@@ -44,28 +45,82 @@ class DesktopRelightDepthTest {
     }
 
     @Test
-    fun legacyEightBitGrayPngsDecodeExactly() {
+    fun legacyEightBitGrayPngsAreRebuiltAndNewOnesDecodeExactly() {
         val dir = tempDir()
         try {
             val w = 16
             val h = 16
-            val gray = BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY)
-            val rgb = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
-            for (y in 0 until h) for (x in 0 until w) {
-                val v = y * w + x
-                gray.raster.setSample(x, y, 0, v)
-                rgb.setRGB(x, y, (v shl 16) or (v shl 8) or v)
+            fun write(name: String, f: (Int, Int) -> Int): Pair<File, File> {
+                val gray = BufferedImage(w, h, BufferedImage.TYPE_BYTE_GRAY)
+                val rgb = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+                for (y in 0 until h) for (x in 0 until w) {
+                    val v = f(x, y)
+                    gray.raster.setSample(x, y, 0, v)
+                    rgb.setRGB(x, y, (v shl 16) or (v shl 8) or v)
+                }
+                return File(dir, "$name-gray.png").also { ImageIO.write(gray, "png", it) } to
+                    File(dir, "$name-rgb.png").also { ImageIO.write(rgb, "png", it) }
             }
-            val grayFile = File(dir, "gray.png").also { ImageIO.write(gray, "png", it) }
-            val rgbFile = File(dir, "rgb.png").also { ImageIO.write(rgb, "png", it) }
-            val expected = FloatArray(256) { it / 255f }
-            assertArrayEquals(expected, DesktopRelightDepth.readDepthPng(grayFile)!!.values, 0f)
-            assertArrayEquals(expected, DesktopRelightDepth.readDepthPng(rgbFile)!!.values, 0f)
+            // Flat areas and 1-texel steps come back bit for bit, from gray and from RGB files.
+            val (stepGray, stepRgb) = write("steps") { x, y -> if (x > 9) 255 else if (y > 4) 120 else 0 }
+            val stepExpected = FloatArray(w * h) { (if (it % w > 9) 255 else if (it / w > 4) 120 else 0) / 255f }
+            assertArrayEquals(stepExpected, DesktopRelightDepth.readDepthPng(stepGray)!!.values, 0f)
+            assertArrayEquals(stepExpected, DesktopRelightDepth.readDepthPng(stepRgb)!!.values, 0f)
 
+            // A smooth legacy ramp is dequantized: the same result from gray and RGB, each value inside its 8-bit bin.
+            val (rampGray, rampRgb) = write("ramp") { x, y -> y * w + x }
+            val fromGray = DesktopRelightDepth.readDepthPng(rampGray)!!.values
+            val fromRgb = DesktopRelightDepth.readDepthPng(rampRgb)!!.values
+            assertArrayEquals(fromGray, fromRgb, 0f)
+            for (i in 0 until w * h) assertTrue("sample $i: ${fromGray[i] * 255f}", abs(fromGray[i] * 255f - i) <= 0.5f + 1e-3f)
+
+            // True 16-bit gray files are never legacy: exact.
             val gray16 = BufferedImage(w, h, BufferedImage.TYPE_USHORT_GRAY)
             for (y in 0 until h) for (x in 0 until w) gray16.raster.setSample(x, y, 0, (y * w + x) * 257)
             val g16File = File(dir, "gray16.png").also { ImageIO.write(gray16, "png", it) }
-            assertArrayEquals(expected, DesktopRelightDepth.readDepthPng(g16File)!!.values, 1e-6f)
+            assertArrayEquals(FloatArray(256) { it / 255f }, DesktopRelightDepth.readDepthPng(g16File)!!.values, 1e-6f)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyBlurredSilhouetteComesBackCrispAndNewMapsStayBitIdentical() {
+        val dir = tempDir()
+        try {
+            val w = 48
+            val h = 40
+            // The old analysis: a crisp step blurred with a 5x5 box and stored as 8-bit gray (R = G = B).
+            val truth = FloatArray(w * h) { if (it % w < 21) 200f else 30f }
+            val blurred = FloatArray(w * h) { i ->
+                val x = i % w
+                var s = 0f
+                for (k in -2..2) s += truth[(i / w) * w + (x + k).coerceIn(0, w - 1)]
+                s / 5f
+            }
+            val legacy = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            for (i in 0 until w * h) {
+                val v = blurred[i].roundToInt()
+                legacy.setRGB(i % w, i / w, (0xFF shl 24) or (v shl 16) or (v shl 8) or v)
+            }
+            val legacyFile = File(dir, "depth_legacy.png").also { ImageIO.write(legacy, "png", it) }
+            val rebuilt = requireNotNull(DesktopRelightDepth.readDepthPng(legacyFile)).values
+            for (y in 0 until h) for (x in 0 until w) {
+                val v = rebuilt[y * w + x] * 255f
+                if (x <= 19) assertEquals("($x, $y)", 200f, v, 2f)
+                if (x >= 22) assertEquals("($x, $y)", 30f, v, 2f)
+            }
+
+            // A new 16-bit map whose most pixels have equal bytes (sky at code 0) decodes exactly as its pixels.
+            val depth = FloatArray(w * h) { i -> if (i % w in 10..30 && i / w in 8..30) 0.4f + 0.0017f * (i % w) + 0.0011f * (i / w) else 0f }
+            val newFile = File(dir, "depth_00000.png")
+            DesktopRelightDepth.writeDepthPng(depth, w, h, newFile)
+            val px = IntArray(w * h)
+            ImageIO.read(newFile).getRGB(0, 0, w, h, px, 0, w)
+            assertTrue(px.count { ((it ushr 16) and 0xFF) == ((it ushr 8) and 0xFF) } > w * h / 2)
+            val decoded = requireNotNull(DesktopRelightDepth.readDepthPng(newFile)).values
+            val exact = RelightDepthCodec.decodeArgb(px)
+            for (i in exact.indices) assertEquals("sample $i", exact[i].toRawBits(), decoded[i].toRawBits())
         } finally {
             dir.deleteRecursively()
         }

@@ -7,9 +7,11 @@ import com.edipro.videoeditor.model.RelightDepthRequest
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
@@ -48,8 +50,15 @@ object AndroidRelightDepth {
         }
     }
 
-    /** Decodes a depth PNG (16-bit layout or legacy 8-bit gray, which decodes exactly to `v / 255`). */
-    fun readDepthPng(path: String): RelightDepthGrid? {
+    /**
+     * Decodes a depth PNG: the 16-bit layout exactly; a legacy 8-bit gray map (judged on the whole map) is rebuilt by
+     * [RelightDepthCodec.decodeArgbGrid] so it does not render faceted up close.
+     */
+    fun readDepthPng(path: String): RelightDepthGrid? = decodeDepthFile(path)?.grid
+
+    private class DecodedDepth(val grid: RelightDepthGrid, val legacy: Boolean)
+
+    private fun decodeDepthFile(path: String): DecodedDepth? {
         val opts = BitmapFactory.Options().apply {
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inScaled = false
@@ -61,7 +70,7 @@ object AndroidRelightDepth {
             if (w <= 0 || h <= 0) return null
             val px = IntArray(w * h)
             bmp.getPixels(px, 0, w, 0, 0, w, h)
-            RelightDepthGrid(w, h, RelightDepthCodec.decodeArgb(px))
+            DecodedDepth(RelightDepthGrid(w, h, RelightDepthCodec.decodeArgbGrid(px, w, h)), RelightDepthCodec.isLegacyGray(px, w * h))
         } finally {
             bmp.recycle()
         }
@@ -133,11 +142,65 @@ object AndroidRelightDepth {
     /** Decoded grid of [path], cached by path, modification time and size. */
     fun loadGrid(path: String): RelightDepthGrid? {
         val key = gridKey(path) ?: return null
-        gridCache.get(key)?.let { return it }
-        val grid = readDepthPng(key.path) ?: return null
-        gridCache.put(key, grid)
-        markFolderUsed(File(key.path).parentFile)
+        val grid = gridCache.get(key) ?: awaitReadAhead(key) ?: decodeAndCache(key) ?: return null
+        File(key.path).parent?.let { if (it in legacyFolders) readAhead(key.path) }
         return grid
+    }
+
+    private fun decodeAndCache(key: GridKey): RelightDepthGrid? {
+        val decoded = decodeDepthFile(key.path) ?: return null
+        gridCache.put(key, decoded.grid)
+        val folder = File(key.path).parentFile
+        markFolderUsed(folder)
+        if (decoded.legacy && folder != null) legacyFolders.add(folder.absolutePath)
+        return decoded.grid
+    }
+
+    // ------------------------------------------------------------------ legacy maps ahead of time
+
+    /**
+     * Folders of legacy 8-bit gray maps. Those are rebuilt when read (about 6-12 ms per video frame on a desktop core
+     * and several times that on a phone, see [RelightDepthCodec.decodeArgbGrid]), so while a legacy video plays, the
+     * next frame's map is rebuilt ahead on a background thread and the render thread finds it in the cache. Only the
+     * first frame read is rebuilt on the render thread.
+     */
+    private val legacyFolders = ConcurrentHashMap.newKeySet<String>()
+    private val readingAhead = ConcurrentHashMap<String, Future<*>>()
+    private val readAheadThread: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "edipro-depth-read-ahead").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        }
+    }
+
+    private fun readAhead(path: String) {
+        val next = RelightDepthCodec.nextVideoFramePath(path) ?: return
+        val key = gridKey(next) ?: return
+        if (readingAhead.containsKey(key.path) || gridCache.get(key) != null) return
+        val task = FutureTask<Unit> {
+            try {
+                if (gridCache.get(key) == null) decodeAndCache(key)
+            } finally {
+                readingAhead.remove(key.path)
+            }
+        }
+        if (readingAhead.putIfAbsent(key.path, task) == null) readAheadThread.execute(task)
+    }
+
+    /** A map being rebuilt ahead is waited for instead of being rebuilt a second time on the render thread. */
+    private fun awaitReadAhead(key: GridKey): RelightDepthGrid? {
+        val task = readingAhead[key.path] ?: return gridCache.get(key)
+        try {
+            task.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        } catch (e: Exception) {
+            // The render thread decodes the map itself.
+        }
+        return gridCache.get(key)
     }
 
     // ------------------------------------------------------------------ analysis cache housekeeping

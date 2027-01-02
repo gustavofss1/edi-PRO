@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edipro.desktop.fonts.DesktopFontCatalog
+import com.edipro.desktop.media.DesktopRelightDepth
 import com.edipro.desktop.state.AiFeature
 import com.edipro.desktop.state.DesktopEditorController
 import com.edipro.desktop.state.DesktopSpeedScope
@@ -792,12 +793,26 @@ private fun CutoutInspector(controller: DesktopEditorController) {
     }
 }
 
+/** How often the Luz 3D panel checks again that the analysed depth map is still on disk. */
+private const val DEPTH_RECHECK_MS = 2_000L
+
 @Composable
 private fun RelightInspector(controller: DesktopEditorController) {
     val state by controller.projectState.collectAsState()
     val ui by controller.relightState.collectAsState()
     val relight = controller.resolveActiveRelightData(state)
     val selectedLight = relight?.lights?.firstOrNull { it.id == ui.selectedLightId } ?: relight?.lights?.firstOrNull()
+    // A file check, done again at once when the clip points at other files and every couple of seconds while the panel
+    // is open (the analysis folder can be deleted meanwhile).
+    val depthKeys = arrayOf<Any?>(relight?.hasAiDepthMap, relight?.isVideoSequence, relight?.depthImagePath, relight?.frameDir, relight?.startFrameIndex, relight?.frameCount)
+    val depthMissingState = remember(*depthKeys) { mutableStateOf(DesktopRelightDepth.isAnalysedDepthMissing(relight)) }
+    LaunchedEffect(*depthKeys) {
+        while (true) {
+            kotlinx.coroutines.delay(DEPTH_RECHECK_MS)
+            depthMissingState.value = DesktopRelightDepth.isAnalysedDepthMissing(relight)
+        }
+    }
+    val depthMissing = depthMissingState.value
 
     StudioSectionCard("Presets de Iluminação 3D (Arraste as luzes no vídeo!)") {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -822,6 +837,27 @@ private fun RelightInspector(controller: DesktopEditorController) {
             AiWorkingProgressCard(ui.progress, ui.stageText, ZorinColors.AccentAmber) { controller.cancelAiJob(AiFeature.RELIGHT) }
         } else {
             ui.lastError?.let { Text(it, color = ZorinColors.AccentRed, fontSize = 11.sp) }
+            if (depthMissing) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ZorinColors.AccentAmber.copy(alpha = 0.12f))
+                        .border(1.dp, ZorinColors.AccentAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Warning, null, tint = ZorinColors.AccentAmber, modifier = Modifier.size(16.dp))
+                    // The action is the button right below ("Recalcular Profundidade 3D").
+                    Text(
+                        "Mapa de profundidade não encontrado. A luz usa um relevo aproximado até você recalcular a profundidade.",
+                        color = ZorinColors.AccentAmber,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
             Button(
                 onClick = { controller.runRelightDepthAnalysis() },
                 enabled = ui.currentModelStatus() is AiModelStatus.Ready,

@@ -502,6 +502,34 @@ class DesktopParticleControllerTest {
     }
 
     @Test
+    fun aParticleLayerTakesOnlyTheFadePresetAndKeepsItsSpot() = withController { c, _, _ ->
+        c.addParticleOverlay(ParticleType.FIRE)
+        val id = c.particleItems().single().id
+        val (w, h) = c.projectCanvasSize()
+        c.moveParticleEmitterTo(id, w * 0.2f, h * 0.15f, w, h)
+        assertEquals(listOf(KenBurnsPreset.FADE_IN), c.kenBurnsPresetsFor(c.resolveTransformTarget()!!))
+
+        // A zoom or a pan keys offsets from the frame centre: on an emitter it would throw it there. Refused.
+        val before = c.item(id)
+        c.applyKenBurnsPreset(KenBurnsPreset.ZOOM_IN)
+        c.applyKenBurnsPreset(KenBurnsPreset.PAN_LEFT_TO_RIGHT)
+        assertEquals(before, c.item(id))
+
+        // The fade keys the opacity only, where the emitter is.
+        val spot = before.resolvedTransform()
+        c.applyKenBurnsPreset(KenBurnsPreset.FADE_IN)
+        val faded = c.item(id).resolvedTransform()
+        assertEquals(2, faded.keyframes.size)
+        faded.keyframes.forEach { k ->
+            assertEquals(spot.baseOffsetX, k.offsetX, 1e-4f)
+            assertEquals(spot.baseOffsetY, k.offsetY, 1e-4f)
+            assertEquals(spot.baseScale, k.scale, 1e-4f)
+        }
+        assertEquals(0f, faded.evaluateAt(0L).opacity, 1e-3f)
+        assertEquals(1f, faded.evaluateAt(faded.keyframes.last().timeMs).opacity, 1e-3f)
+    }
+
+    @Test
     fun removingTheTrackKeepsTheEmitterWhereItIsAndThePathFollowsTheObject() {
         val fake = FakeTracking()
         withController(fake, withImage = true) { c, _, _ ->

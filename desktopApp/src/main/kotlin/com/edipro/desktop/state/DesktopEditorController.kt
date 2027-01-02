@@ -2476,9 +2476,19 @@ class DesktopEditorController(
         notifyUser("Todas as chaves de movimento foram limpas.")
     }
 
+    /**
+     * The one-click presets [target] takes. A particle emitter takes only the fade: the zoom and pan presets are camera
+     * moves on a picture, and their keys (offsets from the frame centre) would throw an emitter to the centre or pull a
+     * tracked one off the point it follows.
+     */
+    fun kenBurnsPresetsFor(target: DesktopTransformTarget): List<KenBurnsPreset> =
+        if (target.isParticles) listOf(KenBurnsPreset.FADE_IN) else KenBurnsPreset.entries
+
     fun applyKenBurnsPreset(preset: KenBurnsPreset) {
-        mutateSelectedTransform(recordUndo = true) { target, cur ->
-            cur.applyKenBurnsPreset(preset, target.clipDurationMs)
+        val target = resolveTransformTarget() ?: return
+        if (preset !in kenBurnsPresetsFor(target)) return
+        mutateSelectedTransform(recordUndo = true) { t, cur ->
+            cur.applyKenBurnsPreset(preset, t.clipDurationMs)
         }
         notifyUser("Preset '${preset.label}' aplicado com chaves automáticas!")
     }

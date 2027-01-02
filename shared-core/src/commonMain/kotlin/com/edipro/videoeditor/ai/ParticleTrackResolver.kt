@@ -333,7 +333,7 @@ object ParticleTrackResolver {
         val honourReverse: Boolean,
         val pxPerSourcePx: Double,
         val canvasAngleDeg: Double,
-        /** Base size of the emitter: the clicked hand's size on screen for a HAND track ([handBaseScale]), else 1. */
+        /** Base size the clicked hand's size on screen gives for a HAND track ([handBaseScale]), else 1. */
         val handScale: Float
     )
 
@@ -539,8 +539,8 @@ object ParticleTrackResolver {
     /** One video/image clip on screen at a project time; [frame] is its transition frame during a transition. */
     private class Media(
         val index: TimelineIndex,
-        private val mainIndex: Int,
-        private val overlayIndex: Int,
+        val mainIndex: Int,
+        val overlayIndex: Int,
         val localMs: Long,
         val frame: TransitionFrame?
     ) {
@@ -556,6 +556,11 @@ object ParticleTrackResolver {
         val trimEndMs: Long get() = overlay?.trimEndMs ?: clip!!.trimEndMs
         val mask: MaskConfig get() = overlay?.mask ?: clip!!.mask
         val durationMs: Long get() = if (overlay != null) index.overlayDurations[overlayIndex] else index.durations[mainIndex]
+        /** Timeline start of the clip (project ms). */
+        val startMs: Long get() = if (overlay != null) index.overlayStarts[overlayIndex] else index.starts[mainIndex]
+
+        /** Whether the clip shows media time [sourceMs] at some instant: it is inside its trim. An image always does. */
+        fun shows(sourceMs: Long): Boolean = !isVideo || sourceMs in minOf(trimStartMs, trimEndMs)..maxOf(trimStartMs, trimEndMs)
 
         fun contentTransform(): Affine2D? =
             ClipPlacementMath.cameraShakeTransform(overlay?.videoEffect ?: clip!!.videoEffect, localMs)
@@ -711,7 +716,8 @@ object ParticleTrackResolver {
 
     /**
      * A resolved track at one instant: the anchor, the turn since the reference frame, the target's presence (0..1) and
-     * the emitter's base size (the clicked hand's size on screen for a HAND track, see [handBaseScale]; else 1).
+     * the base size the clicked hand gives (its size on screen for a HAND track, see [handBaseScale]; else 1), which
+     * [emitterPoseAt] applies to an emitter sized by the hand ([ParticleEmitterConfig.sizesByHand]).
      */
     private class Resolved(val anchor: TrackedAnchor, val turnDeg: Float, val presence: Float, val handScale: Float)
 
@@ -770,7 +776,7 @@ object ParticleTrackResolver {
         var scale = tracking.scaleAt(srcT)
         var turn = 0f
         var handScale = 1f
-        val byHand = tracking.sizesByHand()
+        val byHand = tracking.isHandTrack()
         if (tracking.followScale || tracking.followRotation || byHand) {
             val ref = referenceData(target, tracking, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
             if (tracking.followScale && ref.pxPerSourcePx > 1e-12) {
@@ -788,10 +794,10 @@ object ParticleTrackResolver {
      * Base size of an emitter locked to a hand: [ParticleTrackData.handBaseScale] of the clicked hand's size on the
      * canvas, i.e. [ParticleTrackData.referenceSize] (short sides of the analysed [sw] × [sh] frame) through a placement
      * of that frame with [pxPerSourcePx] canvas px per frame px (the clip's fit, crop, pose scale, reframe), in short
-     * sides of the [canvasW] × [canvasH] canvas. 1 for a track that does not size by the hand (OBJECT).
+     * sides of the [canvasW] × [canvasH] canvas. 1 for an OBJECT track.
      */
     private fun handBaseScale(tracking: ParticleTrackData, pxPerSourcePx: Double, sw: Int, sh: Int, canvasW: Int, canvasH: Int): Float {
-        if (!tracking.sizesByHand()) return 1f
+        if (!tracking.isHandTrack()) return 1f
         val frameShort = minOf(sw, sh).coerceAtLeast(1).toDouble()
         val canvasShort = minOf(canvasW, canvasH).coerceAtLeast(1).toDouble()
         return ParticleTrackData.handBaseScale(tracking.referenceSize.toDouble() * frameShort * pxPerSourcePx / canvasShort)
@@ -907,7 +913,7 @@ object ParticleTrackResolver {
         val (x, y) = placement.canvasPxOfSourceUv(ref.x.toDouble(), ref.y.toDouble())
         if (!x.isFinite() || !y.isFinite()) return null
         val handScale = when {
-            !tracking.sizesByHand() -> 1f
+            !tracking.isHandTrack() -> 1f
             span != null -> referenceData(span.media(index, 0L), tracking, sw, sh, canvasW, canvasH, pixelSnap, honourReverse).handScale
             else -> handBaseScale(tracking, placement.canvasPxPerSourcePx(), sw, sh, canvasW, canvasH)
         }
@@ -955,9 +961,11 @@ object ParticleTrackResolver {
     }
 
     /**
-     * Zoom, on-screen angle and hand base size of the reference (click) sample on the target clip, at the first instant
-     * the clip shows that sample's media time, with the clip's own placement there (cached per target, track and setup).
-     * The halves of a split clip, and a duplicate, that keep the clip's placement get the same values.
+     * Zoom, on-screen angle and hand base size of the reference (click) sample, at the first instant a clip shows that
+     * sample's media time, with that clip's own placement there (cached per target, track and setup). An OBJECT track
+     * measures it on the target clip itself (its nearest end when the clip does not show that time). A HAND track
+     * measures it where the user clicked the hand ([clickMedia]): every part of a split video or photo then sizes and
+     * turns the effect from the same click, even when the clip's zoom or rotation is animated.
      */
     private fun referenceData(
         target: Media,
@@ -978,8 +986,9 @@ object ParticleTrackResolver {
         }
         val refIdx = referenceSampleIndex(tracking)
         val refPoint = tracking.points[refIdx.coerceAtLeast(0)]
-        val refLocal = target.referenceLocalMs(refPoint.sourceTimeMs, honourReverse)
-        val placement = target.placementAt(refLocal, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
+        val media = if (tracking.isHandTrack()) clickMedia(target, tracking, refPoint.sourceTimeMs) else target
+        val refLocal = media.referenceLocalMs(refPoint.sourceTimeMs, honourReverse)
+        val placement = media.placementAt(refLocal, sw, sh, canvasW, canvasH, pixelSnap, honourReverse)
         val pxPerSourcePx = placement.canvasPxPerSourcePx()
         val data = ReferenceData(
             target = key,
@@ -995,6 +1004,57 @@ object ParticleTrackResolver {
         index.referenceSlots[index.referenceNext and 3] = data
         index.referenceNext++
         return data
+    }
+
+    /**
+     * The clip where the user clicked the hand of a HAND track, whose placement there measures the track's reference
+     * frame (the hand's size, zoom and angle on screen at the click): the clicked clip (id
+     * [ParticleTrackData.targetClipId]; the first part of a split keeps it) while it is on the timeline and shows the
+     * click's media time [clickSourceMs] (a photo shows it at any time); else [target] when it shows it; else the
+     * nearest clip on the timeline of the same media and kind that shows it (the other part of a split clip, when the
+     * click fell in that part), the first in timeline order on a tie. [target] when none does (that part was deleted):
+     * its nearest end then stands for the click. Every part of a split video or photo then measures the same click.
+     */
+    private fun clickMedia(target: Media, tracking: ParticleTrackData, clickSourceMs: Long): Media {
+        val clickedId = tracking.targetClipId
+        if (target.clipId == clickedId && target.shows(clickSourceMs)) return target
+        val uri = target.uri?.takeIf { it.isNotBlank() } ?: return target
+        val index = target.index
+        val targetStart = target.startMs
+        val targetEnd = targetStart + target.durationMs
+        var clicked: Media? = null
+        var nearest: Media? = null
+        var nearestDist = Long.MAX_VALUE
+        fun consider(m: Media, start: Long, durationMs: Long) {
+            if (durationMs <= 0L || !m.shows(clickSourceMs)) return
+            if (m.clipId == clickedId) {
+                clicked = m
+                return
+            }
+            val dist = maxOf(0L, start - targetEnd, targetStart - (start + durationMs))
+            if (dist < nearestDist) {
+                nearest = m
+                nearestDist = dist
+            }
+        }
+        if (target.isOverlay) {
+            val type = target.overlay!!.type
+            for (j in index.overlays.indices) {
+                val o = index.overlays[j]
+                if (j == target.overlayIndex || o.type != type || o.uriString != uri) continue
+                consider(Media(index, -1, j, 0L, null), index.overlayStarts[j], index.overlayDurations[j])
+            }
+        } else {
+            val kind = target.clip!!.kind
+            for (i in index.clips.indices) {
+                val c = index.clips[i]
+                if (i == target.mainIndex || c.kind != kind || c.uriString != uri) continue
+                consider(Media(index, i, -1, 0L, null), index.starts[i], index.durations[i])
+            }
+        }
+        clicked?.let { return it }
+        if (target.shows(clickSourceMs)) return target
+        return nearest ?: target
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -1059,12 +1119,14 @@ object ParticleTrackResolver {
      * - Not tracked (or target off screen): the item's own pose, centre `(W*(0.5+0.5*offsetX), H*(0.5+0.5*offsetY))`.
      * - Tracked: the tracked object's canvas position plus the pose offset as a nudge (`offset*0.5*W|H`, offset 0 =
      *   exactly on the object); scale = pose scale × how much bigger the object looks than on the reference (click)
-     *   frame ([TrackedAnchor.scale], with [ParticleTrackData.followScale]) × for a HAND track, the base size the clicked
-     *   hand's size on screen gives ([ParticleTrackData.handBaseScale]: the hand on the canvas, through the clip's own
-     *   placement at the click, against the hand the presets are drawn for; a constant of the track and target clip, so
-     *   it never jumps in time); rotation = pose rotation plus, with [ParticleTrackData.followRotation], how much the
-     *   object turned on screen since the reference frame (its own turn and the clip's rotation, mirror or transition
-     *   spin).
+     *   frame ([TrackedAnchor.scale], with [ParticleTrackData.followScale]) × for an emitter sized by a hand
+     *   ([ParticleEmitterConfig.sizesByHand]: a HAND track, and not an effect that fills the frame), the base size the
+     *   clicked hand's size on screen gives ([ParticleTrackData.handBaseScale]: the hand on the canvas, through the
+     *   placement at the click of the clip where it was clicked, against the hand the presets are drawn for; a constant
+     *   of the track, so it never jumps in time, and the same on every part of a split clip); for a HAND track the
+     *   reference frame is that same click; rotation = pose rotation plus, with [ParticleTrackData.followRotation], how
+     *   much the object turned on screen since the reference frame (its own turn and the clip's rotation, mirror or
+     *   transition spin).
      *
      * Negative [localMs] (prewarm) follows the object where it was before the item started; when the target is not
      * on screen then, the pose at the item start is used.
@@ -1099,10 +1161,11 @@ object ParticleTrackResolver {
         if (r == null) r = resolveHeld(project, item, tracking, item.startMs + localMs, w, h, pixelSnap, honourReverse)
         val result = if (r != null) {
             val a = r.anchor
+            val hand = if (config.sizesByHand()) r.handScale else 1f
             ParticleEmitterPose(
                 x = a.x + pose.offsetX * 0.5f * w,
                 y = a.y + pose.offsetY * 0.5f * h,
-                scale = pose.scale * a.scale * r.handScale,
+                scale = pose.scale * a.scale * hand,
                 rotationDeg = pose.rotationDeg + r.turnDeg,
                 opacity = pose.opacity,
                 emission = r.presence

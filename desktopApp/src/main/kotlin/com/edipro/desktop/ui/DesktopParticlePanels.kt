@@ -130,10 +130,11 @@ private fun percent(v: Float): String = "${(v * 100f).roundToInt()}%"
 
 /**
  * Label of the size slider. An emitter locked to a hand takes its base size from the hand on screen
- * (`ParticleTrackData.handBaseScale`), so there the slider is a multiplier of that: 100% = in proportion to the hand.
+ * (`ParticleEmitterConfig.sizesByHand`, `ParticleTrackData.handBaseScale`), so there the slider is a multiplier of that:
+ * 100% = in proportion to the hand. Snow fills the frame and keeps its own size, so its slider stays plain.
  */
 internal fun particleSizeLabel(cfg: ParticleEmitterConfig): String =
-    if (cfg.tracking?.sizesByHand() == true) "Tamanho (em relação à mão)" else "Tamanho"
+    if (cfg.sizesByHand()) "Tamanho (em relação à mão)" else "Tamanho"
 
 @Composable
 fun ParticlesInspector(controller: DesktopEditorController) {

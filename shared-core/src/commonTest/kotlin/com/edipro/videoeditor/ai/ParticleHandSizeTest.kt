@@ -5,6 +5,7 @@ import com.edipro.videoeditor.model.CanvasBackgroundConfig
 import com.edipro.videoeditor.model.ClipSplitHelper
 import com.edipro.videoeditor.model.ClipTransformData
 import com.edipro.videoeditor.model.CropRectConfig
+import com.edipro.videoeditor.model.KenBurnsPreset
 import com.edipro.videoeditor.model.MainClip
 import com.edipro.videoeditor.model.MainClipFitMode
 import com.edipro.videoeditor.model.MediaKind
@@ -258,9 +259,12 @@ class ParticleHandSizeTest {
         assertEquals(0.8f, scaleAt(project(listOf(a), listOf(plain)), plain, 500L))
         val off = emitter(handTrack(0.05f).copy(enabled = false), scale = 0.8f)
         assertEquals(0.8f, scaleAt(project(listOf(a), listOf(off)), off, 500L))
-        assertEquals(false, off.particles!!.tracking!!.sizesByHand())
-        assertEquals(false, tiny.sizesByHand())
-        assertEquals(true, handTrack(0.05f).sizesByHand())
+        assertEquals(false, off.particles!!.tracking!!.isHandTrack())
+        assertEquals(false, off.particles!!.sizesByHand())
+        assertEquals(false, tiny.isHandTrack())
+        assertEquals(false, obj.particles!!.sizesByHand())
+        assertEquals(true, handTrack(0.05f).isHandTrack())
+        assertEquals(true, emitter(handTrack(0.05f)).particles!!.sizesByHand())
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -397,6 +401,223 @@ class ParticleHandSizeTest {
     }
 
     @Test
+    fun `splitting a clip whose zoom is animated keeps the size, with follow scale off or on`() {
+        // LINEAR keys survive a split exactly (each half keeps its part of the ramp), so the split project must size the
+        // effect exactly like the unsplit one: every half measures the hand where the click is, on the half that shows it.
+        val linear = ClipTransformData(
+            keyframes = listOf(
+                TransformKeyframe(0L, scale = 1f, easing = TransformEasing.LINEAR),
+                TransformKeyframe(8000L, scale = 1.5f, easing = TransformEasing.LINEAR)
+            )
+        )
+        // Hands in the proportional range, clamped at the floor, and clamped at the top (0.5 of the short side x the zoom).
+        for (refSize in floatArrayOf(0.26f, 0.10f, 0.50f)) for (follow in listOf(false, true)) {
+            for ((clickMs, cutMs) in listOf(1000L to 4000L, 1000L to 6000L, 5000L to 3000L)) {
+                val what = "ref $refSize follow=$follow click $clickMs cut $cutMs"
+                val item = emitter(handTrack(refSize, clickMs = clickMs, followScale = follow))
+                val st = project(listOf(clip("A", transform = linear)), listOf(item))
+                val sp = splitMain(st, "A", cutMs)
+                for (t in (0L until 8000L step 41L) + (cutMs - 3L..cutMs + 3L)) {
+                    assertEquals(projectPose(st, t).scale, projectPose(sp, t).scale, 1e-4f, "$what: scale at $t ms")
+                }
+            }
+        }
+        // The one-tap Ken Burns zoom eases in and out. A split re-eases each half on its own, so the picture itself changes
+        // a little (here the clip's zoom at the click moves by up to 8 %): the effect keeps following the clicked hand in
+        // that picture, the same on both halves, with no pop at the cut.
+        val kenBurns = ClipTransformData().applyKenBurnsPreset(KenBurnsPreset.ZOOM_IN, 8000L)
+        for (refSize in floatArrayOf(0.26f, 0.10f)) for (follow in listOf(false, true)) {
+            for ((clickMs, cutMs) in listOf(1000L to 4000L, 1000L to 6000L, 5000L to 3000L)) {
+                val what = "Ken Burns, ref $refSize follow=$follow click $clickMs cut $cutMs"
+                val item = emitter(handTrack(refSize, clickMs = clickMs, followScale = follow))
+                val st = project(listOf(clip("A", transform = kenBurns)), listOf(item))
+                val sp = splitMain(st, "A", cutMs)
+                for (t in cutMs - 20L..cutMs + 20L) {
+                    val d = abs(projectPose(sp, t + 1L).scale - projectPose(sp, t).scale)
+                    assertTrue(d < 1e-3f, "$what: scale jumped by $d at $t ms")
+                }
+                if (!follow) {
+                    // The clicked hand as the split picture shows it, on the half that shows the click (speed 1: that
+                    // half's local time of the click is its media time minus the half's start).
+                    val start = if (clickMs < cutMs) 0L else cutMs
+                    val half = sp.mainClips[if (clickMs < cutMs) 0 else 1]
+                    val k = ParticleTrackResolver.mainClipPlacement(sp, half, start, clickMs - start, 1080, 1920, cw, ch, pixelSnap = true)
+                        .canvasPxPerSourcePx()
+                    val expected = ParticleTrackData.handBaseScale(refSize * 1080.0 * k / cw)
+                    for (t in 0L until 8000L step 97L) {
+                        assertEquals(expected, projectPose(sp, t).scale, 2e-3f, "$what: scale at $t ms")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `splitting an overlay video whose zoom is animated keeps the size`() {
+        val zoom = ClipTransformData(
+            keyframes = listOf(
+                TransformKeyframe(0L, scale = 1f, easing = TransformEasing.LINEAR),
+                TransformKeyframe(8000L, scale = 1.5f, easing = TransformEasing.LINEAR)
+            )
+        )
+        val video = OverlayItem(
+            id = "video", type = OverlayType.VIDEO, uriString = uri, displayName = "mao", startMs = 0L,
+            sourceDurationMs = 20_000L, trimEndMs = 8000L, transform = zoom
+        )
+        for (follow in listOf(false, true)) for ((clickMs, cutMs) in listOf(1000L to 4000L, 5000L to 3000L)) {
+            val what = "overlay follow=$follow click $clickMs cut $cutMs"
+            val item = emitter(handTrack(0.5f, targetId = "video", overlay = true, clickMs = clickMs, followScale = follow))
+            val st = ProjectState(
+                mainClips = listOf(clip("fundo", clipUri = "file:///media/fundo.mp4")),
+                overlayTracks = listOf(
+                    OverlayTrack(id = "t0", name = "Vídeo", items = listOf(video)),
+                    OverlayTrack(id = "t1", name = "Camada 1", items = listOf(item))
+                )
+            )
+            val outcome = ClipSplitHelper.splitAtPlayhead(st.copy(playheadMs = cutMs, selection = SelectionTarget.OverlayItemTarget("t0", "video")))
+            assertIs<SplitOutcome.Success>(outcome, "$what: split rejected")
+            val sp = outcome.updatedState
+            assertEquals(2, sp.overlayTracks[0].items.size, what)
+            for (t in (0L until 8000L step 41L) + (cutMs - 3L..cutMs + 3L)) {
+                assertEquals(poseAt(st, item, t).scale, poseAt(sp, item, t).scale, 1e-4f, "$what: scale at $t ms")
+            }
+        }
+    }
+
+    @Test
+    fun `splitting a clip whose rotation is animated keeps the hand's turn`() {
+        val spin = ClipTransformData(
+            keyframes = listOf(
+                TransformKeyframe(0L, rotationDeg = 0f, easing = TransformEasing.LINEAR),
+                TransformKeyframe(8000L, rotationDeg = 40f, easing = TransformEasing.LINEAR)
+            )
+        )
+        for ((clickMs, cutMs) in listOf(1000L to 4000L, 5000L to 3000L)) {
+            val item = emitter(handTrack(0.26f, clickMs = clickMs).copy(followRotation = true))
+            val st = project(listOf(clip("A", transform = spin)), listOf(item))
+            val sp = splitMain(st, "A", cutMs)
+            for (t in (0L until 8000L step 41L) + (cutMs - 3L..cutMs + 3L)) {
+                val a = projectPose(st, t)
+                val b = projectPose(sp, t)
+                assertEquals(a.rotationDeg, b.rotationDeg, 1e-3f, "click $clickMs cut $cutMs: turn at $t ms")
+                assertEquals(a.scale, b.scale, 1e-4f, "click $clickMs cut $cutMs: scale at $t ms")
+            }
+        }
+    }
+
+    private val photoUri = "file:///media/pose.jpg"
+
+    /** A photo clip as the app makes one: IMAGE, shown 4 s. */
+    private fun photoClip(id: String = "P", startTransform: ClipTransformData = ClipTransformData()) = MainClip(
+        id = id, uriString = photoUri, displayName = id, kind = MediaKind.IMAGE, sourceDurationMs = 4000L,
+        trimStartMs = 0L, trimEndMs = 4000L, transform = startTransform
+    )
+
+    /** The hand track the app stores for a photo: one point, at media time 0, on a 640 x 427 analysis frame. */
+    private fun photoTrack(referenceSize: Float, targetId: String = "P", followScale: Boolean = true, overlay: Boolean = false) =
+        ParticleTrackData(
+            targetClipId = targetId, targetIsOverlay = overlay, targetUri = photoUri, frameWidth = 640, frameHeight = 427,
+            mode = ParticleTrackMode.HAND, anchor = ParticleAnchor.MIDDLE_TIP, referenceSize = referenceSize,
+            points = listOf(ParticleTrackPoint(0L, 0.75f, 0.46f, referenceSize, -8f, 1f)), followScale = followScale
+        )
+
+    private fun assertNoJump(what: String, around: Long, scale: (Long) -> Float) {
+        for (t in around - 20L..around + 20L) {
+            val d = abs(scale(t + 1L) - scale(t))
+            assertTrue(d < 1e-3f, "$what: scale jumped by $d at $t ms")
+        }
+    }
+
+    @Test
+    fun `splitting a photo with a Ken Burns zoom keeps the size`() {
+        // The hand of pose.jpg (0.09 of the photo's short side: clamped at the floor), and one in the proportional range
+        // that reaches the top once zoomed in.
+        for (preset in listOf(KenBurnsPreset.ZOOM_IN, KenBurnsPreset.ZOOM_OUT)) {
+            val kenBurns = ClipTransformData().applyKenBurnsPreset(preset, 4000L)
+            for (refSize in floatArrayOf(0.0905f, 0.30f)) for (follow in listOf(false, true)) for (cutMs in longArrayOf(1000L, 2000L, 3000L)) {
+                val what = "${preset.name} ref $refSize follow=$follow cut $cutMs"
+                val item = emitter(photoTrack(refSize, followScale = follow), durationMs = 4000L)
+                val st = project(listOf(photoClip(startTransform = kenBurns)), listOf(item))
+                val sp = splitMain(st, "P", cutMs)
+                assertNoJump(what, cutMs) { projectPose(sp, it).scale }
+                // A photo is measured at the start of the clip where the hand was clicked; the first part of a split
+                // keeps that clip's id and first pose, so with follow scale off nothing changes at all.
+                if (!follow) for (t in 0L until 4000L step 37L) {
+                    assertEquals(projectPose(st, t).scale, projectPose(sp, t).scale, 1e-5f, "$what: scale at $t ms")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `splitting a photo layer with a Ken Burns zoom keeps the size`() {
+        val photo = OverlayItem(
+            id = "foto", type = OverlayType.IMAGE, uriString = photoUri, displayName = "pose", startMs = 0L,
+            sourceDurationMs = 4000L, trimEndMs = 4000L,
+            transform = ClipTransformData().applyKenBurnsPreset(KenBurnsPreset.ZOOM_IN, 4000L)
+        )
+        for (refSize in floatArrayOf(0.0905f, 0.30f)) for (follow in listOf(false, true)) {
+            val what = "photo layer ref $refSize follow=$follow"
+            val item = emitter(photoTrack(refSize, targetId = "foto", followScale = follow, overlay = true), durationMs = 4000L)
+            val st = ProjectState(
+                mainClips = listOf(clip("fundo", clipUri = "file:///media/fundo.mp4")),
+                overlayTracks = listOf(
+                    OverlayTrack(id = "t0", name = "Foto", items = listOf(photo)),
+                    OverlayTrack(id = "t1", name = "Camada 1", items = listOf(item))
+                )
+            )
+            val outcome = ClipSplitHelper.splitAtPlayhead(st.copy(playheadMs = 2000L, selection = SelectionTarget.OverlayItemTarget("t0", "foto")))
+            assertIs<SplitOutcome.Success>(outcome, "$what: split rejected")
+            val sp = outcome.updatedState
+            assertEquals(2, sp.overlayTracks[0].items.size, what)
+            assertNoJump(what, 2000L) { poseAt(sp, item, it).scale }
+            if (!follow) for (t in 0L until 4000L step 37L) {
+                assertEquals(poseAt(st, item, t).scale, poseAt(sp, item, t).scale, 1e-5f, "$what: scale at $t ms")
+            }
+        }
+    }
+
+    @Test
+    fun `a hand clicked on the second part of a split sizes the effect on both parts`() {
+        val linear = ClipTransformData(
+            keyframes = listOf(
+                TransformKeyframe(0L, scale = 1f, easing = TransformEasing.LINEAR),
+                TransformKeyframe(8000L, scale = 1.5f, easing = TransformEasing.LINEAR)
+            )
+        )
+        fun withEmitter(st: ProjectState, item: OverlayItem) =
+            st.copy(overlayTracks = listOf(OverlayTrack(id = "t1", name = "Camada 1", items = listOf(item))))
+        for (refSize in floatArrayOf(0.26f, 0.10f)) for (follow in listOf(false, true)) {
+            // Video: split at 3 s, then the hand clicked at 5 s, on the second part; the same as that click on the whole clip.
+            val parts = splitMain(project(listOf(clip("A", transform = linear)), emptyList()), "A", 3000L)
+            val sp = withEmitter(parts, emitter(handTrack(refSize, targetId = parts.mainClips[1].id, clickMs = 5000L, followScale = follow)))
+            val st = project(listOf(clip("A", transform = linear)), listOf(emitter(handTrack(refSize, clickMs = 5000L, followScale = follow))))
+            for (t in (0L until 8000L step 41L) + (2997L..3003L)) {
+                assertEquals(projectPose(st, t).scale, projectPose(sp, t).scale, 1e-4f, "video ref $refSize follow=$follow: scale at $t ms")
+            }
+            // Photo with a Ken Burns zoom: split at 2 s, the hand clicked on the second part.
+            val photoParts = splitMain(
+                project(listOf(photoClip(startTransform = ClipTransformData().applyKenBurnsPreset(KenBurnsPreset.ZOOM_IN, 4000L))), emptyList()),
+                "P", 2000L
+            )
+            val photoTrackOnSecond = photoTrack(refSize, targetId = photoParts.mainClips[1].id, followScale = follow)
+            val photoSplit = withEmitter(photoParts, emitter(photoTrackOnSecond, durationMs = 4000L))
+            assertNoJump("photo ref $refSize follow=$follow", 2000L) { projectPose(photoSplit, it).scale }
+            if (!follow) for (t in 0L until 4000L step 37L) {
+                assertEquals(projectPose(photoSplit, 3000L).scale, projectPose(photoSplit, t).scale, 1e-5f, "photo ref $refSize: scale at $t ms")
+            }
+        }
+        // A copy of the clicked photo after it, zoomed in 2x: measured where the hand was clicked while that photo is on
+        // the timeline, so follow scale makes the effect twice as big on the copy, and without it the size stays.
+        for (follow in listOf(false, true)) {
+            val copy = photoClip("P-copia", ClipTransformData(baseScale = 2f))
+            val st = project(listOf(photoClip(), copy), listOf(emitter(photoTrack(0.30f, followScale = follow), durationMs = 8000L)))
+            val onOriginal = projectPose(st, 1000L).scale
+            assertEquals(if (follow) 2f * onOriginal else onOriginal, projectPose(st, 6000L).scale, 1e-4f, "copy, follow=$follow")
+        }
+    }
+
+    @Test
     fun `the size survives a project round trip`() {
         val grow: (Long) -> Float = { t -> 0.15f + 0.05f * (t.coerceIn(0L, 8000L) / 8000f) }
         val item = emitter(handTrack(0.15f, size = grow, lost = { it in 3000L until 3400L }))
@@ -406,7 +627,8 @@ class ParticleHandSizeTest {
         val tracking = assertNotNull(back.particles?.tracking)
         assertEquals(ParticleTrackMode.HAND, tracking.mode)
         assertEquals(0.15f, tracking.referenceSize)
-        assertTrue(tracking.sizesByHand())
+        assertTrue(tracking.isHandTrack())
+        assertTrue(back.particles!!.sizesByHand())
         for (t in 0L until 8000L step 53L) {
             assertEquals(scaleAt(st, item, t), scaleAt(opened, back, t), 1e-4f, "scale at $t ms")
         }
@@ -442,5 +664,37 @@ class ParticleHandSizeTest {
         assertTrue(smallLight!!.radiusPx < 0.6f * presetLight.radiusPx, "light ${smallLight.radiusPx} vs ${presetLight.radiusPx}")
         // The size slider still scales the effect on top.
         assertTrue(height(smallBig) > height(small), "size slider: ${height(smallBig)} vs ${height(small)}")
+    }
+
+    @Test
+    fun `snow keeps filling the frame when it is locked to a small hand`() {
+        // SNOW's area is the frame itself (its emitterRadius is a share of the canvas on each axis, 0.5 = all of it): a
+        // small hand must not pack the same flakes into a box around the hand. It draws exactly as on an object track.
+        val a = clip()
+        val tMs = 5100L
+        fun snowFrame(mode: ParticleTrackMode): ParticleFrame {
+            val item = emitter(handTrack(0.10f, mode = mode), type = ParticleType.SNOW)
+            val st = project(listOf(a), listOf(item))
+            val cfg = item.particles!!
+            assertEquals(1f, scaleAt(st, item, tMs), 1e-6f, "$mode: snow keeps its size")
+            return ParticleSystem.simulate(cfg, tMs, item.trimStartMs + cfg.timeOffsetMs, cw, ch) { poseAt(st, item, it) }
+        }
+        val onHand = snowFrame(ParticleTrackMode.HAND)
+        val onObject = snowFrame(ParticleTrackMode.OBJECT)
+        assertEquals(onObject.particleCount, onHand.particleCount, "flakes")
+        assertEquals(
+            listOf(onObject.left, onObject.top, onObject.right, onObject.bottom),
+            listOf(onHand.left, onHand.top, onHand.right, onHand.bottom),
+            "extent"
+        )
+        assertTrue(onHand.right - onHand.left > 0.9f * cw && onHand.bottom - onHand.top > 0.9f * ch, "the flakes cover the frame")
+        // Snow is the one effect that fills the frame; every other type locked to a hand is sized by it.
+        for (type in ParticleType.entries) {
+            val cfg = ParticleEmitterConfig(type = type, tracking = handTrack(0.10f))
+            assertEquals(type != ParticleType.SNOW, cfg.sizesByHand(), "$type locked to a hand")
+            assertEquals(type == ParticleType.SNOW, type.fillsFrame, "$type fills the frame")
+            assertEquals(false, cfg.copy(tracking = handTrack(0.10f, mode = ParticleTrackMode.OBJECT)).sizesByHand(), "$type on an object")
+            assertEquals(false, cfg.copy(tracking = null).sizesByHand(), "$type untracked")
+        }
     }
 }

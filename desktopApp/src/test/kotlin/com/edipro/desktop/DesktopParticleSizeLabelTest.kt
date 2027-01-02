@@ -28,9 +28,11 @@ class DesktopParticleSizeLabelTest {
         // Tracking switched off, or a track without points: the emitter keeps its own size.
         assertEquals("Tamanho", particleSizeLabel(fire.copy(tracking = track(ParticleTrackMode.HAND, enabled = false))))
         assertEquals("Tamanho", particleSizeLabel(fire.copy(tracking = track(ParticleTrackMode.HAND, points = 0))))
-        // Every type locked to a hand (switching the type keeps the track).
+        // Every type locked to a hand (switching the type keeps the track), except snow: it fills the frame and keeps its
+        // own size.
         for (type in ParticleType.entries) {
-            assertEquals("Tamanho (em relação à mão)", particleSizeLabel(fire.copy(tracking = track(ParticleTrackMode.HAND)).withType(type)))
+            val expected = if (type == ParticleType.SNOW) "Tamanho" else "Tamanho (em relação à mão)"
+            assertEquals(type.name, expected, particleSizeLabel(fire.copy(tracking = track(ParticleTrackMode.HAND)).withType(type)))
         }
     }
 }

@@ -76,7 +76,15 @@ enum class ParticleType(
         "Bolhas", "Bolhas de sabão que sobem e estouram",
         0xFFBFEFFFL, 0xFFFFFFFFL, -90f, 40f, 0.05f,
         glows = false, defaultLightOn = false, defaultLightIntensity = 0.5f, defaultLightRadius = 0.5f
-    )
+    );
+
+    /**
+     * True when the emission area is the frame itself rather than a spot (SNOW: its emitterRadius is a share of the
+     * canvas on each axis, 0.5 = the whole frame). Such an effect keeps its size when it is locked to a hand
+     * ([ParticleEmitterConfig.sizesByHand]): shrinking it with a small hand would pack the same flakes into a box around
+     * the hand instead of a snowfall over the picture.
+     */
+    val fillsFrame: Boolean get() = this == SNOW
 }
 
 /**
@@ -88,8 +96,9 @@ data class ParticleEmitterPose(
     val x: Float,
     val y: Float,
     /**
-     * Size/spread multiplier: layer scale × tracked-object scale (for an emitter locked to a hand, the hand's base size
-     * [ParticleTrackData.handBaseScale] × its growth since the click).
+     * Size/spread multiplier: layer scale × tracked-object scale (for an emitter sized by a hand,
+     * [ParticleEmitterConfig.sizesByHand], the hand's base size [ParticleTrackData.handBaseScale] × its growth since the
+     * click).
      */
     val scale: Float = 1f,
     /** Added to [ParticleEmitterConfig.directionDeg] (layer rotation + tracked rotation delta). */
@@ -157,13 +166,15 @@ data class ParticleTrackData(
     val anchor: ParticleAnchor = ParticleAnchor.POINT,
     /**
      * Object size at the moment the user clicked (same units as [ParticleTrackPoint.size]: a fraction of the analysed
-     * frame's short side). For a HAND track it also sets the emitter's base size, see [handBaseScale].
+     * frame's short side). For a HAND track it also sets the emitter's base size, see [handBaseScale] and
+     * [ParticleEmitterConfig.sizesByHand].
      */
     val referenceSize: Float = 0.1f,
     val points: List<ParticleTrackPoint> = emptyList(),
     /**
-     * Particles grow and shrink with the object since the click (e.g. a hand coming closer to the camera). A HAND track
-     * takes its base size from the clicked hand either way ([handBaseScale]).
+     * Particles grow and shrink with the object since the click (e.g. a hand coming closer to the camera). An emitter
+     * sized by a hand ([ParticleEmitterConfig.sizesByHand]) takes its base size from the clicked hand either way
+     * ([handBaseScale]).
      */
     val followScale: Boolean = true,
     /** The emission direction turns with the object. */
@@ -270,10 +281,12 @@ data class ParticleTrackData(
     }
 
     /**
-     * True when the emitter's base size comes from the clicked hand's size on screen ([handBaseScale]): a usable HAND
-     * track. OBJECT tracks keep the preset size.
+     * True for a usable HAND track. Its reference (click) frame is measured where the user clicked the hand (on every
+     * part of a split video or photo too), and its emitter takes its base size from the clicked hand's size on screen
+     * ([handBaseScale]) unless the effect fills the frame ([ParticleEmitterConfig.sizesByHand]). OBJECT tracks keep the
+     * preset size.
      */
-    fun sizesByHand(): Boolean = isUsable() && mode == ParticleTrackMode.HAND
+    fun isHandTrack(): Boolean = isUsable() && mode == ParticleTrackMode.HAND
 
     companion object {
         /** A point below this confidence does not see the target (the tracker's lost and held frames have 0). */
@@ -420,6 +433,13 @@ data class ParticleEmitterConfig(
     val tracking: ParticleTrackData? = null
 ) {
     fun isTracked(): Boolean = tracking?.isUsable() == true
+
+    /**
+     * True when the emitter's base size comes from the clicked hand's size on screen ([ParticleTrackData.handBaseScale]):
+     * locked to a hand ([ParticleTrackData.isHandTrack]) with an effect drawn around a spot, not one that fills the frame
+     * ([ParticleType.fillsFrame]). [size] multiplies that base.
+     */
+    fun sizesByHand(): Boolean = tracking?.isHandTrack() == true && !type.fillsFrame
 
     /** Switch to another particle type, resetting the look to that type's defaults but keeping tracking and timing. */
     fun withType(newType: ParticleType): ParticleEmitterConfig = ParticleEmitterConfig(
